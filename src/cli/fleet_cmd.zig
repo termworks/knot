@@ -45,6 +45,7 @@ pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     if (parsed.positionals.items.len == 0) {
         ui.printErr(allocator, "usage: knot ssh <peer> [--cd DIR] [-- CMD...]", .{});
+        ui.printHintStderr(allocator, "run `knot ssh -h` for examples", .{});
         std.process.exit(2);
     }
     const peer_q = parsed.positionals.items[0];
@@ -117,6 +118,7 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
     defer allocator.free(cmd);
     if (cmd.len == 0) {
         ui.printErr(allocator, "usage: knot run <peer|--all|--tag TAG> -- <command>", .{});
+        ui.printHintStderr(allocator, "example: knot run --all -- uptime", .{});
         std.process.exit(2);
     }
 
@@ -176,10 +178,30 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
             continue;
         };
         defer res.deinit(allocator);
-        ui.printHeading(allocator, t.name, if (res.exit_code == 0) "ok" else "failed");
+        var exit_buf: [24]u8 = undefined;
+        const exit_label = if (res.exit_code == 0)
+            "ok"
+        else
+            std.fmt.bufPrint(&exit_buf, "exit {d}", .{res.exit_code}) catch "failed";
+        ui.printHeadingBadge(
+            allocator,
+            t.name,
+            exit_label,
+            if (res.exit_code == 0) .ok else .bad,
+            t.endpoint,
+        );
         compat.writeStdout(res.stdout);
         compat.writeStderr(res.stderr);
         if (res.exit_code != 0) failed += 1;
+    }
+
+    if (targets.items.len > 1) {
+        compat.writeStdout("\n");
+        if (failed == 0) {
+            ui.printOk(allocator, "{d}/{d} peers succeeded", .{ targets.items.len, targets.items.len });
+        } else {
+            ui.printErr(allocator, "{d}/{d} peers succeeded ({d} failed)", .{ targets.items.len - failed, targets.items.len, failed });
+        }
     }
 
     if (failed > 0) std.process.exit(1);
@@ -191,6 +213,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     if (parsed.positionals.items.len < 2) {
         ui.printErr(allocator, "usage: knot cp <local> <peer:remote> | <peer:remote> <local>", .{});
+        ui.printHintStderr(allocator, "run `knot cp -h` for examples", .{});
         std.process.exit(2);
     }
     const src = parsed.positionals.items[0];
@@ -213,24 +236,41 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
 
+    const st = ui.Style.init();
+    var sz_buf: [32]u8 = undefined;
     if (std.mem.indexOfScalar(u8, dst, ':')) |colon| {
         const peer_q = dst[0..colon];
         const remote_path = dst[colon + 1 ..];
         var target = try resolvePeerEndpoint(allocator, &roster, peer_q);
         defer target.deinit(allocator);
+        const start = compat.nowMs();
         const sess = try mgr.dial(target.endpoint, null, 5000);
         const bytes = try link.clientCpPush(allocator, &mgr, sess, src, remote_path, timeout_ms);
-        ui.printOk(allocator, "pushed {d} bytes -> {s}:{s}", .{ bytes, target.name, remote_path });
+        const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+        ui.printOk(allocator, "pushed {s}{s}{s} {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+            st.ok(), ui.formatBytes(&sz_buf, bytes), st.reset(),
+            st.info(), st.reset(),
+            st.bold(), target.name, st.reset(), remote_path,
+            st.mute(), elapsed, st.reset(),
+        });
     } else if (std.mem.indexOfScalar(u8, src, ':')) |colon| {
         const peer_q = src[0..colon];
         const remote_path = src[colon + 1 ..];
         var target = try resolvePeerEndpoint(allocator, &roster, peer_q);
         defer target.deinit(allocator);
+        const start = compat.nowMs();
         const sess = try mgr.dial(target.endpoint, null, 5000);
         const bytes = try link.clientCpPull(allocator, &mgr, sess, remote_path, dst, timeout_ms);
-        ui.printOk(allocator, "pulled {d} bytes <- {s}:{s}", .{ bytes, target.name, remote_path });
+        const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+        ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+            st.ok(), ui.formatBytes(&sz_buf, bytes), st.reset(),
+            st.ok(), st.reset(),
+            st.bold(), target.name, st.reset(), remote_path,
+            st.mute(), elapsed, st.reset(),
+        });
     } else {
         ui.printErr(allocator, "one of source or destination must be <peer:path>", .{});
+        ui.printHintStderr(allocator, "example: knot cp ./file.txt core:/tmp/file.txt", .{});
         std.process.exit(2);
     }
 }

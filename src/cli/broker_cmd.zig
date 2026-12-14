@@ -22,6 +22,7 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
 
     if (parsed.positionals.items.len < 2) {
         ui.printErr(allocator, "usage: knot pipe <peer> <tool> [--stdio] [-- ARGS...]", .{});
+        ui.printHintStderr(allocator, "run `knot pipe -h` or `knot tools` to see available tools", .{});
         std.process.exit(2);
     }
     const peer_q = parsed.positionals.items[0];
@@ -149,6 +150,16 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
 
+    const st = ui.Style.init();
+    ui.printHeadingBadge(
+        allocator,
+        "knot sync",
+        if (dry_run) "DRY RUN" else "QUIC",
+        if (dry_run) .warn else .pink,
+        "peer tool synchronization",
+    );
+    ui.printRule(allocator, 64);
+
     var synced_peers: usize = 0;
     for (roster.peers.items) |peer| {
         if (peer.status != .trusted or std.mem.eql(u8, peer.did, id.did)) continue;
@@ -157,7 +168,6 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
         }
         if (peer.endpoints.items.len == 0) continue;
 
-        // Open ONE warm QUIC connection per peer and multiplex all tools over it!
         const sess = mgr.dial(peer.endpoints.items[0], null, 4000) catch |err| {
             ui.printErr(allocator, "{s}: dial failed ({s})", .{ peer.name, @errorName(err) });
             continue;
@@ -184,7 +194,12 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
                         ui.printErr(allocator, "{s} {s}/{s}: {s}", .{ peer.name, tname, sc, @errorName(err) });
                         continue;
                     };
-                    ui.printOk(allocator, "{s} {s}/{s}: +{d} pulled, {d} pushed", .{ peer.name, tname, sc, rep.pulled, rep.pushed });
+                    ui.printOk(allocator, "{s}{s}{s} {s}{s}/{s}{s}  {s}+{d} pulled{s}  {s}↑{d} pushed{s}", .{
+                        st.bold(), peer.name, st.reset(),
+                        st.pink(), tname, sc, st.reset(),
+                        st.ok(), rep.pulled, st.reset(),
+                        st.info(), rep.pushed, st.reset(),
+                    });
                 }
             } else if (tool.mode == .pipe and tool.local_cmd.items.len > 0) {
                 const code = pipe.clientPipeLocalCmd(allocator, &mgr, sess, .{
@@ -197,7 +212,11 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
                     continue;
                 };
                 if (code == 0) {
-                    ui.printOk(allocator, "{s} {s} (pipe): synced", .{ peer.name, tname });
+                    ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}(pipe synced){s}", .{
+                        st.bold(), peer.name, st.reset(),
+                        st.pink(), tname, st.reset(),
+                        st.ok(), st.reset(),
+                    });
                 } else {
                     ui.printErr(allocator, "{s} {s} (pipe): exit {d}", .{ peer.name, tname, code });
                 }
@@ -206,7 +225,8 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
     }
 
     if (synced_peers == 0) {
-        compat.writeStdout("no online peers matched for sync\n");
+        ui.printHint(allocator, "no online peers matched for sync", .{});
+        ui.printHint(allocator, "run `knot peers` to inspect roster or `knot join <uri>` to add a peer", .{});
     }
 }
 
