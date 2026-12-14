@@ -1,0 +1,210 @@
+const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
+
+pub fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+pub fn randomBytes(buf: []u8) void {
+    io().random(buf);
+}
+
+pub fn nowNs() i128 {
+    return @as(i128, std.Io.Clock.real.now(io()).toNanoseconds());
+}
+
+pub fn nowMs() i64 {
+    return @intCast(@divTrunc(nowNs(), std.time.ns_per_ms));
+}
+
+pub fn nowSec() i64 {
+    return @intCast(@divTrunc(nowNs(), std.time.ns_per_s));
+}
+
+pub fn sleepMs(ms: u64) void {
+    const ns = ms * std.time.ns_per_ms;
+    var ts: linux.timespec = .{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    };
+    _ = linux.nanosleep(&ts, null);
+}
+
+pub fn getenv(name: [:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name.ptr) orelse return null;
+    return std.mem.span(raw);
+}
+
+pub fn getHome() []const u8 {
+    return getenv("HOME") orelse "/tmp";
+}
+
+pub fn getHostname(buf: []u8) []const u8 {
+    if (getenv("KNOT_NODE_NAME")) |override| {
+        if (override.len > 0) {
+            const n = @min(override.len, buf.len);
+            @memcpy(buf[0..n], override[0..n]);
+            return buf[0..n];
+        }
+    }
+    var uts: linux.utsname = undefined;
+    if (linux.uname(&uts) == 0) {
+        const raw = std.mem.sliceTo(&uts.nodename, 0);
+        const short = if (std.mem.indexOfScalar(u8, raw, '.')) |dot| raw[0..dot] else raw;
+        if (short.len > 0) {
+            const n = @min(short.len, buf.len);
+            for (0..n) |i| buf[i] = std.ascii.toLower(short[i]);
+            return buf[0..n];
+        }
+    }
+    const fallback = "local";
+    @memcpy(buf[0..fallback.len], fallback);
+    return buf[0..fallback.len];
+}
+
+pub fn getPid() i32 {
+    return @intCast(linux.getpid());
+}
+
+pub fn getUid() u32 {
+    return linux.getuid();
+}
+
+pub fn mkdirp(path: []const u8) !void {
+    if (path.len == 0) return;
+    try std.Io.Dir.cwd().createDirPath(io(), path);
+}
+
+pub fn chmod(path: []const u8, mode: u32) void {
+    var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= stack_buf.len) return;
+    @memcpy(stack_buf[0..path.len], path);
+    stack_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = stack_buf[0..path.len :0];
+    _ = linux.fchmodat(linux.AT.FDCWD, path_z, mode);
+}
+
+pub fn fileExists(path: []const u8) bool {
+    std.Io.Dir.cwd().access(io(), path, .{}) catch return false;
+    return true;
+}
+
+pub fn dirExists(path: []const u8) bool {
+    var dir = std.Io.Dir.cwd().openDir(io(), path, .{}) catch return false;
+    dir.close(io());
+    return true;
+}
+
+pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io(), path, allocator, .limited(max_bytes));
+}
+
+pub fn writeFileAtomic(allocator: std.mem.Allocator, path: []const u8, data: []const u8, mode: u32) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        try mkdirp(parent);
+    }
+    var rand_bytes: [4]u8 = undefined;
+    randomBytes(&rand_bytes);
+    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{x}", .{
+        path,
+        getPid(),
+        std.mem.readInt(u32, &rand_bytes, .big),
+    });
+    defer allocator.free(tmp);
+
+    try std.Io.Dir.cwd().writeFile(io(), .{
+        .sub_path = tmp,
+        .data = data,
+    });
+    chmod(tmp, mode);
+    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io());
+}
+
+pub fn deleteFile(path: []const u8) void {
+    std.Io.Dir.cwd().deleteFile(io(), path) catch {};
+}
+
+pub fn deleteTree(path: []const u8) void {
+    std.Io.Dir.cwd().deleteTree(io(), path) catch {};
+}
+
+pub fn expandTilde(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (std.mem.eql(u8, path, "~")) {
+        return allocator.dupe(u8, getHome());
+    }
+    if (std.mem.startsWith(u8, path, "~/")) {
+        return std.fmt.allocPrint(allocator, "{s}{s}", .{ getHome(), path[1..] });
+    }
+    return allocator.dupe(u8, path);
+}
+
+pub fn closeFd(fd: posix.fd_t) void {
+    _ = linux.close(fd);
+}
+
+pub fn writeAllFd(fd: posix.fd_t, data: []const u8) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.WriteFailed;
+        if (rc == 0) return error.WriteFailed;
+        off += rc;
+    }
+}
+
+pub fn readExactFd(fd: posix.fd_t, buf: []u8) !void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rc = linux.read(fd, buf[off..].ptr, buf.len - off);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
+        if (rc == 0) return error.UnexpectedEof;
+        off += rc;
+    }
+}
+
+pub fn readSomeFd(fd: posix.fd_t, buf: []u8) !usize {
+    while (true) {
+        const rc = linux.read(fd, buf.ptr, buf.len);
+        const err = linux.errno(rc);
+        if (err == .INTR) continue;
+        if (err != .SUCCESS) return error.ReadFailed;
+        return rc;
+    }
+}
+
+pub fn writeStdout(data: []const u8) void {
+    writeAllFd(posix.STDOUT_FILENO, data) catch {};
+}
+
+pub fn writeStderr(data: []const u8) void {
+    writeAllFd(posix.STDERR_FILENO, data) catch {};
+}
+
+pub fn printStdout(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
+    const s = std.fmt.allocPrint(allocator, fmt, args) catch return;
+    defer allocator.free(s);
+    writeStdout(s);
+}
+
+pub fn printStderr(allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
+    const s = std.fmt.allocPrint(allocator, fmt, args) catch return;
+    defer allocator.free(s);
+    writeStderr(s);
+}
+
+test "compat atomic write and read round-trip" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/knot-compat-test/roundtrip.txt";
+    defer deleteTree("/tmp/knot-compat-test");
+
+    try writeFileAtomic(allocator, path, "hello-knot\n", 0o600);
+    try std.testing.expect(fileExists(path));
+    const got = try readFileAlloc(allocator, path, 1024);
+    defer allocator.free(got);
+    try std.testing.expectEqualStrings("hello-knot\n", got);
+}

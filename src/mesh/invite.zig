@@ -1,0 +1,389 @@
+const std = @import("std");
+const compat = @import("../core/compat.zig");
+const config_mod = @import("../core/lua/config.zig");
+const identity_mod = @import("identity.zig");
+const wire = @import("wire.zig");
+
+pub const InviteToken = struct {
+    version: u8 = 1,
+    id: []u8,
+    inviter_did: []u8,
+    inviter_addr: []u8,
+    secret: [32]u8,
+    name: []u8,
+    role: config_mod.NodeRole = .peer,
+    tags: std.ArrayList([]u8) = .empty,
+    allow: std.ArrayList([]u8) = .empty,
+    expires_at: i64,
+    sig_b64: []u8,
+
+    pub fn deinit(self: *InviteToken, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.inviter_did);
+        allocator.free(self.inviter_addr);
+        allocator.free(self.name);
+        for (self.tags.items) |s| allocator.free(s);
+        self.tags.deinit(allocator);
+        for (self.allow.items) |s| allocator.free(s);
+        self.allow.deinit(allocator);
+        allocator.free(self.sig_b64);
+    }
+
+    pub fn clone(self: *const InviteToken, allocator: std.mem.Allocator) !InviteToken {
+        var out = InviteToken{
+            .version = self.version,
+            .id = try allocator.dupe(u8, self.id),
+            .inviter_did = try allocator.dupe(u8, self.inviter_did),
+            .inviter_addr = try allocator.dupe(u8, self.inviter_addr),
+            .secret = self.secret,
+            .name = try allocator.dupe(u8, self.name),
+            .role = self.role,
+            .expires_at = self.expires_at,
+            .sig_b64 = try allocator.dupe(u8, self.sig_b64),
+        };
+        errdefer out.deinit(allocator);
+        for (self.tags.items) |s| try out.tags.append(allocator, try allocator.dupe(u8, s));
+        for (self.allow.items) |s| try out.allow.append(allocator, try allocator.dupe(u8, s));
+        return out;
+    }
+
+    pub fn signingBytes(self: *const InviteToken, allocator: std.mem.Allocator) ![]u8 {
+        var sec_b64_buf: [64]u8 = undefined;
+        const sec_b64 = std.base64.standard.Encoder.encode(&sec_b64_buf, &self.secret);
+        const tags_j = try std.mem.join(allocator, ",", self.tags.items);
+        defer allocator.free(tags_j);
+        const allow_j = try std.mem.join(allocator, ",", self.allow.items);
+        defer allocator.free(allow_j);
+        return std.fmt.allocPrint(
+            allocator,
+            "knot-invite/1\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}",
+            .{
+                self.id,
+                self.inviter_did,
+                self.inviter_addr,
+                sec_b64,
+                self.name,
+                self.role.asStr(),
+                tags_j,
+                allow_j,
+                self.expires_at,
+            },
+        );
+    }
+
+    pub fn verify(self: *const InviteToken, allocator: std.mem.Allocator) bool {
+        if (self.version != 1) return false;
+        if (compat.nowSec() > self.expires_at) return false;
+        const msg = self.signingBytes(allocator) catch return false;
+        defer allocator.free(msg);
+        var sig: [64]u8 = undefined;
+        const dec_len = std.base64.standard.Decoder.calcSizeForSlice(self.sig_b64) catch return false;
+        if (dec_len != 64) return false;
+        std.base64.standard.Decoder.decode(&sig, self.sig_b64) catch return false;
+        return identity_mod.verifyDidSignature(allocator, self.inviter_did, msg, sig);
+    }
+
+    pub fn toJson(self: *const InviteToken, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var sec_b64_buf: [64]u8 = undefined;
+        const sec_b64 = std.base64.standard.Encoder.encode(&sec_b64_buf, &self.secret);
+        var nbuf: [32]u8 = undefined;
+
+        try out.appendSlice(allocator, "{\"v\":1,\"id\":");
+        try wire.jsonEscapeAppend(allocator, &out, self.id);
+        try out.appendSlice(allocator, ",\"inviter_did\":");
+        try wire.jsonEscapeAppend(allocator, &out, self.inviter_did);
+        try out.appendSlice(allocator, ",\"inviter_addr\":");
+        try wire.jsonEscapeAppend(allocator, &out, self.inviter_addr);
+        try out.appendSlice(allocator, ",\"secret\":");
+        try wire.jsonEscapeAppend(allocator, &out, sec_b64);
+        try out.appendSlice(allocator, ",\"name\":");
+        try wire.jsonEscapeAppend(allocator, &out, self.name);
+        try out.appendSlice(allocator, ",\"role\":");
+        try wire.jsonEscapeAppend(allocator, &out, self.role.asStr());
+        try out.appendSlice(allocator, ",\"tags\":[");
+        for (self.tags.items, 0..) |s, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try wire.jsonEscapeAppend(allocator, &out, s);
+        }
+        try out.appendSlice(allocator, "],\"allow\":[");
+        for (self.allow.items, 0..) |s, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try wire.jsonEscapeAppend(allocator, &out, s);
+        }
+        try out.appendSlice(allocator, "],\"expires_at\":");
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.expires_at}));
+        try out.appendSlice(allocator, ",\"sig\":");
+        try wire.jsonEscapeAppend(allocator, &out, self.sig_b64);
+        try out.append(allocator, '}');
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn toUri(self: *const InviteToken, allocator: std.mem.Allocator) ![]u8 {
+        const json = try self.toJson(allocator);
+        defer allocator.free(json);
+        const enc_len = std.base64.url_safe_no_pad.Encoder.calcSize(json.len);
+        const enc = try allocator.alloc(u8, enc_len);
+        defer allocator.free(enc);
+        _ = std.base64.url_safe_no_pad.Encoder.encode(enc, json);
+        return std.fmt.allocPrint(allocator, "knot://{s}/{s}", .{ self.inviter_addr, enc });
+    }
+
+    pub fn fromUri(allocator: std.mem.Allocator, uri: []const u8) !InviteToken {
+        const trimmed = std.mem.trim(u8, uri, " \t\r\n");
+        if (!std.mem.startsWith(u8, trimmed, "knot://")) return error.InvalidInviteUri;
+        const after_scheme = trimmed["knot://".len..];
+        const slash = std.mem.indexOfScalar(u8, after_scheme, '/') orelse return error.InvalidInviteUri;
+        const b64 = after_scheme[slash + 1 ..];
+        const dec_len = try std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(b64);
+        const json = try allocator.alloc(u8, dec_len);
+        defer allocator.free(json);
+        try std.base64.url_safe_no_pad.Decoder.decode(json, b64);
+        return fromJson(allocator, json);
+    }
+
+    pub fn fromJson(allocator: std.mem.Allocator, raw: []const u8) !InviteToken {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        return fromJsonValue(allocator, parsed.value);
+    }
+
+    pub fn fromJsonValue(allocator: std.mem.Allocator, val: std.json.Value) !InviteToken {
+        if (val != .object) return error.InvalidInvite;
+        const obj = val.object;
+        const id_s = getStr(obj, "id") orelse return error.InvalidInvite;
+        const inviter_did = getStr(obj, "inviter_did") orelse return error.InvalidInvite;
+        const inviter_addr = getStr(obj, "inviter_addr") orelse return error.InvalidInvite;
+        const sec_b64 = getStr(obj, "secret") orelse return error.InvalidInvite;
+        const name_s = getStr(obj, "name") orelse "";
+        const role_s = getStr(obj, "role") orelse "peer";
+        const sig_s = getStr(obj, "sig") orelse return error.InvalidInvite;
+        const exp_v = obj.get("expires_at") orelse return error.InvalidInvite;
+        if (exp_v != .integer) return error.InvalidInvite;
+
+        var secret: [32]u8 = undefined;
+        const sec_len = try std.base64.standard.Decoder.calcSizeForSlice(sec_b64);
+        if (sec_len != 32) return error.InvalidInvite;
+        try std.base64.standard.Decoder.decode(&secret, sec_b64);
+
+        var tok = InviteToken{
+            .version = 1,
+            .id = try allocator.dupe(u8, id_s),
+            .inviter_did = try allocator.dupe(u8, inviter_did),
+            .inviter_addr = try allocator.dupe(u8, inviter_addr),
+            .secret = secret,
+            .name = try allocator.dupe(u8, name_s),
+            .role = config_mod.NodeRole.parse(role_s),
+            .expires_at = exp_v.integer,
+            .sig_b64 = try allocator.dupe(u8, sig_s),
+        };
+        errdefer tok.deinit(allocator);
+        if (obj.get("tags")) |t| if (t == .array) {
+            for (t.array.items) |it| if (it == .string) try tok.tags.append(allocator, try allocator.dupe(u8, it.string));
+        };
+        if (obj.get("allow")) |a| if (a == .array) {
+            for (a.array.items) |it| if (it == .string) try tok.allow.append(allocator, try allocator.dupe(u8, it.string));
+        };
+        return tok;
+    }
+};
+
+pub const MintParams = struct {
+    inviter_addr: []const u8,
+    name: []const u8 = "",
+    role: config_mod.NodeRole = .peer,
+    tags: []const []const u8 = &.{},
+    allow: []const []const u8 = &.{},
+    ttl_sec: i64 = 15 * 60,
+};
+
+pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIdentity, params: MintParams) !InviteToken {
+    var rand_id: [8]u8 = undefined;
+    compat.randomBytes(&rand_id);
+    const hex_chars = "0123456789abcdef";
+    var id_hex: [16]u8 = undefined;
+    for (0..8) |i| {
+        id_hex[i * 2] = hex_chars[rand_id[i] >> 4];
+        id_hex[i * 2 + 1] = hex_chars[rand_id[i] & 0x0f];
+    }
+
+    var secret: [32]u8 = undefined;
+    compat.randomBytes(&secret);
+
+    var tok = InviteToken{
+        .version = 1,
+        .id = try allocator.dupe(u8, &id_hex),
+        .inviter_did = try allocator.dupe(u8, id.did),
+        .inviter_addr = try allocator.dupe(u8, params.inviter_addr),
+        .secret = secret,
+        .name = try allocator.dupe(u8, params.name),
+        .role = params.role,
+        .expires_at = compat.nowSec() + params.ttl_sec,
+        .sig_b64 = try allocator.dupe(u8, ""),
+    };
+    errdefer tok.deinit(allocator);
+    for (params.tags) |s| try tok.tags.append(allocator, try allocator.dupe(u8, s));
+    for (params.allow) |s| try tok.allow.append(allocator, try allocator.dupe(u8, s));
+
+    const msg = try tok.signingBytes(allocator);
+    defer allocator.free(msg);
+    const sig = try id.sign(msg);
+    var b64_buf: [128]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, &sig);
+    allocator.free(tok.sig_b64);
+    tok.sig_b64 = try allocator.dupe(u8, b64);
+    return tok;
+}
+
+pub fn computeJoinProof(secret: [32]u8, client_did: []const u8, client_x25519_pub: [32]u8, client_nonce: [16]u8) [32]u8 {
+    var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&secret);
+    mac.update("knot-join/1\n");
+    mac.update(client_did);
+    mac.update(&client_x25519_pub);
+    mac.update(&client_nonce);
+    var out: [32]u8 = undefined;
+    mac.final(&out);
+    return out;
+}
+
+pub fn parseTtlSec(spec: []const u8) !i64 {
+    if (spec.len == 0) return error.InvalidTtl;
+    const unit = spec[spec.len - 1];
+    if (std.ascii.isDigit(unit)) {
+        return std.fmt.parseInt(i64, spec, 10);
+    }
+    const n = try std.fmt.parseInt(i64, spec[0 .. spec.len - 1], 10);
+    return switch (unit) {
+        's' => n,
+        'm' => n * 60,
+        'h' => n * 3600,
+        'd' => n * 86400,
+        else => error.InvalidTtl,
+    };
+}
+
+pub const InviteStore = struct {
+    allocator: std.mem.Allocator,
+    tokens: std.ArrayList(InviteToken) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) InviteStore {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *InviteStore) void {
+        for (self.tokens.items) |*t| t.deinit(self.allocator);
+        self.tokens.deinit(self.allocator);
+    }
+
+    pub fn add(self: *InviteStore, tok: InviteToken) !void {
+        self.pruneExpired();
+        try self.tokens.append(self.allocator, tok);
+    }
+
+    pub fn redeem(self: *InviteStore, invite_id: []const u8, client_did: []const u8, client_x25519_pub: [32]u8, client_nonce: [16]u8, proof: [32]u8) ?InviteToken {
+        self.pruneExpired();
+        for (self.tokens.items, 0..) |t, idx| {
+            if (!std.mem.eql(u8, t.id, invite_id)) continue;
+            const expected = computeJoinProof(t.secret, client_did, client_x25519_pub, client_nonce);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, proof)) return null;
+            return self.tokens.orderedRemove(idx);
+        }
+        return null;
+    }
+
+    pub fn pruneExpired(self: *InviteStore) void {
+        const now = compat.nowSec();
+        var i: usize = 0;
+        while (i < self.tokens.items.len) {
+            if (self.tokens.items[i].expires_at < now) {
+                var old = self.tokens.orderedRemove(i);
+                old.deinit(self.allocator);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn save(self: *InviteStore, path: []const u8) !void {
+        self.pruneExpired();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        try out.appendSlice(self.allocator, "{\"invites\":[");
+        for (self.tokens.items, 0..) |t, i| {
+            if (i > 0) try out.append(self.allocator, ',');
+            const j = try t.toJson(self.allocator);
+            defer self.allocator.free(j);
+            try out.appendSlice(self.allocator, j);
+        }
+        try out.appendSlice(self.allocator, "]}");
+        try compat.writeFileAtomic(self.allocator, path, out.items, 0o600);
+    }
+
+    pub fn load(allocator: std.mem.Allocator, path: []const u8) !InviteStore {
+        var store = InviteStore.init(allocator);
+        errdefer store.deinit();
+        if (!compat.fileExists(path)) return store;
+        const raw = try compat.readFileAlloc(allocator, path, 2 * 1024 * 1024);
+        defer allocator.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return store;
+        const arr = parsed.value.object.get("invites") orelse return store;
+        if (arr != .array) return store;
+        for (arr.array.items) |item| {
+            var tok = InviteToken.fromJsonValue(allocator, item) catch continue;
+            if (!tok.verify(allocator)) {
+                tok.deinit(allocator);
+                continue;
+            }
+            try store.tokens.append(allocator, tok);
+        }
+        return store;
+    }
+};
+
+fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    if (v != .string) return null;
+    return v.string;
+}
+
+test "invite mint, uri encode/decode, verify, and one-time redeem" {
+    const allocator = std.testing.allocator;
+    var inviter = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x31));
+    defer inviter.deinit();
+    var joiner = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x32));
+    defer joiner.deinit();
+
+    var tok = try mintInvite(allocator, &inviter, .{
+        .inviter_addr = "127.0.0.1:7443",
+        .name = "laptop",
+        .tags = &.{"dev"},
+        .allow = &.{ "ssh", "vpn" },
+        .ttl_sec = 300,
+    });
+    defer tok.deinit(allocator);
+    try std.testing.expect(tok.verify(allocator));
+
+    const uri = try tok.toUri(allocator);
+    defer allocator.free(uri);
+    try std.testing.expect(std.mem.startsWith(u8, uri, "knot://127.0.0.1:7443/"));
+
+    var decoded = try InviteToken.fromUri(allocator, uri);
+    defer decoded.deinit(allocator);
+    try std.testing.expect(decoded.verify(allocator));
+    try std.testing.expectEqualStrings("laptop", decoded.name);
+
+    var store = InviteStore.init(allocator);
+    defer store.deinit();
+    try store.add(try tok.clone(allocator));
+
+    const xpub: [32]u8 = @splat(0x55);
+    const nonce: [16]u8 = @splat(0x77);
+    const proof = computeJoinProof(decoded.secret, joiner.did, xpub, nonce);
+    var redeemed = store.redeem(decoded.id, joiner.did, xpub, nonce, proof).?;
+    defer redeemed.deinit(allocator);
+    // One-time use: second redemption must fail.
+    try std.testing.expect(store.redeem(decoded.id, joiner.did, xpub, nonce, proof) == null);
+}

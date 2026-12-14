@@ -1,0 +1,158 @@
+const std = @import("std");
+const libvine = @import("libvine");
+const roster_mod = @import("../mesh/roster.zig");
+const wire = @import("../mesh/wire.zig");
+
+pub const RouteEntry = struct {
+    prefix: libvine.core.types.VinePrefix,
+    peer_did: []u8,
+    peer_name: []u8,
+    is_exit: bool = false,
+
+    pub fn deinit(self: *RouteEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.peer_did);
+        allocator.free(self.peer_name);
+    }
+};
+
+pub const RouteTable = struct {
+    allocator: std.mem.Allocator,
+    entries: std.ArrayList(RouteEntry) = .empty,
+    exit_peer_did: ?[]u8 = null,
+
+    pub fn init(allocator: std.mem.Allocator) RouteTable {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *RouteTable) void {
+        for (self.entries.items) |*e| e.deinit(self.allocator);
+        self.entries.deinit(self.allocator);
+        if (self.exit_peer_did) |d| self.allocator.free(d);
+    }
+
+    pub fn setExitNode(self: *RouteTable, peer_did: ?[]const u8) !void {
+        if (self.exit_peer_did) |d| self.allocator.free(d);
+        self.exit_peer_did = if (peer_did) |d| try self.allocator.dupe(u8, d) else null;
+    }
+
+    /// Rebuild overlay /32 routes, advertised subnet routes, and optional exit default route from signed roster.
+    pub fn rebuildFromRoster(self: *RouteTable, roster: *const roster_mod.Roster, self_did: []const u8) !void {
+        for (self.entries.items) |*e| e.deinit(self.allocator);
+        self.entries.clearRetainingCapacity();
+
+        for (roster.peers.items) |peer| {
+            if (peer.status != .trusted) continue;
+            if (std.mem.eql(u8, peer.did, self_did)) continue;
+
+            // Peer's deterministic overlay /32 route.
+            if (wire.parseIpv4Literal(peer.overlay_ipv4)) |ip4| {
+                try self.entries.append(self.allocator, .{
+                    .prefix = .{
+                        .network = libvine.core.types.VineAddress.init(ip4),
+                        .prefix_len = 32,
+                    },
+                    .peer_did = try self.allocator.dupe(u8, peer.did),
+                    .peer_name = try self.allocator.dupe(u8, peer.name),
+                });
+            }
+
+            // Peer's signed advertised subnet CIDRs.
+            for (peer.subnets.items) |cidr| {
+                const parsed = libvine.core.types.VinePrefix.parse(cidr) catch continue;
+                try self.entries.append(self.allocator, .{
+                    .prefix = parsed,
+                    .peer_did = try self.allocator.dupe(u8, peer.did),
+                    .peer_name = try self.allocator.dupe(u8, peer.name),
+                });
+            }
+
+            // Default route (0.0.0.0/0) if selected as exit node and peer advertises exit_node.
+            if (self.exit_peer_did) |ex_did| {
+                if (peer.exit_node and std.mem.eql(u8, peer.did, ex_did)) {
+                    try self.entries.append(self.allocator, .{
+                        .prefix = .{
+                            .network = libvine.core.types.VineAddress.init(.{ 0, 0, 0, 0 }),
+                            .prefix_len = 0,
+                        },
+                        .peer_did = try self.allocator.dupe(u8, peer.did),
+                        .peer_name = try self.allocator.dupe(u8, peer.name),
+                        .is_exit = true,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Longest-prefix-match lookup for an IPv4 destination address.
+    pub fn lookupIpv4(self: *const RouteTable, dst: [4]u8) ?[]const u8 {
+        var best_did: ?[]const u8 = null;
+        var best_len: i16 = -1;
+        const dst_u32 = ipv4ToU32(dst);
+
+        for (self.entries.items) |entry| {
+            if (prefixMatches(entry.prefix.network.octets, entry.prefix.prefix_len, dst_u32)) {
+                const plen: i16 = @intCast(entry.prefix.prefix_len);
+                if (plen > best_len) {
+                    best_len = plen;
+                    best_did = entry.peer_did;
+                }
+            }
+        }
+        return best_did;
+    }
+};
+
+fn ipv4ToU32(ip: [4]u8) u32 {
+    return (@as(u32, ip[0]) << 24) | (@as(u32, ip[1]) << 16) | (@as(u32, ip[2]) << 8) | @as(u32, ip[3]);
+}
+
+fn prefixMatches(net: [4]u8, prefix_len: u8, dst: u32) bool {
+    if (prefix_len == 0) return true;
+    const shift: u5 = @intCast(32 - @min(prefix_len, 32));
+    const mask: u32 = if (prefix_len >= 32) 0xFFFF_FFFF else (@as(u32, 0xFFFF_FFFF) << shift);
+    return (ipv4ToU32(net) & mask) == (dst & mask);
+}
+
+test "RouteTable longest-prefix-match for overlay, subnet, and exit node" {
+    const allocator = std.testing.allocator;
+    const identity_mod = @import("../mesh/identity.zig");
+
+    var id_self = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x71));
+    defer id_self.deinit();
+    var id_lan = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x72));
+    defer id_lan.deinit();
+    var id_exit = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x73));
+    defer id_exit.deinit();
+
+    var roster = try roster_mod.Roster.init(allocator, id_self.did);
+    defer roster.deinit();
+
+    var a1 = try roster.issue(&id_self, .{
+        .action = .trust,
+        .subject_did = id_lan.did,
+        .subject_name = "core",
+        .overlay_ipv4 = "100.96.1.10",
+        .subnets = &.{"192.168.10.0/24"},
+    });
+    a1.deinit(allocator);
+    var a2 = try roster.issue(&id_self, .{
+        .action = .trust,
+        .subject_did = id_exit.did,
+        .subject_name = "hive",
+        .overlay_ipv4 = "100.96.1.20",
+        .exit_node = true,
+    });
+    a2.deinit(allocator);
+
+    var rt = RouteTable.init(allocator);
+    defer rt.deinit();
+    try rt.setExitNode(id_exit.did);
+    try rt.rebuildFromRoster(&roster, id_self.did);
+
+    // /32 overlay IP routes to core.
+    try std.testing.expectEqualStrings(id_lan.did, rt.lookupIpv4(.{ 100, 96, 1, 10 }).?);
+    // /24 subnet routes to core.
+    try std.testing.expectEqualStrings(id_lan.did, rt.lookupIpv4(.{ 192, 168, 10, 42 }).?);
+    // Internet destination routes through exit node hive.
+    try std.testing.expectEqualStrings(id_exit.did, rt.lookupIpv4(.{ 1, 1, 1, 1 }).?);
+}

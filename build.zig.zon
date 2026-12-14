@@ -1,0 +1,55 @@
+.{
+    .name = .knot,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "share",
+        "README.md",
+    },
+    .dependencies = .{
+        .ziglua = .{
+            .url = "git+https://github.com/natecraddock/ziglua#89b445c92113170c4ca2ff16b256cd24f300c743",
+            .hash = "zlua-0.1.0-hGRpC1yrBQD9E43yOh9oeuNDrmg2hQwCD_3GmJdI1bCn",
+        },
+        .libsafe = .{
+            .url = "git+https://github.com/libzig/libsafe?ref=0.0.10#da1770b6c034ac1dbe4b6e9eef92ec9ee7f587be",
+            .hash = "libsafe-0.0.10-ucZASCc5BACJ4_9vTCvhpPMRXY67rLN9TRtocpvAjRS0",
+        },
+        .libfast = .{
+            .url = "git+https://github.com/libzig/libfast?ref=0.0.18#a21fe1e1266f24fae7de199021e0e1815918ebcc",
+            .hash = "libfast-0.0.18-BoxUpT1SDQD508KoTiUgCW_SxweZuB0bLixkODFsWLqo",
+        },
+        .libself = .{
+            .url = "git+https://github.com/libzig/libself?ref=0.0.3#7df0a71ea5de3182a3d90caf4f372d6722b02cd6",
+            .hash = "libself-0.0.3-OSVzaP6ZAQBN_fKxZqk_ikJnAsoLKcdQQLn5JBfj28YN",
+        },
+        .libmesh = .{
+            .url = "git+https://github.com/libzig/libmesh?ref=0.0.3#9ec137bc1548cb0715a0cbe57d9be3630bd1df56",
+            .hash = "libmesh-0.0.3-kqKet4ngBQA3J5IB8ul5pYlDzcYymEBOdIwwZMbaXwsA",
+        },
+        .libdice = .{
+            .url = "git+https://github.com/libzig/libdice?ref=0.0.4#469dad9c187e3101135d5747d50d167342996ff2",
+            .hash = "libdice-0.0.4-Axd3j206CgDheUJ24hUe_8-cAK-AbHkL-4-6xfdh66Uj",
+        },
+        .liblink = .{
+            .url = "git+https://github.com/libzig/liblink?ref=0.0.15#7549b0b1322cb644fdf2b0be7fb10b31ca857f93",
+            .hash = "liblink-0.0.15-gQe8c98CDACkScs9z1YG-XdhmwHH9sWIJ2NjNb0eGYab",
+        },
+        .libvoid = .{
+            .url = "git+https://github.com/libzig/libvoid?ref=0.0.15#cfe116c8eb30929ea29ae6316f30e0f49a07aab8",
+            .hash = "libvoid-0.0.15-gWw8RUvdBQDQqzb7CiA6ccDAv5ON9D96cO9wCp3Bnuu7",
+        },
+        .libflux = .{
+            .url = "git+https://github.com/libzig/libflux?ref=0.0.7#3a0191a8f4ef154620140875df2941de3d1d7ddc",
+            .hash = "libflux-0.0.7-bvTws7wkAwDa9GU5jEhGjK8j8LUF3FPDPuxcr-CNa4u8",
+        },
+        .libvine = .{
+            .url = "git+https://github.com/libzig/libvine?ref=0.0.2#30d978d06bc35ea9bc1c9d830f18479011480807",
+            .hash = "libvine-0.0.2-pwkv4geCBQD-kFTj6TQ-VJwH8dF1aADrDegAS7UN1Pcv",
+        },
+    },
+    .fingerprint = 0x3a278b79d9bae20b,
+}

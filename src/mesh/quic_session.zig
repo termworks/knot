@@ -1,0 +1,427 @@
+const std = @import("std");
+const posix = std.posix;
+const libfast = @import("libfast");
+const compat = @import("../core/compat.zig");
+const identity_mod = @import("identity.zig");
+const invite_mod = @import("invite.zig");
+const wire = @import("wire.zig");
+
+const X25519 = std.crypto.dh.X25519;
+const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const HandshakeMode = enum(u8) {
+    connect = 0,
+    join = 1,
+};
+
+pub const HandshakeStatus = enum(u8) {
+    ok = 0,
+    rejected_untrusted = 1,
+    rejected_revoked = 2,
+    rejected_invite = 3,
+    rejected_bad_sig = 4,
+};
+
+pub const ClientHello = struct {
+    mode: HandshakeMode,
+    client_cid: [wire.CONN_ID_LEN]u8,
+    client_x25519_pub: [32]u8,
+    client_nonce: [16]u8,
+    client_did: []u8,
+    client_name: []u8,
+    invite_id: []u8,
+    invite_proof: [32]u8,
+    raw_bytes: []u8,
+
+    pub fn deinit(self: *ClientHello, allocator: std.mem.Allocator) void {
+        allocator.free(self.client_did);
+        allocator.free(self.client_name);
+        allocator.free(self.invite_id);
+        allocator.free(self.raw_bytes);
+    }
+
+    pub fn encodeSigned(
+        allocator: std.mem.Allocator,
+        id: *const identity_mod.NodeIdentity,
+        node_name: []const u8,
+        mode: HandshakeMode,
+        client_cid: [wire.CONN_ID_LEN]u8,
+        client_x25519_pub: [32]u8,
+        client_nonce: [16]u8,
+        invite_id: []const u8,
+        invite_proof: [32]u8,
+    ) ![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+
+        try buf.append(allocator, wire.PACKET_CLIENT_HELLO);
+        try buf.appendSlice(allocator, &wire.HANDSHAKE_MAGIC);
+        try buf.append(allocator, @backingInt(mode));
+        try buf.appendSlice(allocator, &client_cid);
+        try buf.appendSlice(allocator, &client_x25519_pub);
+        try buf.appendSlice(allocator, &client_nonce);
+        try appendLenBytes(allocator, &buf, id.did);
+        try appendLenBytes(allocator, &buf, node_name);
+        try appendLenBytes(allocator, &buf, invite_id);
+        try buf.appendSlice(allocator, &invite_proof);
+
+        const sig = try id.sign(buf.items);
+        try buf.appendSlice(allocator, &sig);
+        return buf.toOwnedSlice(allocator);
+    }
+
+    pub fn decodeAndVerify(allocator: std.mem.Allocator, data: []const u8) !ClientHello {
+        if (data.len < 4 + 1 + 8 + 32 + 16 + 6 + 32 + 64) return error.InvalidHandshake;
+        if (data[0] != wire.PACKET_CLIENT_HELLO) return error.InvalidHandshake;
+        if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
+
+        const body = data[0 .. data.len - 64];
+        const sig: [64]u8 = data[data.len - 64 ..][0..64].*;
+
+        var pos: usize = 4;
+        const mode = std.enums.fromInt(HandshakeMode, body[pos]) orelse return error.InvalidHandshake;
+        pos += 1;
+
+        const client_cid: [8]u8 = body[pos..][0..8].*;
+        pos += 8;
+        const client_x25519_pub: [32]u8 = body[pos..][0..32].*;
+        pos += 32;
+        const client_nonce: [16]u8 = body[pos..][0..16].*;
+        pos += 16;
+
+        const did_slice = try readLenBytes(body, &pos);
+        const name_slice = try readLenBytes(body, &pos);
+        const invite_slice = try readLenBytes(body, &pos);
+        if (pos + 32 != body.len) return error.InvalidHandshake;
+        const invite_proof: [32]u8 = body[pos..][0..32].*;
+
+        if (!identity_mod.verifyDidSignature(allocator, did_slice, body, sig)) {
+            return error.InvalidSignature;
+        }
+
+        return .{
+            .mode = mode,
+            .client_cid = client_cid,
+            .client_x25519_pub = client_x25519_pub,
+            .client_nonce = client_nonce,
+            .client_did = try allocator.dupe(u8, did_slice),
+            .client_name = try allocator.dupe(u8, name_slice),
+            .invite_id = try allocator.dupe(u8, invite_slice),
+            .invite_proof = invite_proof,
+            .raw_bytes = try allocator.dupe(u8, data),
+        };
+    }
+};
+
+pub const ServerHello = struct {
+    status: HandshakeStatus,
+    server_cid: [wire.CONN_ID_LEN]u8,
+    client_cid: [wire.CONN_ID_LEN]u8,
+    server_x25519_pub: [32]u8,
+    server_nonce: [16]u8,
+    server_did: []u8,
+    server_name: []u8,
+    raw_bytes: []u8,
+
+    pub fn deinit(self: *ServerHello, allocator: std.mem.Allocator) void {
+        allocator.free(self.server_did);
+        allocator.free(self.server_name);
+        allocator.free(self.raw_bytes);
+    }
+
+    pub fn encodeSigned(
+        allocator: std.mem.Allocator,
+        id: *const identity_mod.NodeIdentity,
+        node_name: []const u8,
+        status: HandshakeStatus,
+        server_cid: [wire.CONN_ID_LEN]u8,
+        client_cid: [wire.CONN_ID_LEN]u8,
+        server_x25519_pub: [32]u8,
+        server_nonce: [16]u8,
+        client_hello_raw: []const u8,
+    ) ![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+
+        try buf.append(allocator, wire.PACKET_SERVER_HELLO);
+        try buf.appendSlice(allocator, &wire.HANDSHAKE_MAGIC);
+        try buf.append(allocator, @backingInt(status));
+        try buf.appendSlice(allocator, &server_cid);
+        try buf.appendSlice(allocator, &client_cid);
+        try buf.appendSlice(allocator, &server_x25519_pub);
+        try buf.appendSlice(allocator, &server_nonce);
+        try appendLenBytes(allocator, &buf, id.did);
+        try appendLenBytes(allocator, &buf, node_name);
+
+        // Bind ServerHello signature to the full ClientHello transcript.
+        var sig_input: std.ArrayList(u8) = .empty;
+        defer sig_input.deinit(allocator);
+        var ch_hash: [32]u8 = undefined;
+        Sha256.hash(client_hello_raw, &ch_hash, .{});
+        try sig_input.appendSlice(allocator, "knot-sh/1\n");
+        try sig_input.appendSlice(allocator, &ch_hash);
+        try sig_input.appendSlice(allocator, buf.items);
+
+        const sig = try id.sign(sig_input.items);
+        try buf.appendSlice(allocator, &sig);
+        return buf.toOwnedSlice(allocator);
+    }
+
+    pub fn decodeAndVerify(allocator: std.mem.Allocator, data: []const u8, client_hello_raw: []const u8) !ServerHello {
+        if (data.len < 4 + 1 + 8 + 8 + 32 + 16 + 4 + 64) return error.InvalidHandshake;
+        if (data[0] != wire.PACKET_SERVER_HELLO) return error.InvalidHandshake;
+        if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
+
+        const body = data[0 .. data.len - 64];
+        const sig: [64]u8 = data[data.len - 64 ..][0..64].*;
+
+        var pos: usize = 4;
+        const status = std.enums.fromInt(HandshakeStatus, body[pos]) orelse return error.InvalidHandshake;
+        pos += 1;
+
+        const server_cid: [8]u8 = body[pos..][0..8].*;
+        pos += 8;
+        const client_cid: [8]u8 = body[pos..][0..8].*;
+        pos += 8;
+        const server_x25519_pub: [32]u8 = body[pos..][0..32].*;
+        pos += 32;
+        const server_nonce: [16]u8 = body[pos..][0..16].*;
+        pos += 16;
+
+        const did_slice = try readLenBytes(body, &pos);
+        const name_slice = try readLenBytes(body, &pos);
+        if (pos != body.len) return error.InvalidHandshake;
+
+        var sig_input: std.ArrayList(u8) = .empty;
+        defer sig_input.deinit(allocator);
+        var ch_hash: [32]u8 = undefined;
+        Sha256.hash(client_hello_raw, &ch_hash, .{});
+        try sig_input.appendSlice(allocator, "knot-sh/1\n");
+        try sig_input.appendSlice(allocator, &ch_hash);
+        try sig_input.appendSlice(allocator, body);
+
+        if (!identity_mod.verifyDidSignature(allocator, did_slice, sig_input.items, sig)) {
+            return error.InvalidSignature;
+        }
+
+        return .{
+            .status = status,
+            .server_cid = server_cid,
+            .client_cid = client_cid,
+            .server_x25519_pub = server_x25519_pub,
+            .server_nonce = server_nonce,
+            .server_did = try allocator.dupe(u8, did_slice),
+            .server_name = try allocator.dupe(u8, name_slice),
+            .raw_bytes = try allocator.dupe(u8, data),
+        };
+    }
+};
+
+pub const DerivedSecrets = struct {
+    client_secret: [32]u8,
+    server_secret: [32]u8,
+};
+
+pub fn deriveSecrets(
+    my_x25519_sk: [32]u8,
+    peer_x25519_pub: [32]u8,
+    client_hello_raw: []const u8,
+    server_hello_raw: []const u8,
+) !DerivedSecrets {
+    const shared = try X25519.scalarmult(my_x25519_sk, peer_x25519_pub);
+
+    var hasher = Sha256.init(.{});
+    hasher.update("knot-quic-keys/1\n");
+    hasher.update(client_hello_raw);
+    hasher.update(server_hello_raw);
+    var transcript_hash: [32]u8 = undefined;
+    hasher.final(&transcript_hash);
+
+    const prk = HkdfSha256.extract(&transcript_hash, &shared);
+    var client_secret: [32]u8 = undefined;
+    var server_secret: [32]u8 = undefined;
+    HkdfSha256.expand(&client_secret, "knot/1 client", prk);
+    HkdfSha256.expand(&server_secret, "knot/1 server", prk);
+    return .{
+        .client_secret = client_secret,
+        .server_secret = server_secret,
+    };
+}
+
+pub fn generateX25519KeyPair() !X25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    compat.randomBytes(&seed);
+    return X25519.KeyPair.generateDeterministic(seed);
+}
+
+pub fn cidToU64(cid: [wire.CONN_ID_LEN]u8) u64 {
+    return std.mem.readInt(u64, &cid, .big);
+}
+
+pub fn randomCid() [wire.CONN_ID_LEN]u8 {
+    var cid: [wire.CONN_ID_LEN]u8 = undefined;
+    compat.randomBytes(&cid);
+    return cid;
+}
+
+pub const PeerSession = struct {
+    allocator: std.mem.Allocator,
+    local_cid: [wire.CONN_ID_LEN]u8,
+    remote_cid: [wire.CONN_ID_LEN]u8,
+    peer_did: []u8,
+    peer_name: []u8,
+    path: wire.PathKind = .direct,
+    is_server: bool,
+    connected_at_ms: i64,
+    last_rx_ms: i64,
+    last_ping_sent_ms: i64 = 0,
+    rtt_ms: u32 = 0,
+    roster_synced: bool = false,
+    transport: libfast.quic_transport.QuicTransport,
+    ctrl_rx_buf: std.ArrayList(u8) = .empty,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        socket: posix.socket_t,
+        local_cid: [wire.CONN_ID_LEN]u8,
+        remote_cid: [wire.CONN_ID_LEN]u8,
+        secrets: DerivedSecrets,
+        is_server: bool,
+        peer_addr: posix.sockaddr.storage,
+        peer_did: []const u8,
+        peer_name: []const u8,
+    ) !*PeerSession {
+        const s = try allocator.create(PeerSession);
+        errdefer allocator.destroy(s);
+
+        const now = compat.nowMs();
+        s.* = .{
+            .allocator = allocator,
+            .local_cid = local_cid,
+            .remote_cid = remote_cid,
+            .peer_did = try allocator.dupe(u8, peer_did),
+            .peer_name = try allocator.dupe(u8, peer_name),
+            .is_server = is_server,
+            .connected_at_ms = now,
+            .last_rx_ms = now,
+            .transport = undefined,
+        };
+        errdefer {
+            allocator.free(s.peer_did);
+            allocator.free(s.peer_name);
+        }
+
+        // Slices point into PeerSession's owned fixed arrays, stable for session lifetime.
+        s.transport = try libfast.quic_transport.QuicTransport.init(
+            allocator,
+            socket,
+            &s.local_cid,
+            &s.remote_cid,
+            secrets.client_secret,
+            secrets.server_secret,
+            is_server,
+            peer_addr,
+        );
+        return s;
+    }
+
+    pub fn deinit(self: *PeerSession) void {
+        self.ctrl_rx_buf.deinit(self.allocator);
+        self.transport.deinit();
+        self.allocator.free(self.peer_did);
+        self.allocator.free(self.peer_name);
+        self.allocator.destroy(self);
+    }
+
+    pub fn sendCtrlJson(self: *PeerSession, payload: []const u8) !void {
+        try wire.writeFrameQuic(&self.transport, 0, payload);
+    }
+
+    pub fn drainCtrlFrames(self: *PeerSession, out: *std.ArrayList([]u8)) !void {
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            const n = self.transport.receiveFromStream(0, &tmp) catch break;
+            if (n == 0) break;
+            try self.ctrl_rx_buf.appendSlice(self.allocator, tmp[0..n]);
+        }
+        while (try wire.tryPopFrameFromBuffer(self.allocator, &self.ctrl_rx_buf, 4 * 1024 * 1024)) |frame| {
+            try out.append(self.allocator, frame);
+        }
+    }
+};
+
+fn appendLenBytes(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    if (s.len > std.math.maxInt(u16)) return error.FieldTooLong;
+    var len_buf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &len_buf, @intCast(s.len), .big);
+    try out.appendSlice(allocator, &len_buf);
+    try out.appendSlice(allocator, s);
+}
+
+fn readLenBytes(buf: []const u8, pos: *usize) ![]const u8 {
+    if (pos.* + 2 > buf.len) return error.InvalidHandshake;
+    const len: usize = std.mem.readInt(u16, buf[pos.*..][0..2], .big);
+    pos.* += 2;
+    if (pos.* + len > buf.len) return error.InvalidHandshake;
+    const slice = buf[pos.* .. pos.* + len];
+    pos.* += len;
+    return slice;
+}
+
+test "quic_session mutual auth handshake and key agreement" {
+    const allocator = std.testing.allocator;
+    var cli_id = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x41));
+    defer cli_id.deinit();
+    var srv_id = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x42));
+    defer srv_id.deinit();
+
+    const cli_kp = try generateX25519KeyPair();
+    const srv_kp = try generateX25519KeyPair();
+    const cli_cid = randomCid();
+    const srv_cid = randomCid();
+    var cli_nonce: [16]u8 = undefined;
+    var srv_nonce: [16]u8 = undefined;
+    compat.randomBytes(&cli_nonce);
+    compat.randomBytes(&srv_nonce);
+
+    const ch_raw = try ClientHello.encodeSigned(
+        allocator,
+        &cli_id,
+        "laptop",
+        .connect,
+        cli_cid,
+        cli_kp.public_key,
+        cli_nonce,
+        "",
+        @splat(0),
+    );
+    defer allocator.free(ch_raw);
+
+    var ch = try ClientHello.decodeAndVerify(allocator, ch_raw);
+    defer ch.deinit(allocator);
+    try std.testing.expectEqualStrings(cli_id.did, ch.client_did);
+
+    const sh_raw = try ServerHello.encodeSigned(
+        allocator,
+        &srv_id,
+        "tron",
+        .ok,
+        srv_cid,
+        ch.client_cid,
+        srv_kp.public_key,
+        srv_nonce,
+        ch.raw_bytes,
+    );
+    defer allocator.free(sh_raw);
+
+    var sh = try ServerHello.decodeAndVerify(allocator, sh_raw, ch_raw);
+    defer sh.deinit(allocator);
+    try std.testing.expectEqual(HandshakeStatus.ok, sh.status);
+    try std.testing.expectEqualStrings(srv_id.did, sh.server_did);
+
+    const s_cli = try deriveSecrets(cli_kp.secret_key, sh.server_x25519_pub, ch_raw, sh_raw);
+    const s_srv = try deriveSecrets(srv_kp.secret_key, ch.client_x25519_pub, ch_raw, sh_raw);
+    try std.testing.expectEqualSlices(u8, &s_cli.client_secret, &s_srv.client_secret);
+    try std.testing.expectEqualSlices(u8, &s_cli.server_secret, &s_srv.server_secret);
+}

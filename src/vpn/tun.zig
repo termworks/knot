@@ -1,0 +1,249 @@
+const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
+const libvine = @import("libvine");
+const compat = @import("../core/compat.zig");
+const identity_mod = @import("../mesh/identity.zig");
+const roster_mod = @import("../mesh/roster.zig");
+const invite_mod = @import("../mesh/invite.zig");
+const config_mod = @import("../core/lua/config.zig");
+const wire = @import("../mesh/wire.zig");
+const qs = @import("../mesh/quic_session.zig");
+const peer_mgr = @import("../mesh/peer_mgr.zig");
+const routes_mod = @import("routes.zig");
+
+pub const VpnEngine = struct {
+    allocator: std.mem.Allocator,
+    tun: libvine.linux.tun.TunDevice,
+    routes: routes_mod.RouteTable,
+    active: bool = false,
+    // Captured packets in stub mode for rootless unit/integration tests.
+    stub_delivered: std.ArrayList([]u8) = .empty,
+
+    pub fn initStub(allocator: std.mem.Allocator) VpnEngine {
+        return .{
+            .allocator = allocator,
+            .tun = libvine.linux.tun.TunDevice.openStub(),
+            .routes = routes_mod.RouteTable.init(allocator),
+            .active = true,
+        };
+    }
+
+    /// Open a real Linux TUN interface via libvine (requires CAP_NET_ADMIN).
+    pub fn initLive(allocator: std.mem.Allocator, ifname: []const u8, local_ipv4: [4]u8) !VpnEngine {
+        var tun = try libvine.linux.tun.TunDevice.open();
+        var name_buf: [16]u8 = @splat(0);
+        const n = @min(ifname.len, 15);
+        @memcpy(name_buf[0..n], ifname[0..n]);
+
+        tun.applyConfig(.{
+            .ifname = name_buf,
+            .local_address = libvine.core.types.VineAddress.init(local_ipv4),
+            .prefix_len = 16,
+            .mtu = 1400,
+        });
+
+        // Set non-blocking for event-loop polling.
+        const cur = linux.fcntl(tun.fd, posix.F.GETFL, @as(usize, 0));
+        if (linux.errno(cur) == .SUCCESS) {
+            _ = linux.fcntl(tun.fd, posix.F.SETFL, cur | 0o4000);
+        }
+
+        return .{
+            .allocator = allocator,
+            .tun = tun,
+            .routes = routes_mod.RouteTable.init(allocator),
+            .active = true,
+        };
+    }
+
+    pub fn deinit(self: *VpnEngine) void {
+        for (self.stub_delivered.items) |pkt| self.allocator.free(pkt);
+        self.stub_delivered.deinit(self.allocator);
+        self.routes.deinit();
+        self.tun.close();
+    }
+
+    pub fn syncRoutes(self: *VpnEngine, roster: *const roster_mod.Roster, self_did: []const u8) !void {
+        try self.routes.rebuildFromRoster(roster, self_did);
+    }
+
+    /// Encapsulate an IPv4 packet into QUIC DATAGRAM 0x01 and send to the matching peer.
+    pub fn routeOutboundPacket(self: *VpnEngine, mgr: *peer_mgr.PeerManager, ip_packet: []const u8) !bool {
+        if (!self.active) return false;
+        const valid = libvine.data.packet_codec.decode(ip_packet) catch return false;
+        const dst_ip: [4]u8 = valid[16..20].*;
+        const target_did = self.routes.lookupIpv4(dst_ip) orelse return false;
+        const sess = mgr.findSessionByDid(target_did) orelse return false;
+
+        if (mgr.roster.findPeerByDid(target_did)) |peer| {
+            if (!peer.allowsCapability(mgr.config, "vpn")) return false;
+        }
+
+        var dgram_buf: [1420]u8 = undefined;
+        if (1 + valid.len > dgram_buf.len) return error.PacketTooLarge;
+        dgram_buf[0] = @backingInt(wire.DatagramKind.vpn);
+        @memcpy(dgram_buf[1 .. 1 + valid.len], valid);
+        try sess.transport.sendDatagram(dgram_buf[0 .. 1 + valid.len]);
+        return true;
+    }
+
+    /// Pump ready packets from the live TUN device into QUIC DATAGRAM 0x01 frames.
+    pub fn pumpTunOutbound(self: *VpnEngine, mgr: *peer_mgr.PeerManager) void {
+        if (!self.active or !self.tun.live or self.tun.fd < 0) return;
+        var buf: [1500]u8 = undefined;
+        var count: usize = 0;
+        while (count < 64) : (count += 1) {
+            const rc = linux.read(self.tun.fd, &buf, buf.len);
+            const e = linux.errno(rc);
+            if (e == .AGAIN or e == .INTR) break;
+            if (e != .SUCCESS or rc == 0) break;
+            _ = self.routeOutboundPacket(mgr, buf[0..rc]) catch {};
+        }
+    }
+
+    /// Deliver an inbound QUIC DATAGRAM 0x01 IPv4 packet into the TUN device (or stub queue).
+    pub fn handleInboundPacket(self: *VpnEngine, mgr: *peer_mgr.PeerManager, session: *qs.PeerSession, ip_packet: []const u8) void {
+        if (!self.active) return;
+        if (mgr.roster.findPeerByDid(session.peer_did)) |peer| {
+            if (!peer.allowsCapability(mgr.config, "vpn")) return;
+        }
+        const valid = libvine.data.packet_codec.decode(ip_packet) catch return;
+
+        if (self.tun.live and self.tun.fd >= 0) {
+            compat.writeAllFd(self.tun.fd, valid) catch {};
+        } else {
+            if (self.allocator.dupe(u8, valid)) |copy| {
+                self.stub_delivered.append(self.allocator, copy) catch self.allocator.free(copy);
+            } else |_| {}
+        }
+    }
+};
+
+fn buildTestIpv4Packet(src: [4]u8, dst: [4]u8, payload: []const u8, out: []u8) []u8 {
+    const total: u16 = @intCast(20 + payload.len);
+    @memset(out[0..20], 0);
+    out[0] = 0x45; // IPv4, IHL=5 (20 bytes)
+    std.mem.writeInt(u16, out[2..4], total, .big);
+    out[8] = 64; // TTL
+    out[9] = 17; // UDP
+    @memcpy(out[12..16], &src);
+    @memcpy(out[16..20], &dst);
+    @memcpy(out[20..total], payload);
+    return out[0..total];
+}
+
+test "Slice 4: libvine TUN <-> RFC 9221 QUIC DATAGRAM 0x01 two-node loopback" {
+    const allocator = std.testing.allocator;
+
+    var id_a = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x81));
+    defer id_a.deinit();
+    var id_b = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x82));
+    defer id_b.deinit();
+
+    var cfg_a = config_mod.Config{
+        .allocator = allocator,
+        .node_name = try allocator.dupe(u8, "tron"),
+        .node_role = .admin,
+        .listen = try allocator.dupe(u8, "127.0.0.1:0"),
+        .vpn = .{ .enable = true, .interface = try allocator.dupe(u8, "knot0"), .dns_domain = try allocator.dupe(u8, "knot") },
+    };
+    defer cfg_a.deinit();
+    var cfg_b = config_mod.Config{
+        .allocator = allocator,
+        .node_name = try allocator.dupe(u8, "core"),
+        .node_role = .admin,
+        .listen = try allocator.dupe(u8, "127.0.0.1:0"),
+        .vpn = .{ .enable = true, .interface = try allocator.dupe(u8, "knot0"), .dns_domain = try allocator.dupe(u8, "knot") },
+    };
+    defer cfg_b.deinit();
+
+    var roster_a = try roster_mod.Roster.init(allocator, id_a.did);
+    defer roster_a.deinit();
+    var att_b = try roster_a.issue(&id_a, .{
+        .action = .trust,
+        .subject_did = id_b.did,
+        .subject_name = "core",
+        .role = .admin,
+        .overlay_ipv4 = "100.96.2.2",
+    });
+    att_b.deinit(allocator);
+    var att_a = try roster_a.issue(&id_a, .{
+        .action = .trust,
+        .subject_did = id_a.did,
+        .subject_name = "tron",
+        .role = .admin,
+        .overlay_ipv4 = "100.96.1.1",
+    });
+    att_a.deinit(allocator);
+
+    var roster_b = try roster_mod.Roster.init(allocator, id_b.did);
+    defer roster_b.deinit();
+    const rjson = try roster_a.toJson(allocator);
+    defer allocator.free(rjson);
+    var mr = try roster_b.mergeJson(rjson, true);
+    for (mr.revoked_dids.items) |d| allocator.free(d);
+    mr.revoked_dids.deinit(allocator);
+
+    var inv_a = invite_mod.InviteStore.init(allocator);
+    defer inv_a.deinit();
+    var inv_b = invite_mod.InviteStore.init(allocator);
+    defer inv_b.deinit();
+
+    var mgr_a = try peer_mgr.PeerManager.init(allocator, &id_a, &cfg_a, &roster_a, &inv_a, "127.0.0.1:0");
+    defer mgr_a.deinit();
+    var mgr_b = try peer_mgr.PeerManager.init(allocator, &id_b, &cfg_b, &roster_b, &inv_b, "127.0.0.1:0");
+    defer mgr_b.deinit();
+
+    var vpn_a = VpnEngine.initStub(allocator);
+    defer vpn_a.deinit();
+    try vpn_a.syncRoutes(&roster_a, id_a.did);
+
+    var vpn_b = VpnEngine.initStub(allocator);
+    defer vpn_b.deinit();
+    try vpn_b.syncRoutes(&roster_b, id_b.did);
+
+    const DgramBridge = struct {
+        vpn: *VpnEngine,
+        mgr: *peer_mgr.PeerManager,
+        fn onDgram(ctx: ?*anyopaque, sess: *qs.PeerSession, kind: wire.DatagramKind, payload: []const u8) void {
+            if (kind != .vpn) return;
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
+            self.vpn.handleInboundPacket(self.mgr, sess, payload);
+        }
+    };
+    var bridge_b = DgramBridge{ .vpn = &vpn_b, .mgr = &mgr_b };
+    mgr_b.hook_ctx = &bridge_b;
+    mgr_b.on_datagram = DgramBridge.onDgram;
+
+    var stop_b = std.atomic.Value(bool).init(false);
+    const LoopB = struct {
+        mgr: *peer_mgr.PeerManager,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) ctx.mgr.tick(5) catch {};
+        }
+    };
+    var lb = LoopB{ .mgr = &mgr_b, .stop = &stop_b };
+    const th_b = try std.Thread.spawn(.{}, LoopB.run, .{&lb});
+    defer {
+        stop_b.store(true, .release);
+        th_b.join();
+    }
+
+    const addr_b = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_b.bound_port});
+    defer allocator.free(addr_b);
+    _ = try mgr_a.dial(addr_b, null, 2000);
+
+    var pkt_buf: [128]u8 = undefined;
+    const ip_pkt = buildTestIpv4Packet(.{ 100, 96, 1, 1 }, .{ 100, 96, 2, 2 }, "ping-over-libvine", &pkt_buf);
+    const sent = try vpn_a.routeOutboundPacket(&mgr_a, ip_pkt);
+    try std.testing.expect(sent);
+
+    for (0..50) |_| {
+        if (vpn_b.stub_delivered.items.len > 0) break;
+        compat.sleepMs(10);
+    }
+    try std.testing.expectEqual(@as(usize, 1), vpn_b.stub_delivered.items.len);
+    try std.testing.expectEqualSlices(u8, ip_pkt, vpn_b.stub_delivered.items[0]);
+}

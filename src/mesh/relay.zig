@@ -1,0 +1,457 @@
+const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
+const libmesh = @import("libmesh");
+const libdice = @import("libdice");
+const libflux = @import("libflux");
+const compat = @import("../core/compat.zig");
+const wire = @import("wire.zig");
+const qs = @import("quic_session.zig");
+const peer_mgr = @import("peer_mgr.zig");
+
+pub const PeerRecordEntry = struct {
+    did: []u8,
+    name: []u8,
+    endpoint: []u8,
+    updated_ms: i64,
+
+    pub fn deinit(self: *PeerRecordEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.did);
+        allocator.free(self.name);
+        allocator.free(self.endpoint);
+    }
+};
+
+pub const RelayBridge = struct {
+    a_sess: *qs.PeerSession,
+    a_sid: u64,
+    b_sess: *qs.PeerSession,
+    b_sid: u64,
+    active: bool = true,
+};
+
+pub const ActiveRelayStream = struct {
+    allocator: std.mem.Allocator,
+    session: *qs.PeerSession,
+    stream_id: u64,
+    rx_buf: std.ArrayList(u8) = .empty,
+    partner_sess: ?*qs.PeerSession = null,
+    partner_sid: u64 = 0,
+    bridging: bool = false,
+    done: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActiveRelayStream {
+        const s = try allocator.create(ActiveRelayStream);
+        s.* = .{
+            .allocator = allocator,
+            .session = session,
+            .stream_id = stream_id,
+        };
+        return s;
+    }
+
+    pub fn deinit(self: *ActiveRelayStream) void {
+        self.rx_buf.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+};
+
+/// Relay, STUN, ICE signaling, and libflux HTTP/3-443 fallback service.
+pub const RelayService = struct {
+    allocator: std.mem.Allocator,
+    records: std.ArrayList(PeerRecordEntry) = .empty,
+    streams: std.ArrayList(*ActiveRelayStream) = .empty,
+    pending_signals: std.ArrayList(QueuedSignal) = .empty,
+    discovery_store: libmesh.discovery.store.InMemoryStore,
+
+    const QueuedSignal = struct {
+        target_did: []u8,
+        from_did: []u8,
+        payload: []u8,
+    };
+
+    pub fn init(allocator: std.mem.Allocator) RelayService {
+        return .{
+            .allocator = allocator,
+            .discovery_store = libmesh.discovery.store.InMemoryStore.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *RelayService) void {
+        for (self.records.items) |*r| r.deinit(self.allocator);
+        self.records.deinit(self.allocator);
+        for (self.streams.items) |s| s.deinit();
+        self.streams.deinit(self.allocator);
+        for (self.pending_signals.items) |sig| {
+            self.allocator.free(sig.target_did);
+            self.allocator.free(sig.from_did);
+            self.allocator.free(sig.payload);
+        }
+        self.pending_signals.deinit(self.allocator);
+        self.discovery_store.deinit();
+    }
+
+    /// Handle incoming STUN packets (0x00..0x3F) on the unified UDP port via libdice.
+    pub fn handleRawUdp(self: *RelayService, fd: posix.socket_t, data: []const u8, src: posix.sockaddr.storage) void {
+        _ = self;
+        if (data.len < 20 or (data[0] & 0xC0) != 0) return;
+        const view = libdice.parse_stun_message(data) catch return;
+        if (!libdice.stun_is_binding_request(view)) return;
+
+        if (src.family != posix.AF.INET) return;
+        const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&src));
+        const ip_n = std.mem.bigToNative(u32, sin.addr);
+        const port = std.mem.bigToNative(u16, sin.port);
+        const mapped = libdice.StunAddress{
+            .ipv4 = .{
+                .port = port,
+                .ip = .{
+                    @intCast((ip_n >> 24) & 0xff),
+                    @intCast((ip_n >> 16) & 0xff),
+                    @intCast((ip_n >> 8) & 0xff),
+                    @intCast(ip_n & 0xff),
+                },
+            },
+        };
+
+        var resp_buf: [256]u8 = undefined;
+        const resp = libdice.stun_build_binding_success_response(&resp_buf, view.header.transaction_id, .{
+            .xor_mapped_address = mapped,
+            .include_fingerprint = true,
+        }) catch return;
+        _ = wire.sendtoStorage(fd, resp, src) catch {};
+    }
+
+    pub fn acceptStream(self: *RelayService, session: *qs.PeerSession, stream_id: u64) void {
+        const s = ActiveRelayStream.init(self.allocator, session, stream_id) catch return;
+        self.streams.append(self.allocator, s) catch s.deinit();
+    }
+
+    pub fn tick(self: *RelayService, mgr: *peer_mgr.PeerManager) void {
+        var tmp: [16384]u8 = undefined;
+        var i: usize = 0;
+        while (i < self.streams.items.len) {
+            const s = self.streams.items[i];
+            if (s.done) {
+                s.deinit();
+                _ = self.streams.orderedRemove(i);
+                continue;
+            }
+
+            var eof = false;
+            while (true) {
+                const n = s.session.transport.receiveFromStream(s.stream_id, &tmp) catch |err| {
+                    if (err == error.StreamClosed) eof = true;
+                    break;
+                };
+                if (n == 0) break;
+                if (s.bridging) {
+                    if (s.partner_sess) |ps| {
+                        ps.transport.sendOnStream(s.partner_sid, tmp[0..n]) catch {
+                            s.done = true;
+                        };
+                    }
+                } else {
+                    s.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
+                }
+            }
+
+            if (!s.bridging) {
+                while (wire.tryPopFrameFromBuffer(self.allocator, &s.rx_buf, 512 * 1024) catch null) |frame| {
+                    defer self.allocator.free(frame);
+                    self.handleControlFrame(mgr, s, frame) catch |err| {
+                        const emsg = std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
+                        defer if (emsg.len > 12) self.allocator.free(emsg);
+                        wire.writeFrameQuic(&s.session.transport, s.stream_id, emsg) catch {};
+                        s.done = true;
+                    };
+                }
+            }
+
+            if (eof) {
+                if (s.bridging) {
+                    if (s.partner_sess) |ps| ps.transport.closeStream(s.partner_sid) catch {};
+                }
+                s.done = true;
+            }
+
+            if (s.done) {
+                s.deinit();
+                _ = self.streams.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn handleControlFrame(self: *RelayService, mgr: *peer_mgr.PeerManager, s: *ActiveRelayStream, raw: []const u8) !void {
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidRelayFrame;
+        const obj = parsed.value.object;
+        const op = getStr(obj, "op") orelse return error.MissingOp;
+
+        if (std.mem.eql(u8, op, "register")) {
+            const ep = getStr(obj, "endpoint") orelse blk: {
+                if (s.session.transport.peer_address) |pa| {
+                    const fmt = try wire.formatStorage(self.allocator, pa);
+                    defer self.allocator.free(fmt);
+                    try self.upsertRecord(s.session.peer_did, s.session.peer_name, fmt);
+                    try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
+                    return;
+                }
+                break :blk "";
+            };
+            try self.upsertRecord(s.session.peer_did, s.session.peer_name, ep);
+            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, op, "lookup")) {
+            const target = getStr(obj, "target") orelse return error.MissingTarget;
+            for (self.records.items) |r| {
+                if (std.mem.eql(u8, r.did, target) or std.mem.eql(u8, r.name, target)) {
+                    var out: std.ArrayList(u8) = .empty;
+                    defer out.deinit(self.allocator);
+                    try out.appendSlice(self.allocator, "{\"ok\":true,\"did\":");
+                    try wire.jsonEscapeAppend(self.allocator, &out, r.did);
+                    try out.appendSlice(self.allocator, ",\"endpoint\":");
+                    try wire.jsonEscapeAppend(self.allocator, &out, r.endpoint);
+                    try out.append(self.allocator, '}');
+                    try wire.writeFrameQuic(&s.session.transport, s.stream_id, out.items);
+                    return;
+                }
+            }
+            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":false,\"error\":\"not_found\"}");
+            return;
+        }
+
+        if (std.mem.eql(u8, op, "signal_send")) {
+            const target = getStr(obj, "target") orelse return error.MissingTarget;
+            const payload = getStr(obj, "payload") orelse "";
+            try self.pending_signals.append(self.allocator, .{
+                .target_did = try self.allocator.dupe(u8, target),
+                .from_did = try self.allocator.dupe(u8, s.session.peer_did),
+                .payload = try self.allocator.dupe(u8, payload),
+            });
+            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, op, "signal_poll")) {
+            var idx: usize = 0;
+            while (idx < self.pending_signals.items.len) : (idx += 1) {
+                const sig = self.pending_signals.items[idx];
+                if (std.mem.eql(u8, sig.target_did, s.session.peer_did)) {
+                    const taken = self.pending_signals.orderedRemove(idx);
+                    defer {
+                        self.allocator.free(taken.target_did);
+                        self.allocator.free(taken.from_did);
+                        self.allocator.free(taken.payload);
+                    }
+                    var out: std.ArrayList(u8) = .empty;
+                    defer out.deinit(self.allocator);
+                    try out.appendSlice(self.allocator, "{\"ok\":true,\"from\":");
+                    try wire.jsonEscapeAppend(self.allocator, &out, taken.from_did);
+                    try out.appendSlice(self.allocator, ",\"payload\":");
+                    try wire.jsonEscapeAppend(self.allocator, &out, taken.payload);
+                    try out.append(self.allocator, '}');
+                    try wire.writeFrameQuic(&s.session.transport, s.stream_id, out.items);
+                    return;
+                }
+            }
+            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true,\"empty\":true}");
+            return;
+        }
+
+        if (std.mem.eql(u8, op, "bridge")) {
+            const target = getStr(obj, "target") orelse return error.MissingTarget;
+            const target_sess = mgr.findSessionByNameOrDid(target) orelse return error.TargetOffline;
+
+            // Open a paired 0x50 relay stream to the target peer and splice full-duplex bytes.
+            const b_sid = try target_sess.transport.openStream();
+            try target_sess.transport.sendOnStream(b_sid, &[_]u8{@backingInt(wire.StreamKind.relay)});
+            var hdr: std.ArrayList(u8) = .empty;
+            defer hdr.deinit(self.allocator);
+            try hdr.appendSlice(self.allocator, "{\"op\":\"incoming_bridge\",\"from\":");
+            try wire.jsonEscapeAppend(self.allocator, &hdr, s.session.peer_did);
+            try hdr.append(self.allocator, '}');
+            try wire.writeFrameQuic(&target_sess.transport, b_sid, hdr.items);
+
+            const b_stream = try ActiveRelayStream.init(self.allocator, target_sess, b_sid);
+            b_stream.partner_sess = s.session;
+            b_stream.partner_sid = s.stream_id;
+            b_stream.bridging = true;
+            try self.streams.append(self.allocator, b_stream);
+
+            s.partner_sess = target_sess;
+            s.partner_sid = b_sid;
+            s.bridging = true;
+            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true,\"bridged\":true}");
+            return;
+        }
+    }
+
+    fn upsertRecord(self: *RelayService, did: []const u8, name: []const u8, endpoint: []const u8) !void {
+        for (self.records.items) |*r| {
+            if (std.mem.eql(u8, r.did, did)) {
+                self.allocator.free(r.endpoint);
+                r.endpoint = try self.allocator.dupe(u8, endpoint);
+                r.updated_ms = compat.nowMs();
+                return;
+            }
+        }
+        try self.records.append(self.allocator, .{
+            .did = try self.allocator.dupe(u8, did),
+            .name = try self.allocator.dupe(u8, name),
+            .endpoint = try self.allocator.dupe(u8, endpoint),
+            .updated_ms = compat.nowMs(),
+        });
+    }
+};
+
+/// Probe our reflexive IP:port via STUN binding request to a knot relay using libdice.
+pub fn stunDiscoverSelf(allocator: std.mem.Allocator, udp_fd: posix.socket_t, relay_addr: []const u8, timeout_ms: u32) ![]u8 {
+    const hp = try wire.parseHostPort(relay_addr, 7443);
+    const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
+    const dest = wire.sockaddrToStorage(sin);
+
+    var tx_id: libdice.StunTransactionId = undefined;
+    compat.randomBytes(&tx_id);
+
+    var req_buf: [128]u8 = undefined;
+    const req = try libdice.stun_build_binding_request(&req_buf, tx_id, null, null);
+    _ = try wire.sendtoStorage(udp_fd, req, dest);
+
+    const deadline = compat.nowMs() + @as(i64, timeout_ms);
+    var rx_buf: [512]u8 = undefined;
+    while (compat.nowMs() < deadline) {
+        if (wire.pollFdReadable(udp_fd, 20)) {
+            const pkt = wire.recvfromStorage(udp_fd, &rx_buf, true) catch continue;
+            const view = libdice.parse_stun_message(rx_buf[0..pkt.len]) catch continue;
+            if (!libdice.stun_is_binding_response(view)) continue;
+            if (!libdice.stun_tx_equals(view.header.transaction_id, tx_id)) continue;
+            const parsed = libdice.stun_parse_binding_response(view, null) catch continue;
+            if (parsed.xor_mapped_address) |addr| {
+                switch (addr) {
+                    .ipv4 => |v4| return std.fmt.allocPrint(allocator, "{d}.{d}.{d}.{d}:{d}", .{
+                        v4.ip[0], v4.ip[1], v4.ip[2], v4.ip[3], v4.port,
+                    }),
+                    .ipv6 => return error.Ipv6Unsupported,
+                }
+            }
+        }
+    }
+    return error.StunTimeout;
+}
+
+/// Encode a local ICE candidate description via libdice for signaling over a relay.
+pub fn encodeLocalIceDescription(allocator: std.mem.Allocator, ip: [4]u8, port: u16) ![]u8 {
+    const addr = libdice.CandidateAddress{ .ipv4 = .{ .ip = ip, .port = port } };
+    const cand = libdice.Candidate{
+        .id = 1,
+        .component_id = 1,
+        .candidate_type = .srflx,
+        .transport = .udp,
+        .foundation = libdice.candidate_compute_foundation(.udp, .srflx, addr),
+        .priority = libdice.candidate_compute_priority(.srflx, 100, 1),
+        .address = addr,
+    };
+    const creds = try libdice.Credentials.from_slices("knot", "knoticepwd000000000000");
+    return libdice.candidate_exchange_encode_description(allocator, creds, &[_]libdice.Candidate{cand});
+}
+
+/// libflux HTTP/3-WebTransport capsule framing for hostile UDP-blocked networks (TCP-443 fallback).
+pub fn encodeFluxFallbackPacket(allocator: std.mem.Allocator, inner_payload: []const u8) ![]u8 {
+    const cap_bytes = try libflux.wt_capsule.encode_capsule(
+        allocator,
+        @backingInt(libflux.wt_capsule.CapsuleType.datagram),
+        inner_payload,
+    );
+    defer allocator.free(cap_bytes);
+    return libflux.h3_framing.encode_data(allocator, cap_bytes);
+}
+
+pub fn decodeFluxFallbackPacket(allocator: std.mem.Allocator, wire_bytes: []const u8) ![]u8 {
+    var h3_dec = libflux.h3_framing.Decoder.init(allocator);
+    defer h3_dec.deinit();
+    try h3_dec.feed(wire_bytes);
+    var frame = h3_dec.next_frame() orelse return error.InvalidFluxFrame;
+    defer h3_dec.release_frame(&frame);
+    const data_payload = switch (frame) {
+        .data => |d| d,
+        else => return error.InvalidFluxFrame,
+    };
+
+    var wt_dec = libflux.wt_capsule.Decoder.init(allocator, 0);
+    defer wt_dec.deinit();
+    try wt_dec.feed(0, data_payload);
+    var cap = wt_dec.next_capsule() orelse return error.InvalidFluxCapsule;
+    defer wt_dec.release_capsule(&cap);
+    return allocator.dupe(u8, cap.payload);
+}
+
+fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    if (v != .string) return null;
+    return v.string;
+}
+
+test "Slice 3: libdice STUN self-discovery, ICE candidate exchange, and libflux HTTP/3 fallback framing" {
+    const allocator = std.testing.allocator;
+
+    // 1. Live localhost STUN responder on a knot relay socket -> libdice client discovers exact port.
+    const srv = try wire.bindUdpSocket("127.0.0.1", 0);
+    defer compat.closeFd(srv.fd);
+    const cli = try wire.bindUdpSocket("127.0.0.1", 0);
+    defer compat.closeFd(cli.fd);
+
+    var relay_svc = RelayService.init(allocator);
+    defer relay_svc.deinit();
+
+    var stop = std.atomic.Value(bool).init(false);
+    const StunLoop = struct {
+        svc: *RelayService,
+        fd: posix.socket_t,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            var buf: [512]u8 = undefined;
+            while (!ctx.stop.load(.acquire)) {
+                if (wire.pollFdReadable(ctx.fd, 10)) {
+                    const pkt = wire.recvfromStorage(ctx.fd, &buf, true) catch continue;
+                    ctx.svc.handleRawUdp(ctx.fd, buf[0..pkt.len], pkt.src);
+                }
+            }
+        }
+    };
+    var sctx = StunLoop{ .svc = &relay_svc, .fd = srv.fd, .stop = &stop };
+    const th = try std.Thread.spawn(.{}, StunLoop.run, .{&sctx});
+    defer {
+        stop.store(true, .release);
+        th.join();
+    }
+
+    const relay_ep = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{srv.bound_port});
+    defer allocator.free(relay_ep);
+    const discovered = try stunDiscoverSelf(allocator, cli.fd, relay_ep, 1000);
+    defer allocator.free(discovered);
+    const expected = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{cli.bound_port});
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, discovered);
+
+    // 2. libdice ICE candidate description round-trip.
+    const desc = try encodeLocalIceDescription(allocator, .{ 127, 0, 0, 1 }, cli.bound_port);
+    defer allocator.free(desc);
+    var parsed_desc = try libdice.candidate_exchange_parse_description(allocator, desc);
+    defer parsed_desc.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), parsed_desc.candidates.len);
+
+    // 3. libflux HTTP/3 WebTransport fallback capsule round-trip.
+    var flux_rt = libflux.Runtime.init(allocator);
+    try flux_rt.start_with_alpn("h3");
+    const wrapped = try encodeFluxFallbackPacket(allocator, "knot-udp-blocked-payload");
+    defer allocator.free(wrapped);
+    const unwrapped = try decodeFluxFallbackPacket(allocator, wrapped);
+    defer allocator.free(unwrapped);
+    try std.testing.expectEqualStrings("knot-udp-blocked-payload", unwrapped);
+}

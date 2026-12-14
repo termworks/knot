@@ -1,0 +1,108 @@
+const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
+const compat = @import("../core/compat.zig");
+const wire = @import("../mesh/wire.zig");
+
+const UCred = extern struct {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+};
+
+pub fn bindUnixSocket(path: []const u8) !posix.socket_t {
+    if (std.fs.path.dirname(path)) |parent| {
+        try compat.mkdirp(parent);
+        compat.chmod(parent, 0o700);
+    }
+    compat.deleteFile(path);
+
+    const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    errdefer compat.closeFd(fd);
+
+    var addr = makeUnixAddr(path) catch return error.PathTooLong;
+    const brc = linux.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    if (linux.errno(brc) != .SUCCESS) return error.BindFailed;
+    compat.chmod(path, 0o600);
+
+    const lrc = linux.listen(fd, 32);
+    if (linux.errno(lrc) != .SUCCESS) return error.ListenFailed;
+    return fd;
+}
+
+pub fn acceptUnixVerified(listen_fd: posix.socket_t, allow_root: bool) !?posix.socket_t {
+    var addr: posix.sockaddr.un = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.un);
+    const rc = linux.accept4(listen_fd, @ptrCast(&addr), &addr_len, posix.SOCK.CLOEXEC);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .AGAIN => return null,
+        else => return error.AcceptFailed,
+    }
+    const client_fd: posix.socket_t = @intCast(rc);
+
+    // Enforce SO_PEERCRED: only accept same UID (or root when allow_root is true).
+    var cred: UCred = std.mem.zeroes(UCred);
+    var cred_len: posix.socklen_t = @sizeOf(UCred);
+    const gopt = linux.getsockopt(client_fd, posix.SOL.SOCKET, posix.SO.PEERCRED, std.mem.asBytes(&cred).ptr, &cred_len);
+    if (linux.errno(gopt) != .SUCCESS) {
+        compat.closeFd(client_fd);
+        return error.PeerCredFailed;
+    }
+    const my_uid = compat.getUid();
+    if (cred.uid != my_uid and !(allow_root and cred.uid == 0) and my_uid != 0) {
+        compat.closeFd(client_fd);
+        return error.PeerUnauthorized;
+    }
+    return client_fd;
+}
+
+pub fn connectUnixSocket(path: []const u8) !posix.socket_t {
+    const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    errdefer compat.closeFd(fd);
+
+    var addr = makeUnixAddr(path) catch return error.PathTooLong;
+    const crc = linux.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    if (linux.errno(crc) != .SUCCESS) return error.DaemonNotRunning;
+    return fd;
+}
+
+pub fn callDaemon(allocator: std.mem.Allocator, sock_path: []const u8, request_json: []const u8) ![]u8 {
+    const fd = try connectUnixSocket(sock_path);
+    defer compat.closeFd(fd);
+    try wire.writeFrameFd(fd, request_json);
+    return wire.readFrameFd(allocator, fd, 8 * 1024 * 1024);
+}
+
+fn makeUnixAddr(path: []const u8) !posix.sockaddr.un {
+    var addr: posix.sockaddr.un = std.mem.zeroes(posix.sockaddr.un);
+    addr.family = posix.AF.UNIX;
+    if (path.len >= addr.path.len) return error.PathTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    addr.path[path.len] = 0;
+    return addr;
+}
+
+test "unix socket SO_PEERCRED framed round-trip" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/knot-unix-ipc-test.sock";
+    defer compat.deleteFile(path);
+
+    const srv = try bindUnixSocket(path);
+    defer compat.closeFd(srv);
+
+    const cli = try connectUnixSocket(path);
+    defer compat.closeFd(cli);
+
+    const accepted = (try acceptUnixVerified(srv, true)).?;
+    defer compat.closeFd(accepted);
+
+    try wire.writeFrameFd(cli, "{\"call\":\"id\"}");
+    const req = try wire.readFrameFd(allocator, accepted, 4096);
+    defer allocator.free(req);
+    try std.testing.expectEqualStrings("{\"call\":\"id\"}", req);
+}

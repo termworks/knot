@@ -1,0 +1,600 @@
+const std = @import("std");
+const zlua = @import("zlua");
+const Lua = zlua.Lua;
+const compat = @import("../compat.zig");
+const paths_mod = @import("../paths.zig");
+const cfg = @import("config.zig");
+
+pub const KnotPrelude: [:0]const u8 =
+    \\local knot = {}
+    \\
+    \\knot.node = {
+    \\  name = "",
+    \\  role = "peer",
+    \\  tags = {},
+    \\}
+    \\knot.listen = "0.0.0.0:7443"
+    \\knot.relays = {}
+    \\knot.auto_trust = false
+    \\knot.timeout_ms = 30000
+    \\knot.fallback = {
+    \\  http3 = true,
+    \\}
+    \\knot.vpn = {
+    \\  enable = false,
+    \\  interface = "knot0",
+    \\  dns = { enable = true, domain = "knot" },
+    \\  exit_node = false,
+    \\  subnets = {},
+    \\}
+    \\
+    \\knot.acl = {}
+    \\knot.tunnel = {}
+    \\knot.expose = {}
+    \\knot.tool = {
+    \\  knot = {
+    \\    mode = "rbsr",
+    \\    enabled = true,
+    \\    relay = true,
+    \\    ledger = "knot",
+    \\    scopes = { "peers", "tunnels", "acls" },
+    \\  },
+    \\  desk = {
+    \\    mode = "rbsr",
+    \\    enabled = true,
+    \\    relay = true,
+    \\    ledger = "knot",
+    \\    adapter = { "desk", "sync" },
+    \\    scopes = { "projects", "tasks", "plans", "docs", "rules", "agents", "skills", "templates" },
+    \\    sandbox = {
+    \\      landlock = true,
+    \\      read = { "/usr", "/nix/store", "/etc", "~/.config/desk" },
+    \\      read_write = { "~/.local/share/desk", "~/.claude", "~/.agents", "~/.codex", "~/.config/magi" },
+    \\    },
+    \\  },
+    \\  hexe = {
+    \\    mode = "pipe",
+    \\    transport = "fd",
+    \\    enabled = true,
+    \\    local_cmd = { "hexe" },
+    \\    remote_cmd = { "hexe" },
+    \\    sandbox = {
+    \\      landlock = true,
+    \\      read = { "/usr", "/nix/store", "/etc" },
+    \\      read_write = { "/tmp", "/run/user" },
+    \\    },
+    \\  },
+    \\  besa = {
+    \\    mode = "pipe",
+    \\    transport = "fd",
+    \\    enabled = true,
+    \\    local_cmd = { "besa", "sync" },
+    \\    remote_cmd = { "besa", "sync" },
+    \\    scopes = { "passwords", "passkeys" },
+    \\    sandbox = {
+    \\      landlock = true,
+    \\      read = { "/usr", "/nix/store", "/etc", "~/.config/besa" },
+    \\      read_write = { "~/.local/share/besa", "~/.local/state/besa" },
+    \\    },
+    \\  },
+    \\  oslo = {
+    \\    mode = "pipe",
+    \\    transport = "fd",
+    \\    enabled = true,
+    \\    local_cmd = { "oslo", "sync" },
+    \\    remote_cmd = { "oslo", "sync" },
+    \\    scopes = { "history", "macros", "secrets" },
+    \\    sandbox = {
+    \\      landlock = true,
+    \\      read = { "/usr", "/nix/store", "/etc", "~/.config/oslo" },
+    \\      read_write = { "~/.local/share/oslo", "~/.local/state/oslo", "~/.local/sbin" },
+    \\    },
+    \\  },
+    \\}
+    \\
+    \\knot.on = { _peer_join = {}, _peer_connect = {}, _sync = {} }
+    \\local function add_hook(bucket, fn, name)
+    \\  if type(fn) ~= "function" then
+    \\    error("knot.on." .. name .. " requires a function", 3)
+    \\  end
+    \\  bucket[#bucket + 1] = fn
+    \\end
+    \\function knot.on.peer_join(fn) add_hook(knot.on._peer_join, fn, "peer_join") end
+    \\function knot.on.peer_connect(fn) add_hook(knot.on._peer_connect, fn, "peer_connect") end
+    \\function knot.on.sync(fn) add_hook(knot.on._sync, fn, "sync") end
+    \\
+    \\_G.knot = knot
+    \\package.loaded["knot"] = knot
+    \\return knot
+;
+
+pub const StarterInitLua =
+    \\local knot = require("knot")
+    \\
+    \\-- Node identity & QUIC mesh settings
+    \\-- knot.node.name = "tron"
+    \\-- knot.node.role = "peer"          -- "peer" | "relay" | "admin"
+    \\-- knot.node.tags = { "dev" }
+    \\-- knot.listen = "0.0.0.0:7443"
+    \\-- knot.relays = { "hive.bresilla.com:7443" }
+    \\-- knot.fallback.http3 = true
+    \\
+    \\-- Overlay VPN (libvine — active in system mode, ignored in --userspace)
+    \\-- knot.vpn.enable = true
+    \\-- knot.vpn.interface = "knot0"
+    \\-- knot.vpn.dns = { enable = true, domain = "knot" }
+    \\-- knot.vpn.exit_node = false
+    \\-- knot.vpn.subnets = {}
+    \\
+    \\-- Zero-trust ACLs (keyed by rule name; default-deny once any rule exists)
+    \\-- knot.acl["dev-fleet"] = {
+    \\--   match = { tag = "dev" },
+    \\--   allow = { "vpn", "ssh", "exec", "sftp", "pipe:*", "rbsr:*", "proxy" },
+    \\-- }
+    \\
+    \\-- Lifecycle hooks
+    \\-- knot.on.peer_join(function(peer) end)
+    \\-- knot.on.sync(function(report) end)
+    \\
+;
+
+pub const LuaRuntime = struct {
+    allocator: std.mem.Allocator,
+    lua: *Lua,
+    config: cfg.Config,
+
+    pub fn init(allocator: std.mem.Allocator, paths: *const paths_mod.Paths, explicit_config: ?[]const u8) !LuaRuntime {
+        var lua = try Lua.init(allocator);
+        errdefer lua.deinit();
+        lua.openLibs();
+
+        try lua.doString(KnotPrelude);
+
+        var loaded_files: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (loaded_files.items) |f| allocator.free(f);
+            loaded_files.deinit(allocator);
+        }
+
+        const lua_dir = try paths.luaDir();
+        defer allocator.free(lua_dir);
+        if (compat.dirExists(lua_dir)) {
+            try prependPackagePath(allocator, lua, lua_dir);
+        }
+
+        if (explicit_config) |path| {
+            try execLuaFile(allocator, lua, path);
+            try loaded_files.append(allocator, try allocator.dupe(u8, path));
+        } else {
+            if (compat.fileExists("/etc/knot/init.lua")) {
+                try execLuaFile(allocator, lua, "/etc/knot/init.lua");
+                try loaded_files.append(allocator, try allocator.dupe(u8, "/etc/knot/init.lua"));
+            }
+            const user_cfg = try paths.userConfigFile();
+            defer allocator.free(user_cfg);
+            if (!std.mem.eql(u8, user_cfg, "/etc/knot/init.lua") and compat.fileExists(user_cfg)) {
+                try execLuaFile(allocator, lua, user_cfg);
+                try loaded_files.append(allocator, try allocator.dupe(u8, user_cfg));
+            }
+            const plugin_dir = try paths.pluginDir();
+            defer allocator.free(plugin_dir);
+            if (compat.dirExists(plugin_dir)) {
+                try loadPluginDir(allocator, lua, plugin_dir, &loaded_files);
+            }
+        }
+
+        var config = try extractConfig(allocator, lua);
+        config.loaded_files = loaded_files;
+
+        return .{
+            .allocator = allocator,
+            .lua = lua,
+            .config = config,
+        };
+    }
+
+    pub fn initFromSource(allocator: std.mem.Allocator, source: []const u8) !LuaRuntime {
+        var lua = try Lua.init(allocator);
+        errdefer lua.deinit();
+        lua.openLibs();
+        try lua.doString(KnotPrelude);
+
+        const z = try allocator.dupeSentinel(u8, source, 0);
+        defer allocator.free(z);
+        try lua.doString(z);
+
+        const config = try extractConfig(allocator, lua);
+        return .{
+            .allocator = allocator,
+            .lua = lua,
+            .config = config,
+        };
+    }
+
+    pub fn deinit(self: *LuaRuntime) void {
+        self.config.deinit();
+        self.lua.deinit();
+    }
+
+    pub fn fireHook(self: *LuaRuntime, bucket_name: [:0]const u8, fields: []const struct { [:0]const u8, []const u8 }) void {
+        const lua = self.lua;
+        const base = lua.getTop();
+        defer lua.setTop(base);
+
+        _ = lua.getGlobal("knot");
+        if (lua.typeOf(-1) != .table) return;
+        _ = lua.getField(-1, "on");
+        if (lua.typeOf(-1) != .table) return;
+        _ = lua.getField(-1, bucket_name);
+        if (lua.typeOf(-1) != .table) return;
+
+        const list_idx = lua.getTop();
+        var idx: i64 = 1;
+        while (true) : (idx += 1) {
+            _ = lua.getIndexRaw(list_idx, idx);
+            if (lua.typeOf(-1) == .nil) {
+                lua.pop(1);
+                break;
+            }
+            if (lua.typeOf(-1) == .function) {
+                lua.createTable(0, @intCast(fields.len));
+                for (fields) |kv| {
+                    _ = lua.pushString(kv[1]);
+                    lua.setField(-2, kv[0]);
+                }
+                lua.protectedCall(.{ .args = 1, .results = 0 }) catch {
+                    const msg = lua.toString(-1) catch "lua hook error";
+                    compat.printStderr(self.allocator, "knot: hook {s}[{d}] failed: {s}\n", .{ bucket_name, idx, msg });
+                    lua.pop(1);
+                };
+            } else {
+                lua.pop(1);
+            }
+        }
+    }
+};
+
+fn execLuaFile(allocator: std.mem.Allocator, lua: *Lua, path: []const u8) !void {
+    const raw = try compat.readFileAlloc(allocator, path, 2 * 1024 * 1024);
+    defer allocator.free(raw);
+    const z = try allocator.dupeSentinel(u8, raw, 0);
+    defer allocator.free(z);
+    lua.doString(z) catch {
+        const msg = lua.toString(-1) catch "unknown lua error";
+        compat.printStderr(allocator, "knot config ({s}): {s}\n", .{ path, msg });
+        lua.pop(1);
+        return error.LuaConfigError;
+    };
+}
+
+fn prependPackagePath(allocator: std.mem.Allocator, lua: *Lua, lua_dir: []const u8) !void {
+    const snippet = try std.fmt.allocPrint(allocator, "package.path = {f} .. '/?.lua;' .. {f} .. '/?/init.lua;' .. package.path", .{
+        std.zig.fmtString(lua_dir),
+        std.zig.fmtString(lua_dir),
+    });
+    defer allocator.free(snippet);
+    const z = try allocator.dupeSentinel(u8, snippet, 0);
+    defer allocator.free(z);
+    try lua.doString(z);
+}
+
+fn loadPluginDir(allocator: std.mem.Allocator, lua: *Lua, plugin_dir: []const u8, loaded: *std.ArrayList([]u8)) !void {
+    var dir = std.Io.Dir.cwd().openDir(compat.io(), plugin_dir, .{ .iterate = true }) catch return;
+    defer dir.close(compat.io());
+
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+
+    var it = dir.iterate();
+    while (try it.next(compat.io())) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".lua")) {
+            try names.append(allocator, try allocator.dupe(u8, entry.name));
+        }
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn less(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less);
+
+    for (names.items) |name| {
+        const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ plugin_dir, name });
+        defer allocator.free(full);
+        try execLuaFile(allocator, lua, full);
+        try loaded.append(allocator, try allocator.dupe(u8, full));
+    }
+}
+
+fn getStrField(allocator: std.mem.Allocator, lua: *Lua, tbl_idx: i32, field: [:0]const u8, default: []const u8) ![]u8 {
+    _ = lua.getField(tbl_idx, field);
+    defer lua.pop(1);
+    if (lua.typeOf(-1) == .string) {
+        const s = lua.toString(-1) catch default;
+        if (s.len > 0) return allocator.dupe(u8, s);
+    }
+    return allocator.dupe(u8, default);
+}
+
+fn getBoolField(lua: *Lua, tbl_idx: i32, field: [:0]const u8, default: bool) bool {
+    _ = lua.getField(tbl_idx, field);
+    defer lua.pop(1);
+    if (lua.typeOf(-1) == .boolean) return lua.toBoolean(-1);
+    return default;
+}
+
+fn getIntField(lua: *Lua, tbl_idx: i32, field: [:0]const u8, default: i64) i64 {
+    _ = lua.getField(tbl_idx, field);
+    defer lua.pop(1);
+    if (lua.typeOf(-1) == .number) {
+        return lua.toInteger(-1) catch default;
+    }
+    return default;
+}
+
+fn readStringList(allocator: std.mem.Allocator, lua: *Lua, tbl_idx: i32, out: *std.ArrayList([]u8)) !void {
+    if (lua.typeOf(tbl_idx) != .table) return;
+    var i: i64 = 1;
+    while (true) : (i += 1) {
+        _ = lua.getIndexRaw(tbl_idx, i);
+        defer lua.pop(1);
+        if (lua.typeOf(-1) == .nil) break;
+        if (lua.typeOf(-1) == .string) {
+            const s = lua.toString(-1) catch continue;
+            try out.append(allocator, try allocator.dupe(u8, s));
+        }
+    }
+}
+
+fn readStringListField(allocator: std.mem.Allocator, lua: *Lua, tbl_idx: i32, field: [:0]const u8, out: *std.ArrayList([]u8)) !void {
+    _ = lua.getField(tbl_idx, field);
+    defer lua.pop(1);
+    try readStringList(allocator, lua, lua.getTop(), out);
+}
+
+fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
+    const base = lua.getTop();
+    defer lua.setTop(base);
+
+    _ = lua.getGlobal("knot");
+    const root_idx = lua.getTop();
+
+    var host_buf: [256]u8 = undefined;
+    const default_host = compat.getHostname(&host_buf);
+
+    var node_name: []u8 = try allocator.dupe(u8, default_host);
+    var node_role: cfg.NodeRole = .peer;
+    var tags: std.ArrayList([]u8) = .empty;
+
+    _ = lua.getField(root_idx, "node");
+    if (lua.typeOf(-1) == .table) {
+        const nidx = lua.getTop();
+        const custom_name = try getStrField(allocator, lua, nidx, "name", "");
+        if (custom_name.len > 0) {
+            allocator.free(node_name);
+            node_name = custom_name;
+        } else {
+            allocator.free(custom_name);
+        }
+        const role_str = try getStrField(allocator, lua, nidx, "role", "peer");
+        defer allocator.free(role_str);
+        node_role = cfg.NodeRole.parse(role_str);
+        try readStringListField(allocator, lua, nidx, "tags", &tags);
+    }
+    lua.pop(1);
+
+    const listen = try getStrField(allocator, lua, root_idx, "listen", "0.0.0.0:7443");
+    var relays: std.ArrayList([]u8) = .empty;
+    try readStringListField(allocator, lua, root_idx, "relays", &relays);
+
+    const auto_trust = getBoolField(lua, root_idx, "auto_trust", false);
+    const timeout_raw = getIntField(lua, root_idx, "timeout_ms", 30_000);
+    const timeout_ms: u32 = if (timeout_raw > 0) @intCast(timeout_raw) else 30_000;
+
+    var fallback_http3 = true;
+    _ = lua.getField(root_idx, "fallback");
+    if (lua.typeOf(-1) == .table) {
+        fallback_http3 = getBoolField(lua, lua.getTop(), "http3", true);
+    }
+    lua.pop(1);
+
+    var vpn = cfg.VpnConfig{
+        .enable = false,
+        .interface = try allocator.dupe(u8, "knot0"),
+        .dns_enable = true,
+        .dns_domain = try allocator.dupe(u8, "knot"),
+        .exit_node = false,
+    };
+    _ = lua.getField(root_idx, "vpn");
+    if (lua.typeOf(-1) == .table) {
+        const vidx = lua.getTop();
+        vpn.enable = getBoolField(lua, vidx, "enable", false);
+        allocator.free(vpn.interface);
+        vpn.interface = try getStrField(allocator, lua, vidx, "interface", "knot0");
+        vpn.exit_node = getBoolField(lua, vidx, "exit_node", false);
+        try readStringListField(allocator, lua, vidx, "subnets", &vpn.subnets);
+        _ = lua.getField(vidx, "dns");
+        if (lua.typeOf(-1) == .table) {
+            const didx = lua.getTop();
+            vpn.dns_enable = getBoolField(lua, didx, "enable", true);
+            allocator.free(vpn.dns_domain);
+            vpn.dns_domain = try getStrField(allocator, lua, didx, "domain", "knot");
+        }
+        lua.pop(1);
+    }
+    lua.pop(1);
+
+    var acls: std.ArrayList(cfg.AclRule) = .empty;
+    _ = lua.getField(root_idx, "acl");
+    if (lua.typeOf(-1) == .table) {
+        const aidx = lua.getTop();
+        lua.pushNil();
+        while (lua.next(aidx)) {
+            defer lua.pop(1);
+            if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
+                const rname = lua.toString(-2) catch continue;
+                const ridx = lua.getTop();
+                var rule = cfg.AclRule{ .name = try allocator.dupe(u8, rname) };
+                try readStringListField(allocator, lua, ridx, "allow", &rule.allow);
+                _ = lua.getField(ridx, "match");
+                if (lua.typeOf(-1) == .table) {
+                    const midx = lua.getTop();
+                    const t = try getStrField(allocator, lua, midx, "tag", "");
+                    if (t.len > 0) rule.match_tag = t else allocator.free(t);
+                    const d = try getStrField(allocator, lua, midx, "did", "");
+                    if (d.len > 0) rule.match_did = d else allocator.free(d);
+                    const r = try getStrField(allocator, lua, midx, "role", "");
+                    defer allocator.free(r);
+                    if (r.len > 0) rule.match_role = cfg.NodeRole.parse(r);
+                }
+                lua.pop(1);
+                try acls.append(allocator, rule);
+            }
+        }
+    }
+    lua.pop(1);
+
+    var tools: std.ArrayList(cfg.ToolSpec) = .empty;
+    _ = lua.getField(root_idx, "tool");
+    if (lua.typeOf(-1) == .table) {
+        const tidx = lua.getTop();
+        lua.pushNil();
+        while (lua.next(tidx)) {
+            defer lua.pop(1);
+            if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
+                const tname = lua.toString(-2) catch continue;
+                const spec_idx = lua.getTop();
+                const mode_str = try getStrField(allocator, lua, spec_idx, "mode", "pipe");
+                defer allocator.free(mode_str);
+                const transport_str = try getStrField(allocator, lua, spec_idx, "transport", "stdio");
+                defer allocator.free(transport_str);
+                const ledger_str = try getStrField(allocator, lua, spec_idx, "ledger", "knot");
+                defer allocator.free(ledger_str);
+
+                var tool = cfg.ToolSpec{
+                    .name = try allocator.dupe(u8, tname),
+                    .mode = cfg.ToolMode.parse(mode_str),
+                    .transport = cfg.PipeTransport.parse(transport_str),
+                    .enabled = getBoolField(lua, spec_idx, "enabled", true),
+                    .relay = getBoolField(lua, spec_idx, "relay", false),
+                    .ledger_managed = !std.ascii.eqlIgnoreCase(ledger_str, "tool"),
+                };
+                try readStringListField(allocator, lua, spec_idx, "local_cmd", &tool.local_cmd);
+                try readStringListField(allocator, lua, spec_idx, "remote_cmd", &tool.remote_cmd);
+                try readStringListField(allocator, lua, spec_idx, "adapter", &tool.adapter_cmd);
+                try readStringListField(allocator, lua, spec_idx, "scopes", &tool.scopes);
+
+                _ = lua.getField(spec_idx, "sandbox");
+                if (lua.typeOf(-1) == .table) {
+                    const sidx = lua.getTop();
+                    tool.sandbox.landlock = getBoolField(lua, sidx, "landlock", true);
+                    try readStringListField(allocator, lua, sidx, "read", &tool.sandbox.read);
+                    try readStringListField(allocator, lua, sidx, "read_write", &tool.sandbox.read_write);
+                }
+                lua.pop(1);
+                try tools.append(allocator, tool);
+            }
+        }
+    }
+    lua.pop(1);
+
+    var tunnels: std.ArrayList(cfg.TunnelSpec) = .empty;
+    _ = lua.getField(root_idx, "tunnel");
+    if (lua.typeOf(-1) == .table) {
+        const tidx = lua.getTop();
+        lua.pushNil();
+        while (lua.next(tidx)) {
+            defer lua.pop(1);
+            if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
+                const name = lua.toString(-2) catch continue;
+                const sidx = lua.getTop();
+                const kind_str = try getStrField(allocator, lua, sidx, "kind", "local");
+                defer allocator.free(kind_str);
+                try tunnels.append(allocator, .{
+                    .name = try allocator.dupe(u8, name),
+                    .peer = try getStrField(allocator, lua, sidx, "peer", ""),
+                    .kind = cfg.TunnelKind.parse(kind_str),
+                    .spec = try getStrField(allocator, lua, sidx, "spec", ""),
+                });
+            }
+        }
+    }
+    lua.pop(1);
+
+    var exposes: std.ArrayList(cfg.ExposeSpec) = .empty;
+    _ = lua.getField(root_idx, "expose");
+    if (lua.typeOf(-1) == .table) {
+        const eidx = lua.getTop();
+        lua.pushNil();
+        while (lua.next(eidx)) {
+            defer lua.pop(1);
+            if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
+                const name = lua.toString(-2) catch continue;
+                const sidx = lua.getTop();
+                const port_i = getIntField(lua, sidx, "port", 0);
+                var exp = cfg.ExposeSpec{
+                    .name = try allocator.dupe(u8, name),
+                    .local_port = if (port_i > 0 and port_i <= 65535) @intCast(port_i) else 0,
+                };
+                try readStringListField(allocator, lua, sidx, "allow", &exp.allow_tags);
+                try exposes.append(allocator, exp);
+            }
+        }
+    }
+    lua.pop(1);
+
+    return .{
+        .allocator = allocator,
+        .node_name = node_name,
+        .node_role = node_role,
+        .tags = tags,
+        .listen = listen,
+        .relays = relays,
+        .fallback_http3 = fallback_http3,
+        .auto_trust = auto_trust,
+        .timeout_ms = timeout_ms,
+        .vpn = vpn,
+        .acls = acls,
+        .tools = tools,
+        .tunnels = tunnels,
+        .exposes = exposes,
+    };
+}
+
+test "lua runtime loads registration-style init.lua and hooks" {
+    const allocator = std.testing.allocator;
+    const script =
+        \\local knot = require("knot")
+        \\knot.node.name = "tron"
+        \\knot.node.role = "admin"
+        \\knot.node.tags = { "dev", "workstation" }
+        \\knot.listen = "0.0.0.0:7444"
+        \\knot.relays = { "hive.bresilla.com:7443" }
+        \\knot.vpn.enable = true
+        \\knot.acl["dev"] = { match = { tag = "dev" }, allow = { "ssh", "pipe:*" } }
+        \\knot.tunnel["pg"] = { peer = "core", kind = "local", spec = "5432:127.0.0.1:5432" }
+        \\__hook_peer = ""
+        \\knot.on.peer_join(function(p) __hook_peer = p.name end)
+    ;
+    var rt = try LuaRuntime.initFromSource(allocator, script);
+    defer rt.deinit();
+
+    try std.testing.expectEqualStrings("tron", rt.config.node_name);
+    try std.testing.expectEqual(cfg.NodeRole.admin, rt.config.node_role);
+    try std.testing.expectEqualStrings("0.0.0.0:7444", rt.config.listen);
+    try std.testing.expect(rt.config.vpn.enable);
+    try std.testing.expect(rt.config.findTool("desk") != null);
+    try std.testing.expect(rt.config.findTool("hexe") != null);
+    try std.testing.expect(rt.config.findTunnel("pg") != null);
+
+    const dev_tags = [_][]const u8{"dev"};
+    try std.testing.expect(rt.config.allowsCapability("did:key:z1", .peer, &dev_tags, "pipe:hexe"));
+    try std.testing.expect(!rt.config.allowsCapability("did:key:z1", .peer, &dev_tags, "rbsr:desk"));
+
+    rt.fireHook("_peer_join", &.{.{ "name", "laptop" }});
+    _ = rt.lua.getGlobal("__hook_peer");
+    defer rt.lua.pop(1);
+    try std.testing.expectEqualStrings("laptop", try rt.lua.toString(-1));
+}

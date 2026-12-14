@@ -1,0 +1,516 @@
+const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
+const liblink = @import("liblink");
+const compat = @import("../core/compat.zig");
+const config_mod = @import("../core/lua/config.zig");
+const wire = @import("../mesh/wire.zig");
+const qs = @import("../mesh/quic_session.zig");
+const peer_mgr = @import("../mesh/peer_mgr.zig");
+
+const attached = liblink.attached;
+
+const SshMode = enum {
+    awaiting_req,
+    exec_running,
+    pty_running,
+    cp_put,
+    done,
+};
+
+pub const ActiveSshStream = struct {
+    allocator: std.mem.Allocator,
+    session: *qs.PeerSession,
+    stream_id: u64,
+    mode: SshMode = .awaiting_req,
+    rx_buf: std.ArrayList(u8) = .empty,
+
+    // Active child state (exec or pty)
+    child_pid: posix.pid_t = 0,
+    stdin_fd: posix.fd_t = -1,
+    stdout_fd: posix.fd_t = -1,
+    stderr_fd: posix.fd_t = -1,
+    pty: ?liblink.platform.pty.Pty = null,
+
+    // Active cp_put state
+    cp_path: ?[]u8 = null,
+    cp_mode: u32 = 0o644,
+    cp_data: std.ArrayList(u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActiveSshStream {
+        const s = try allocator.create(ActiveSshStream);
+        s.* = .{
+            .allocator = allocator,
+            .session = session,
+            .stream_id = stream_id,
+        };
+        return s;
+    }
+
+    pub fn deinit(self: *ActiveSshStream) void {
+        self.rx_buf.deinit(self.allocator);
+        if (self.stdin_fd >= 0) compat.closeFd(self.stdin_fd);
+        if (self.stdout_fd >= 0) compat.closeFd(self.stdout_fd);
+        if (self.stderr_fd >= 0) compat.closeFd(self.stderr_fd);
+        if (self.pty) |*p| p.deinit();
+        if (self.cp_path) |p| self.allocator.free(p);
+        self.cp_data.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+
+    pub fn tick(self: *ActiveSshStream, mgr: *peer_mgr.PeerManager) bool {
+        if (self.mode == .done) return false;
+
+        // Pull available bytes from QUIC stream.
+        var tmp: [8192]u8 = undefined;
+        var stream_eof = false;
+        while (true) {
+            const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
+                if (err == error.StreamClosed) stream_eof = true;
+                break;
+            };
+            if (n == 0) break;
+            self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
+        }
+
+        // Handle incoming frames.
+        while (attached.tryPopFrame(self.allocator, &self.rx_buf) catch null) |frame_val| {
+            var frame = frame_val;
+            defer frame.deinit(self.allocator);
+            self.handleFrame(mgr, frame) catch |err| {
+                attached.sendFrame(&self.session.transport, self.stream_id, .err, @errorName(err)) catch {};
+                self.session.transport.closeStream(self.stream_id) catch {};
+                self.mode = .done;
+                return false;
+            };
+        }
+
+        // Pump child output back over QUIC stream.
+        switch (self.mode) {
+            .exec_running => self.pumpExec(),
+            .pty_running => self.pumpPty(),
+            else => {},
+        }
+
+        if (stream_eof and self.mode == .awaiting_req) {
+            self.mode = .done;
+        }
+        return self.mode != .done;
+    }
+
+    fn handleFrame(self: *ActiveSshStream, mgr: *peer_mgr.PeerManager, frame: attached.Frame) !void {
+        const peer = mgr.roster.findPeerByDid(self.session.peer_did);
+
+        switch (self.mode) {
+            .awaiting_req => switch (frame.msg_type) {
+                .req_exec => {
+                    if (peer) |p| if (!p.allowsCapability(mgr.config, "exec")) return error.AccessDenied;
+                    const req = try attached.decodeExecReq(frame.payload);
+                    const spawned = try attached.spawnExec(req.cd, req.cmd);
+                    self.child_pid = spawned.pid;
+                    self.stdin_fd = spawned.stdin_fd;
+                    self.stdout_fd = spawned.stdout_fd;
+                    self.stderr_fd = spawned.stderr_fd;
+                    self.mode = .exec_running;
+                },
+                .req_pty => {
+                    if (peer) |p| if (!p.allowsCapability(mgr.config, "ssh")) return error.AccessDenied;
+                    const req = try attached.decodePtyReq(frame.payload);
+                    const spawned = try attached.spawnPty(self.allocator, req.rows, req.cols, req.term, req.cd, req.cmd);
+                    self.child_pid = spawned.pid;
+                    self.pty = spawned.pty;
+                    self.mode = .pty_running;
+                },
+                .req_cp_put => {
+                    if (peer) |p| if (!p.allowsCapability(mgr.config, "sftp")) return error.AccessDenied;
+                    const req = try attached.decodeCpPutReq(frame.payload);
+                    self.cp_path = try compat.expandTilde(self.allocator, req.path);
+                    self.cp_mode = if (req.mode == 0) 0o644 else req.mode;
+                    self.mode = .cp_put;
+                },
+                .req_cp_get => {
+                    if (peer) |p| if (!p.allowsCapability(mgr.config, "sftp")) return error.AccessDenied;
+                    const exp = try compat.expandTilde(self.allocator, frame.payload);
+                    defer self.allocator.free(exp);
+                    const data = try compat.readFileAlloc(self.allocator, exp, 128 * 1024 * 1024);
+                    defer self.allocator.free(data);
+
+                    var off: usize = 0;
+                    while (off < data.len) {
+                        const chunk = @min(data.len - off, 32 * 1024);
+                        try attached.sendFrame(&self.session.transport, self.stream_id, .data, data[off .. off + chunk]);
+                        off += chunk;
+                    }
+                    try attached.sendFrame(&self.session.transport, self.stream_id, .eof, "");
+                    const exit_b = [_]u8{0};
+                    try attached.sendFrame(&self.session.transport, self.stream_id, .exit, &exit_b);
+                    try self.session.transport.closeStream(self.stream_id);
+                    self.mode = .done;
+                },
+                else => return error.UnexpectedFrame,
+            },
+            .exec_running => switch (frame.msg_type) {
+                .data => {
+                    if (self.stdin_fd >= 0 and frame.payload.len > 0) {
+                        compat.writeAllFd(self.stdin_fd, frame.payload) catch {};
+                    }
+                },
+                .eof => {
+                    if (self.stdin_fd >= 0) {
+                        compat.closeFd(self.stdin_fd);
+                        self.stdin_fd = -1;
+                    }
+                },
+                else => {},
+            },
+            .pty_running => switch (frame.msg_type) {
+                .data => {
+                    if (self.pty) |*p| {
+                        if (frame.payload.len > 0) _ = p.write(frame.payload) catch {};
+                    }
+                },
+                .winch => {
+                    if (frame.payload.len >= 4) {
+                        const rows = std.mem.readInt(u16, frame.payload[0..2], .big);
+                        const cols = std.mem.readInt(u16, frame.payload[2..4], .big);
+                        if (self.pty) |*p| p.setWindowSize(rows, cols) catch {};
+                    }
+                },
+                .eof => {
+                    if (self.pty) |*p| _ = p.write(&[_]u8{0x04}) catch {};
+                },
+                else => {},
+            },
+            .cp_put => switch (frame.msg_type) {
+                .data => try self.cp_data.appendSlice(self.allocator, frame.payload),
+                .eof => {
+                    try compat.writeFileAtomic(self.allocator, self.cp_path.?, self.cp_data.items, self.cp_mode);
+                    const exit_b = [_]u8{0};
+                    try attached.sendFrame(&self.session.transport, self.stream_id, .exit, &exit_b);
+                    try self.session.transport.closeStream(self.stream_id);
+                    self.mode = .done;
+                },
+                else => {},
+            },
+            .done => {},
+        }
+    }
+
+    fn pumpExec(self: *ActiveSshStream) void {
+        var buf: [8192]u8 = undefined;
+        if (self.stdout_fd >= 0) {
+            while (true) {
+                const rc = linux.read(self.stdout_fd, &buf, buf.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    compat.closeFd(self.stdout_fd);
+                    self.stdout_fd = -1;
+                    break;
+                }
+                attached.sendFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+            }
+        }
+        if (self.stderr_fd >= 0) {
+            while (true) {
+                const rc = linux.read(self.stderr_fd, &buf, buf.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    compat.closeFd(self.stderr_fd);
+                    self.stderr_fd = -1;
+                    break;
+                }
+                attached.sendFrame(&self.session.transport, self.stream_id, .stderr, buf[0..rc]) catch {};
+            }
+        }
+        var status: i32 = 0;
+        const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
+        if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
+            // Drain any final buffered stdout/stderr before sending EXIT.
+            if (self.stdout_fd >= 0) {
+                while (true) {
+                    const rc = linux.read(self.stdout_fd, &buf, buf.len);
+                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+                    attached.sendFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+                }
+                compat.closeFd(self.stdout_fd);
+                self.stdout_fd = -1;
+            }
+            if (self.stderr_fd >= 0) {
+                while (true) {
+                    const rc = linux.read(self.stderr_fd, &buf, buf.len);
+                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+                    attached.sendFrame(&self.session.transport, self.stream_id, .stderr, buf[0..rc]) catch {};
+                }
+                compat.closeFd(self.stderr_fd);
+                self.stderr_fd = -1;
+            }
+            const ustatus: u32 = @bitCast(status);
+            const code: u8 = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
+            const exit_b = [_]u8{code};
+            attached.sendFrame(&self.session.transport, self.stream_id, .eof, "") catch {};
+            attached.sendFrame(&self.session.transport, self.stream_id, .exit, &exit_b) catch {};
+            self.session.transport.closeStream(self.stream_id) catch {};
+            self.mode = .done;
+        }
+    }
+
+    fn pumpPty(self: *ActiveSshStream) void {
+        var buf: [8192]u8 = undefined;
+        if (self.pty) |*p| {
+            while (true) {
+                const rc = linux.read(p.master_fd, &buf, buf.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) break;
+                attached.sendFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+            }
+        }
+        var status: i32 = 0;
+        const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
+        if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
+            if (self.pty) |*p| {
+                while (true) {
+                    const rc = linux.read(p.master_fd, &buf, buf.len);
+                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+                    attached.sendFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+                }
+            }
+            const ustatus: u32 = @bitCast(status);
+            const code: u8 = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
+            const exit_b = [_]u8{code};
+            attached.sendFrame(&self.session.transport, self.stream_id, .eof, "") catch {};
+            attached.sendFrame(&self.session.transport, self.stream_id, .exit, &exit_b) catch {};
+            self.session.transport.closeStream(self.stream_id) catch {};
+            self.mode = .done;
+        }
+    }
+};
+
+pub const ExecOutput = struct {
+    exit_code: u8 = 0,
+    stdout: []u8,
+    stderr: []u8,
+
+    pub fn deinit(self: *ExecOutput, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+    }
+};
+
+pub fn clientExec(
+    allocator: std.mem.Allocator,
+    mgr: *peer_mgr.PeerManager,
+    sess: *qs.PeerSession,
+    cd: []const u8,
+    cmd: []const u8,
+    timeout_ms: u32,
+) !ExecOutput {
+    const sid = try sess.transport.openStream();
+    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+    const req = try attached.encodeExecReq(allocator, cd, cmd);
+    defer allocator.free(req);
+    try attached.sendFrame(&sess.transport, sid, .req_exec, req);
+    try attached.sendFrame(&sess.transport, sid, .eof, "");
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var out_buf: std.ArrayList(u8) = .empty;
+    errdefer out_buf.deinit(allocator);
+    var err_buf: std.ArrayList(u8) = .empty;
+    errdefer err_buf.deinit(allocator);
+
+    const deadline = compat.nowMs() + @as(i64, timeout_ms);
+    var tmp: [8192]u8 = undefined;
+    while (compat.nowMs() < deadline) {
+        try mgr.tick(10);
+        while (true) {
+            const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
+            if (n == 0) break;
+            try rx_buf.appendSlice(allocator, tmp[0..n]);
+        }
+        while (try attached.tryPopFrame(allocator, &rx_buf)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            switch (frame.msg_type) {
+                .data => try out_buf.appendSlice(allocator, frame.payload),
+                .stderr => try err_buf.appendSlice(allocator, frame.payload),
+                .err => return error.RemoteExecFailed,
+                .exit => {
+                    const code: u8 = if (frame.payload.len > 0) frame.payload[0] else 0;
+                    return .{
+                        .exit_code = code,
+                        .stdout = try out_buf.toOwnedSlice(allocator),
+                        .stderr = try err_buf.toOwnedSlice(allocator),
+                    };
+                },
+                else => {},
+            }
+        }
+    }
+    return error.ExecTimeout;
+}
+
+pub fn clientPtyCommand(
+    allocator: std.mem.Allocator,
+    mgr: *peer_mgr.PeerManager,
+    sess: *qs.PeerSession,
+    rows: u16,
+    cols: u16,
+    cd: []const u8,
+    cmd: []const u8,
+    interactive_stdio: bool,
+    timeout_ms: u32,
+) !ExecOutput {
+    const sid = try sess.transport.openStream();
+    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+    const term = compat.getenv("TERM") orelse "xterm-256color";
+    const req = try attached.encodePtyReq(allocator, rows, cols, term, cd, cmd);
+    defer allocator.free(req);
+    try attached.sendFrame(&sess.transport, sid, .req_pty, req);
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var out_buf: std.ArrayList(u8) = .empty;
+    errdefer out_buf.deinit(allocator);
+
+    const deadline = compat.nowMs() + @as(i64, timeout_ms);
+    var tmp: [8192]u8 = undefined;
+    var in_tmp: [1024]u8 = undefined;
+
+    while (interactive_stdio or compat.nowMs() < deadline) {
+        try mgr.tick(10);
+
+        if (interactive_stdio and wire.pollFdReadable(posix.STDIN_FILENO, 0)) {
+            const rc = linux.read(posix.STDIN_FILENO, &in_tmp, in_tmp.len);
+            if (linux.errno(rc) == .SUCCESS) {
+                if (rc == 0) {
+                    try attached.sendFrame(&sess.transport, sid, .eof, "");
+                } else {
+                    try attached.sendFrame(&sess.transport, sid, .data, in_tmp[0..rc]);
+                }
+            }
+        }
+
+        while (true) {
+            const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
+            if (n == 0) break;
+            try rx_buf.appendSlice(allocator, tmp[0..n]);
+        }
+        while (try attached.tryPopFrame(allocator, &rx_buf)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            switch (frame.msg_type) {
+                .data => {
+                    if (interactive_stdio) {
+                        compat.writeStdout(frame.payload);
+                    } else {
+                        try out_buf.appendSlice(allocator, frame.payload);
+                    }
+                },
+                .err => return error.RemotePtyFailed,
+                .exit => {
+                    const code: u8 = if (frame.payload.len > 0) frame.payload[0] else 0;
+                    return .{
+                        .exit_code = code,
+                        .stdout = try out_buf.toOwnedSlice(allocator),
+                        .stderr = try allocator.dupe(u8, ""),
+                    };
+                },
+                else => {},
+            }
+        }
+    }
+    return error.PtyTimeout;
+}
+
+pub fn clientCpPush(
+    allocator: std.mem.Allocator,
+    mgr: *peer_mgr.PeerManager,
+    sess: *qs.PeerSession,
+    local_path: []const u8,
+    remote_path: []const u8,
+    timeout_ms: u32,
+) !usize {
+    const data = try compat.readFileAlloc(allocator, local_path, 128 * 1024 * 1024);
+    defer allocator.free(data);
+
+    const sid = try sess.transport.openStream();
+    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+    const req = try attached.encodeCpPutReq(allocator, 0o644, remote_path);
+    defer allocator.free(req);
+    try attached.sendFrame(&sess.transport, sid, .req_cp_put, req);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const chunk = @min(data.len - off, 32 * 1024);
+        try attached.sendFrame(&sess.transport, sid, .data, data[off .. off + chunk]);
+        off += chunk;
+        try mgr.tick(1);
+    }
+    try attached.sendFrame(&sess.transport, sid, .eof, "");
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    const deadline = compat.nowMs() + @as(i64, timeout_ms);
+    var tmp: [4096]u8 = undefined;
+    while (compat.nowMs() < deadline) {
+        try mgr.tick(10);
+        while (true) {
+            const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
+            if (n == 0) break;
+            try rx_buf.appendSlice(allocator, tmp[0..n]);
+        }
+        while (try attached.tryPopFrame(allocator, &rx_buf)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            if (frame.msg_type == .err) return error.RemoteCpFailed;
+            if (frame.msg_type == .exit) return data.len;
+        }
+    }
+    return error.CpTimeout;
+}
+
+pub fn clientCpPull(
+    allocator: std.mem.Allocator,
+    mgr: *peer_mgr.PeerManager,
+    sess: *qs.PeerSession,
+    remote_path: []const u8,
+    local_path: []const u8,
+    timeout_ms: u32,
+) !usize {
+    const sid = try sess.transport.openStream();
+    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+    try attached.sendFrame(&sess.transport, sid, .req_cp_get, remote_path);
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var file_buf: std.ArrayList(u8) = .empty;
+    defer file_buf.deinit(allocator);
+
+    const deadline = compat.nowMs() + @as(i64, timeout_ms);
+    var tmp: [8192]u8 = undefined;
+    while (compat.nowMs() < deadline) {
+        try mgr.tick(10);
+        while (true) {
+            const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
+            if (n == 0) break;
+            try rx_buf.appendSlice(allocator, tmp[0..n]);
+        }
+        while (try attached.tryPopFrame(allocator, &rx_buf)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            switch (frame.msg_type) {
+                .data => try file_buf.appendSlice(allocator, frame.payload),
+                .err => return error.RemoteCpFailed,
+                .exit => {
+                    try compat.writeFileAtomic(allocator, local_path, file_buf.items, 0o644);
+                    return file_buf.items.len;
+                },
+                else => {},
+            }
+        }
+    }
+    return error.CpTimeout;
+}

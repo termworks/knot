@@ -1,0 +1,685 @@
+const std = @import("std");
+const libself = @import("libself");
+const compat = @import("../core/compat.zig");
+const config_mod = @import("../core/lua/config.zig");
+const identity_mod = @import("identity.zig");
+const wire = @import("wire.zig");
+
+pub const AttestationAction = enum {
+    trust,
+    revoke,
+    update,
+
+    pub fn parse(s: []const u8) !AttestationAction {
+        if (std.mem.eql(u8, s, "trust")) return .trust;
+        if (std.mem.eql(u8, s, "revoke")) return .revoke;
+        if (std.mem.eql(u8, s, "update")) return .update;
+        return error.InvalidAction;
+    }
+
+    pub fn asStr(self: AttestationAction) []const u8 {
+        return switch (self) {
+            .trust => "trust",
+            .revoke => "revoke",
+            .update => "update",
+        };
+    }
+};
+
+pub const PeerStatus = enum {
+    trusted,
+    revoked,
+
+    pub fn asStr(self: PeerStatus) []const u8 {
+        return switch (self) {
+            .trusted => "trusted",
+            .revoked => "revoked",
+        };
+    }
+};
+
+pub const Attestation = struct {
+    version: u8 = 1,
+    seq: u64,
+    ts: i64,
+    action: AttestationAction,
+    issuer_did: []u8,
+    subject_did: []u8,
+    subject_name: []u8,
+    role: config_mod.NodeRole,
+    tags: std.ArrayList([]u8) = .empty,
+    allow: std.ArrayList([]u8) = .empty,
+    overlay_ipv4: []u8,
+    overlay_ipv6: []u8,
+    endpoints: std.ArrayList([]u8) = .empty,
+    subnets: std.ArrayList([]u8) = .empty,
+    exit_node: bool = false,
+    sig_b64: []u8,
+
+    pub fn deinit(self: *Attestation, allocator: std.mem.Allocator) void {
+        allocator.free(self.issuer_did);
+        allocator.free(self.subject_did);
+        allocator.free(self.subject_name);
+        for (self.tags.items) |s| allocator.free(s);
+        self.tags.deinit(allocator);
+        for (self.allow.items) |s| allocator.free(s);
+        self.allow.deinit(allocator);
+        allocator.free(self.overlay_ipv4);
+        allocator.free(self.overlay_ipv6);
+        for (self.endpoints.items) |s| allocator.free(s);
+        self.endpoints.deinit(allocator);
+        for (self.subnets.items) |s| allocator.free(s);
+        self.subnets.deinit(allocator);
+        allocator.free(self.sig_b64);
+    }
+
+    pub fn clone(self: *const Attestation, allocator: std.mem.Allocator) !Attestation {
+        var out = Attestation{
+            .version = self.version,
+            .seq = self.seq,
+            .ts = self.ts,
+            .action = self.action,
+            .issuer_did = try allocator.dupe(u8, self.issuer_did),
+            .subject_did = try allocator.dupe(u8, self.subject_did),
+            .subject_name = try allocator.dupe(u8, self.subject_name),
+            .role = self.role,
+            .overlay_ipv4 = try allocator.dupe(u8, self.overlay_ipv4),
+            .overlay_ipv6 = try allocator.dupe(u8, self.overlay_ipv6),
+            .exit_node = self.exit_node,
+            .sig_b64 = try allocator.dupe(u8, self.sig_b64),
+        };
+        errdefer out.deinit(allocator);
+        for (self.tags.items) |s| try out.tags.append(allocator, try allocator.dupe(u8, s));
+        for (self.allow.items) |s| try out.allow.append(allocator, try allocator.dupe(u8, s));
+        for (self.endpoints.items) |s| try out.endpoints.append(allocator, try allocator.dupe(u8, s));
+        for (self.subnets.items) |s| try out.subnets.append(allocator, try allocator.dupe(u8, s));
+        return out;
+    }
+
+    pub fn signingBytes(self: *const Attestation, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        const tags_j = try std.mem.join(allocator, ",", self.tags.items);
+        defer allocator.free(tags_j);
+        const allow_j = try std.mem.join(allocator, ",", self.allow.items);
+        defer allocator.free(allow_j);
+        const ep_j = try std.mem.join(allocator, ",", self.endpoints.items);
+        defer allocator.free(ep_j);
+        const sub_j = try std.mem.join(allocator, ",", self.subnets.items);
+        defer allocator.free(sub_j);
+
+        const text = try std.fmt.allocPrint(
+            allocator,
+            "tw-roster/1\n{d}\n{d}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}",
+            .{
+                self.seq,
+                self.ts,
+                self.action.asStr(),
+                self.issuer_did,
+                self.subject_did,
+                self.subject_name,
+                self.role.asStr(),
+                tags_j,
+                allow_j,
+                self.overlay_ipv4,
+                self.overlay_ipv6,
+                ep_j,
+                sub_j,
+                if (self.exit_node) "1" else "0",
+            },
+        );
+        defer allocator.free(text);
+        try out.appendSlice(allocator, text);
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn verify(self: *const Attestation, allocator: std.mem.Allocator) bool {
+        if (self.version != 1) return false;
+        const msg = self.signingBytes(allocator) catch return false;
+        defer allocator.free(msg);
+        var sig: [64]u8 = undefined;
+        const dec_len = std.base64.standard.Decoder.calcSizeForSlice(self.sig_b64) catch return false;
+        if (dec_len != 64) return false;
+        std.base64.standard.Decoder.decode(&sig, self.sig_b64) catch return false;
+        return identity_mod.verifyDidSignature(allocator, self.issuer_did, msg, sig);
+    }
+
+    pub fn appendJson(self: *const Attestation, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        try out.appendSlice(allocator, "{\"v\":1,\"seq\":");
+        var nbuf: [32]u8 = undefined;
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.seq}));
+        try out.appendSlice(allocator, ",\"ts\":");
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.ts}));
+        try out.appendSlice(allocator, ",\"action\":");
+        try wire.jsonEscapeAppend(allocator, out, self.action.asStr());
+        try out.appendSlice(allocator, ",\"issuer\":");
+        try wire.jsonEscapeAppend(allocator, out, self.issuer_did);
+        try out.appendSlice(allocator, ",\"subject\":");
+        try wire.jsonEscapeAppend(allocator, out, self.subject_did);
+        try out.appendSlice(allocator, ",\"name\":");
+        try wire.jsonEscapeAppend(allocator, out, self.subject_name);
+        try out.appendSlice(allocator, ",\"role\":");
+        try wire.jsonEscapeAppend(allocator, out, self.role.asStr());
+        try out.appendSlice(allocator, ",\"tags\":");
+        try appendJsonStringList(allocator, out, self.tags.items);
+        try out.appendSlice(allocator, ",\"allow\":");
+        try appendJsonStringList(allocator, out, self.allow.items);
+        try out.appendSlice(allocator, ",\"overlay_ipv4\":");
+        try wire.jsonEscapeAppend(allocator, out, self.overlay_ipv4);
+        try out.appendSlice(allocator, ",\"overlay_ipv6\":");
+        try wire.jsonEscapeAppend(allocator, out, self.overlay_ipv6);
+        try out.appendSlice(allocator, ",\"endpoints\":");
+        try appendJsonStringList(allocator, out, self.endpoints.items);
+        try out.appendSlice(allocator, ",\"subnets\":");
+        try appendJsonStringList(allocator, out, self.subnets.items);
+        try out.appendSlice(allocator, ",\"exit_node\":");
+        try out.appendSlice(allocator, if (self.exit_node) "true" else "false");
+        try out.appendSlice(allocator, ",\"sig\":");
+        try wire.jsonEscapeAppend(allocator, out, self.sig_b64);
+        try out.append(allocator, '}');
+    }
+
+    pub fn fromJsonValue(allocator: std.mem.Allocator, val: std.json.Value) !Attestation {
+        if (val != .object) return error.InvalidAttestation;
+        const obj = val.object;
+        const seq_v = obj.get("seq") orelse return error.InvalidAttestation;
+        const ts_v = obj.get("ts") orelse return error.InvalidAttestation;
+        const action_s = getJsonStr(obj, "action") orelse return error.InvalidAttestation;
+        const issuer_s = getJsonStr(obj, "issuer") orelse return error.InvalidAttestation;
+        const subject_s = getJsonStr(obj, "subject") orelse return error.InvalidAttestation;
+        const name_s = getJsonStr(obj, "name") orelse "";
+        const role_s = getJsonStr(obj, "role") orelse "peer";
+        const ip4_s = getJsonStr(obj, "overlay_ipv4") orelse "";
+        const ip6_s = getJsonStr(obj, "overlay_ipv6") orelse "";
+        const sig_s = getJsonStr(obj, "sig") orelse return error.InvalidAttestation;
+        const exit_node = if (obj.get("exit_node")) |b| (b == .bool and b.bool) else false;
+
+        var att = Attestation{
+            .version = 1,
+            .seq = if (seq_v == .integer and seq_v.integer >= 0) @intCast(seq_v.integer) else return error.InvalidAttestation,
+            .ts = if (ts_v == .integer) ts_v.integer else return error.InvalidAttestation,
+            .action = try AttestationAction.parse(action_s),
+            .issuer_did = try allocator.dupe(u8, issuer_s),
+            .subject_did = try allocator.dupe(u8, subject_s),
+            .subject_name = try allocator.dupe(u8, name_s),
+            .role = config_mod.NodeRole.parse(role_s),
+            .overlay_ipv4 = try allocator.dupe(u8, ip4_s),
+            .overlay_ipv6 = try allocator.dupe(u8, ip6_s),
+            .exit_node = exit_node,
+            .sig_b64 = try allocator.dupe(u8, sig_s),
+        };
+        errdefer att.deinit(allocator);
+        try parseJsonStringList(allocator, obj.get("tags"), &att.tags);
+        try parseJsonStringList(allocator, obj.get("allow"), &att.allow);
+        try parseJsonStringList(allocator, obj.get("endpoints"), &att.endpoints);
+        try parseJsonStringList(allocator, obj.get("subnets"), &att.subnets);
+        return att;
+    }
+};
+
+pub const PeerEntry = struct {
+    did: []u8,
+    name: []u8,
+    role: config_mod.NodeRole = .peer,
+    status: PeerStatus = .trusted,
+    last_seq: u64 = 0,
+    tags: std.ArrayList([]u8) = .empty,
+    allow: std.ArrayList([]u8) = .empty,
+    overlay_ipv4: []u8,
+    overlay_ipv6: []u8,
+    endpoints: std.ArrayList([]u8) = .empty,
+    subnets: std.ArrayList([]u8) = .empty,
+    exit_node: bool = false,
+
+    pub fn deinit(self: *PeerEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.did);
+        allocator.free(self.name);
+        for (self.tags.items) |s| allocator.free(s);
+        self.tags.deinit(allocator);
+        for (self.allow.items) |s| allocator.free(s);
+        self.allow.deinit(allocator);
+        allocator.free(self.overlay_ipv4);
+        allocator.free(self.overlay_ipv6);
+        for (self.endpoints.items) |s| allocator.free(s);
+        self.endpoints.deinit(allocator);
+        for (self.subnets.items) |s| allocator.free(s);
+        self.subnets.deinit(allocator);
+    }
+
+    pub fn hasTag(self: *const PeerEntry, tag: []const u8) bool {
+        for (self.tags.items) |t| {
+            if (std.mem.eql(u8, t, tag)) return true;
+        }
+        return false;
+    }
+
+    pub fn allowsCapability(self: *const PeerEntry, cfg: *const config_mod.Config, capability: []const u8) bool {
+        if (self.status != .trusted) return false;
+        if (self.role == .admin) return true;
+        // If explicit capabilities were granted in the peer's signed attestation, enforce them.
+        if (self.allow.items.len > 0) {
+            var granted = false;
+            for (self.allow.items) |pat| {
+                if (config_mod.capMatches(pat, capability)) {
+                    granted = true;
+                    break;
+                }
+            }
+            if (!granted) return false;
+        }
+        return cfg.allowsCapability(self.did, self.role, self.tags.items, capability);
+    }
+};
+
+pub const MergeOutcome = enum {
+    ignored,
+    added,
+    revoked,
+};
+
+pub const Roster = struct {
+    allocator: std.mem.Allocator,
+    self_did: []u8,
+    next_seq: u64 = 1,
+    attestations: std.ArrayList(Attestation) = .empty,
+    peers: std.ArrayList(PeerEntry) = .empty,
+    trust_store: libself.TrustStore,
+
+    pub fn init(allocator: std.mem.Allocator, self_did: []const u8) !Roster {
+        return .{
+            .allocator = allocator,
+            .self_did = try allocator.dupe(u8, self_did),
+            .trust_store = libself.TrustStore.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *Roster) void {
+        self.allocator.free(self.self_did);
+        for (self.attestations.items) |*a| a.deinit(self.allocator);
+        self.attestations.deinit(self.allocator);
+        for (self.peers.items) |*p| p.deinit(self.allocator);
+        self.peers.deinit(self.allocator);
+        self.trust_store.deinit();
+    }
+
+    pub fn loadOrInit(allocator: std.mem.Allocator, path: []const u8, self_did: []const u8) !Roster {
+        var r = try Roster.init(allocator, self_did);
+        errdefer r.deinit();
+        if (!compat.fileExists(path)) return r;
+
+        const raw = try compat.readFileAlloc(allocator, path, 8 * 1024 * 1024);
+        defer allocator.free(raw);
+        if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return r;
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return r;
+        const arr = parsed.value.object.get("attestations") orelse return r;
+        if (arr != .array) return r;
+
+        for (arr.array.items) |item| {
+            var att = Attestation.fromJsonValue(allocator, item) catch continue;
+            errdefer att.deinit(allocator);
+            // Local persisted roster has already passed admission; still verify signature.
+            if (!att.verify(allocator)) {
+                att.deinit(allocator);
+                continue;
+            }
+            if (att.seq >= r.next_seq) r.next_seq = att.seq + 1;
+            try r.attestations.append(allocator, att);
+        }
+        try r.rebuildState();
+        return r;
+    }
+
+    pub fn save(self: *const Roster, path: []const u8) !void {
+        const json = try self.toJson(self.allocator);
+        defer self.allocator.free(json);
+        try compat.writeFileAtomic(self.allocator, path, json, 0o600);
+    }
+
+    pub fn toJson(self: *const Roster, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "{\"proto\":\"tw-roster/1\",\"attestations\":[");
+        for (self.attestations.items, 0..) |att, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try att.appendJson(allocator, &out);
+        }
+        try out.appendSlice(allocator, "]}");
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub const IssueParams = struct {
+        action: AttestationAction,
+        subject_did: []const u8,
+        subject_name: []const u8,
+        role: config_mod.NodeRole = .peer,
+        tags: []const []const u8 = &.{},
+        allow: []const []const u8 = &.{},
+        overlay_ipv4: []const u8 = "",
+        overlay_ipv6: []const u8 = "",
+        endpoints: []const []const u8 = &.{},
+        subnets: []const []const u8 = &.{},
+        exit_node: bool = false,
+    };
+
+    pub fn issue(self: *Roster, id: *const identity_mod.NodeIdentity, params: IssueParams) !Attestation {
+        const seq = self.next_seq;
+        self.next_seq += 1;
+
+        var ip4_buf: [16]u8 = undefined;
+        var ip6_buf: [40]u8 = undefined;
+        var resolved_ip4 = params.overlay_ipv4;
+        var resolved_ip6 = params.overlay_ipv6;
+        if (resolved_ip4.len == 0 or resolved_ip6.len == 0) {
+            if (libself.DidKey.parse(self.allocator, params.subject_did)) |parsed| {
+                if (resolved_ip4.len == 0) {
+                    const ip4 = identity_mod.deriveOverlayIpv4(parsed.public_key, 0);
+                    resolved_ip4 = std.fmt.bufPrint(&ip4_buf, "{d}.{d}.{d}.{d}", .{ ip4[0], ip4[1], ip4[2], ip4[3] }) catch "";
+                }
+                if (resolved_ip6.len == 0) {
+                    const hex = identity_mod.shortNodeIdHex(parsed.public_key);
+                    resolved_ip6 = std.fmt.bufPrint(&ip6_buf, "fd7a:115c:a1e0:{s}:{s}::1", .{ hex[0..4], hex[4..8] }) catch "";
+                }
+            } else |_| {}
+        }
+
+        var att = Attestation{
+            .version = 1,
+            .seq = seq,
+            .ts = compat.nowSec(),
+            .action = params.action,
+            .issuer_did = try self.allocator.dupe(u8, id.did),
+            .subject_did = try self.allocator.dupe(u8, params.subject_did),
+            .subject_name = try self.allocator.dupe(u8, params.subject_name),
+            .role = params.role,
+            .overlay_ipv4 = try self.allocator.dupe(u8, resolved_ip4),
+            .overlay_ipv6 = try self.allocator.dupe(u8, resolved_ip6),
+            .exit_node = params.exit_node,
+            .sig_b64 = try self.allocator.dupe(u8, ""),
+        };
+        errdefer att.deinit(self.allocator);
+
+        for (params.tags) |s| try att.tags.append(self.allocator, try self.allocator.dupe(u8, s));
+        for (params.allow) |s| try att.allow.append(self.allocator, try self.allocator.dupe(u8, s));
+        for (params.endpoints) |s| try att.endpoints.append(self.allocator, try self.allocator.dupe(u8, s));
+        for (params.subnets) |s| try att.subnets.append(self.allocator, try self.allocator.dupe(u8, s));
+
+        const msg = try att.signingBytes(self.allocator);
+        defer self.allocator.free(msg);
+        const sig = try id.sign(msg);
+        var b64_buf: [128]u8 = undefined;
+        const b64 = std.base64.standard.Encoder.encode(&b64_buf, &sig);
+        self.allocator.free(att.sig_b64);
+        att.sig_b64 = try self.allocator.dupe(u8, b64);
+
+        const copy = try att.clone(self.allocator);
+        try self.attestations.append(self.allocator, att);
+        try self.rebuildState();
+        return copy;
+    }
+
+    pub fn mergeAttestation(self: *Roster, incoming: *const Attestation, trust_issuer_bootstrap: bool) !MergeOutcome {
+        if (!incoming.verify(self.allocator)) return .ignored;
+
+        // Deduplicate by (issuer, subject, seq, action).
+        for (self.attestations.items) |existing| {
+            if (existing.seq == incoming.seq and
+                existing.action == incoming.action and
+                std.mem.eql(u8, existing.issuer_did, incoming.issuer_did) and
+                std.mem.eql(u8, existing.subject_did, incoming.subject_did))
+            {
+                return .ignored;
+            }
+        }
+
+        const issuer_allowed = trust_issuer_bootstrap or self.isAuthorizedIssuer(incoming.issuer_did, incoming.subject_did, incoming.action);
+        if (!issuer_allowed) return .ignored;
+
+        const cloned = try incoming.clone(self.allocator);
+        if (cloned.seq >= self.next_seq) self.next_seq = cloned.seq + 1;
+        try self.attestations.append(self.allocator, cloned);
+        try self.rebuildState();
+        return if (incoming.action == .revoke) .revoked else .added;
+    }
+
+    pub fn mergeJson(self: *Roster, raw: []const u8, trust_issuer_bootstrap: bool) !struct { added: usize, revoked_dids: std.ArrayList([]u8) } {
+        var revoked_dids: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (revoked_dids.items) |s| self.allocator.free(s);
+            revoked_dids.deinit(self.allocator);
+        }
+        var added: usize = 0;
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return .{ .added = 0, .revoked_dids = revoked_dids };
+        const arr = parsed.value.object.get("attestations") orelse return .{ .added = 0, .revoked_dids = revoked_dids };
+        if (arr != .array) return .{ .added = 0, .revoked_dids = revoked_dids };
+
+        // Two-pass merge so bootstrap/admin trust attestations are applied before their delegations.
+        for (0..2) |_| {
+            for (arr.array.items) |item| {
+                var att = Attestation.fromJsonValue(self.allocator, item) catch continue;
+                defer att.deinit(self.allocator);
+                const outcome = try self.mergeAttestation(&att, trust_issuer_bootstrap);
+                switch (outcome) {
+                    .ignored => {},
+                    .added => added += 1,
+                    .revoked => {
+                        added += 1;
+                        try revoked_dids.append(self.allocator, try self.allocator.dupe(u8, att.subject_did));
+                    },
+                }
+            }
+        }
+        return .{ .added = added, .revoked_dids = revoked_dids };
+    }
+
+    fn isAuthorizedIssuer(self: *const Roster, issuer_did: []const u8, subject_did: []const u8, action: AttestationAction) bool {
+        if (std.mem.eql(u8, issuer_did, self.self_did)) return true;
+        // Self-signed endpoint/metadata updates from a trusted peer are allowed for itself.
+        if (action == .update and std.mem.eql(u8, issuer_did, subject_did)) {
+            if (self.findPeerByDid(issuer_did)) |p| return p.status == .trusted;
+        }
+        if (self.findPeerByDid(issuer_did)) |p| {
+            return p.status == .trusted and (p.role == .admin or p.role == .peer);
+        }
+        return false;
+    }
+
+    pub fn isTrustedDid(self: *const Roster, did: []const u8) bool {
+        if (std.mem.eql(u8, did, self.self_did)) return true;
+        if (self.findPeerByDid(did)) |p| return p.status == .trusted;
+        return false;
+    }
+
+    pub fn isRevokedDid(self: *const Roster, did: []const u8) bool {
+        if (self.findPeerByDid(did)) |p| return p.status == .revoked;
+        return false;
+    }
+
+    pub fn findPeerByDid(self: *const Roster, did: []const u8) ?*const PeerEntry {
+        for (self.peers.items) |*p| {
+            if (std.mem.eql(u8, p.did, did)) return p;
+        }
+        return null;
+    }
+
+    pub fn findPeer(self: *const Roster, query: []const u8) ?*const PeerEntry {
+        for (self.peers.items) |*p| {
+            if (std.mem.eql(u8, p.name, query) or std.mem.eql(u8, p.did, query)) return p;
+        }
+        for (self.peers.items) |*p| {
+            if (std.mem.startsWith(u8, p.did, query)) return p;
+        }
+        return null;
+    }
+
+    fn rebuildState(self: *Roster) !void {
+        for (self.peers.items) |*p| p.deinit(self.allocator);
+        self.peers.clearRetainingCapacity();
+
+        // Reset TrustStore to stay in lockstep with signed roster state.
+        self.trust_store.deinit();
+        self.trust_store = libself.TrustStore.init(self.allocator);
+
+        for (self.attestations.items) |att| {
+            var entry_ptr: ?*PeerEntry = null;
+            for (self.peers.items) |*p| {
+                if (std.mem.eql(u8, p.did, att.subject_did)) {
+                    entry_ptr = p;
+                    break;
+                }
+            }
+            if (entry_ptr == null) {
+                try self.peers.append(self.allocator, .{
+                    .did = try self.allocator.dupe(u8, att.subject_did),
+                    .name = try self.allocator.dupe(u8, att.subject_name),
+                    .role = att.role,
+                    .status = if (att.action == .revoke) .revoked else .trusted,
+                    .last_seq = att.seq,
+                    .overlay_ipv4 = try self.allocator.dupe(u8, att.overlay_ipv4),
+                    .overlay_ipv6 = try self.allocator.dupe(u8, att.overlay_ipv6),
+                    .exit_node = att.exit_node,
+                });
+                entry_ptr = &self.peers.items[self.peers.items.len - 1];
+                try copyStringList(self.allocator, &entry_ptr.?.tags, att.tags.items);
+                try copyStringList(self.allocator, &entry_ptr.?.allow, att.allow.items);
+                try copyStringList(self.allocator, &entry_ptr.?.endpoints, att.endpoints.items);
+                try copyStringList(self.allocator, &entry_ptr.?.subnets, att.subnets.items);
+                continue;
+            }
+
+            const p = entry_ptr.?;
+            // Revocation always wins regardless of subsequent trust/update attestations.
+            if (att.action == .revoke) {
+                p.status = .revoked;
+                if (att.seq > p.last_seq) p.last_seq = att.seq;
+                continue;
+            }
+            if (p.status == .revoked) continue;
+
+            if (att.seq >= p.last_seq) {
+                p.last_seq = att.seq;
+                if (att.subject_name.len > 0) {
+                    self.allocator.free(p.name);
+                    p.name = try self.allocator.dupe(u8, att.subject_name);
+                }
+                p.role = att.role;
+                if (att.overlay_ipv4.len > 0) {
+                    self.allocator.free(p.overlay_ipv4);
+                    p.overlay_ipv4 = try self.allocator.dupe(u8, att.overlay_ipv4);
+                }
+                if (att.overlay_ipv6.len > 0) {
+                    self.allocator.free(p.overlay_ipv6);
+                    p.overlay_ipv6 = try self.allocator.dupe(u8, att.overlay_ipv6);
+                }
+                p.exit_node = att.exit_node;
+                if (att.tags.items.len > 0) try replaceStringList(self.allocator, &p.tags, att.tags.items);
+                if (att.allow.items.len > 0) try replaceStringList(self.allocator, &p.allow, att.allow.items);
+                if (att.endpoints.items.len > 0) try replaceStringList(self.allocator, &p.endpoints, att.endpoints.items);
+                if (att.subnets.items.len > 0) try replaceStringList(self.allocator, &p.subnets, att.subnets.items);
+            }
+        }
+
+        // Sync trusted peers into libself.TrustStore.
+        for (self.peers.items) |p| {
+            if (p.status != .trusted) continue;
+            if (p.name.len > 0) self.trust_store.pin(p.name, p.did) catch {};
+            self.trust_store.pin(p.did, p.did) catch {};
+        }
+    }
+};
+
+fn getJsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    if (v != .string) return null;
+    return v.string;
+}
+
+fn appendJsonStringList(allocator: std.mem.Allocator, out: *std.ArrayList(u8), items: []const []u8) !void {
+    try out.append(allocator, '[');
+    for (items, 0..) |s, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, out, s);
+    }
+    try out.append(allocator, ']');
+}
+
+fn parseJsonStringList(allocator: std.mem.Allocator, val: ?std.json.Value, dst: *std.ArrayList([]u8)) !void {
+    const v = val orelse return;
+    if (v != .array) return;
+    for (v.array.items) |item| {
+        if (item == .string) {
+            try dst.append(allocator, try allocator.dupe(u8, item.string));
+        }
+    }
+}
+
+fn copyStringList(allocator: std.mem.Allocator, dst: *std.ArrayList([]u8), src: []const []u8) !void {
+    for (src) |s| try dst.append(allocator, try allocator.dupe(u8, s));
+}
+
+fn replaceStringList(allocator: std.mem.Allocator, dst: *std.ArrayList([]u8), src: []const []u8) !void {
+    for (dst.items) |s| allocator.free(s);
+    dst.clearRetainingCapacity();
+    for (src) |s| try dst.append(allocator, try allocator.dupe(u8, s));
+}
+
+test "roster sign, gossip merge, and revocation-always-wins" {
+    const allocator = std.testing.allocator;
+    var admin = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x11));
+    defer admin.deinit();
+    var peer = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x22));
+    defer peer.deinit();
+
+    var r1 = try Roster.init(allocator, admin.did);
+    defer r1.deinit();
+
+    var att1 = try r1.issue(&admin, .{
+        .action = .trust,
+        .subject_did = peer.did,
+        .subject_name = "laptop",
+        .role = .peer,
+        .tags = &.{"dev"},
+        .allow = &.{ "ssh", "pipe:hexe" },
+        .endpoints = &.{"127.0.0.1:7444"},
+    });
+    defer att1.deinit(allocator);
+    try std.testing.expect(r1.isTrustedDid(peer.did));
+    try std.testing.expectEqualStrings("laptop", r1.findPeer("laptop").?.name);
+
+    // Gossip to second node.
+    var r2 = try Roster.init(allocator, peer.did);
+    defer r2.deinit();
+    const snap1 = try r1.toJson(allocator);
+    defer allocator.free(snap1);
+    var m1 = try r2.mergeJson(snap1, true);
+    defer {
+        for (m1.revoked_dids.items) |s| allocator.free(s);
+        m1.revoked_dids.deinit(allocator);
+    }
+    try std.testing.expect(m1.added >= 1);
+
+    // Admin revokes peer; even if an older or newer trust arrives, revoke always wins.
+    var rev = try r1.issue(&admin, .{
+        .action = .revoke,
+        .subject_did = peer.did,
+        .subject_name = "laptop",
+    });
+    defer rev.deinit(allocator);
+    try std.testing.expect(r1.isRevokedDid(peer.did));
+    try std.testing.expect(!r1.isTrustedDid(peer.did));
+
+    const snap2 = try r1.toJson(allocator);
+    defer allocator.free(snap2);
+    var m2 = try r2.mergeJson(snap2, true);
+    defer {
+        for (m2.revoked_dids.items) |s| allocator.free(s);
+        m2.revoked_dids.deinit(allocator);
+    }
+    try std.testing.expect(r2.isRevokedDid(peer.did));
+    try std.testing.expectEqual(@as(usize, 1), m2.revoked_dids.items.len);
+}
