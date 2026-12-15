@@ -8,17 +8,20 @@ const compat = @import("../core/compat.zig");
 const wire = @import("wire.zig");
 const qs = @import("quic_session.zig");
 const peer_mgr = @import("peer_mgr.zig");
+const ice_mod = @import("ice.zig");
 
 pub const PeerRecordEntry = struct {
     did: []u8,
     name: []u8,
     endpoint: []u8,
+    ice_desc: []u8,
     updated_ms: i64,
 
     pub fn deinit(self: *PeerRecordEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.did);
         allocator.free(self.name);
         allocator.free(self.endpoint);
+        allocator.free(self.ice_desc);
     }
 };
 
@@ -192,17 +195,18 @@ pub const RelayService = struct {
         const op = getStr(obj, "op") orelse return error.MissingOp;
 
         if (std.mem.eql(u8, op, "register")) {
+            const ice_desc = getStr(obj, "ice") orelse "";
             const ep = getStr(obj, "endpoint") orelse blk: {
                 if (s.session.transport.peer_address) |pa| {
                     const fmt = try wire.formatStorage(self.allocator, pa);
                     defer self.allocator.free(fmt);
-                    try self.upsertRecord(s.session.peer_did, s.session.peer_name, fmt);
+                    try self.upsertRecord(s.session.peer_did, s.session.peer_name, fmt, ice_desc);
                     try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
                     return;
                 }
                 break :blk "";
             };
-            try self.upsertRecord(s.session.peer_did, s.session.peer_name, ep);
+            try self.upsertRecord(s.session.peer_did, s.session.peer_name, ep, ice_desc);
             try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
             return;
         }
@@ -217,6 +221,8 @@ pub const RelayService = struct {
                     try wire.jsonEscapeAppend(self.allocator, &out, r.did);
                     try out.appendSlice(self.allocator, ",\"endpoint\":");
                     try wire.jsonEscapeAppend(self.allocator, &out, r.endpoint);
+                    try out.appendSlice(self.allocator, ",\"ice\":");
+                    try wire.jsonEscapeAppend(self.allocator, &out, r.ice_desc);
                     try out.append(self.allocator, '}');
                     try wire.writeFrameQuic(&s.session.transport, s.stream_id, out.items);
                     return;
@@ -229,11 +235,33 @@ pub const RelayService = struct {
         if (std.mem.eql(u8, op, "signal_send")) {
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const payload = getStr(obj, "payload") orelse "";
-            try self.pending_signals.append(self.allocator, .{
-                .target_did = try self.allocator.dupe(u8, target),
-                .from_did = try self.allocator.dupe(u8, s.session.peer_did),
-                .payload = try self.allocator.dupe(u8, payload),
-            });
+
+            // Push immediately if the target has an open non-bridging 0x50 control stream.
+            var pushed = false;
+            for (self.streams.items) |other| {
+                if (other.bridging or other.done) continue;
+                if (std.mem.eql(u8, other.session.peer_did, target)) {
+                    var push_msg: std.ArrayList(u8) = .empty;
+                    defer push_msg.deinit(self.allocator);
+                    try push_msg.appendSlice(self.allocator, "{\"op\":\"signal\",\"from\":");
+                    try wire.jsonEscapeAppend(self.allocator, &push_msg, s.session.peer_did);
+                    try push_msg.appendSlice(self.allocator, ",\"from_name\":");
+                    try wire.jsonEscapeAppend(self.allocator, &push_msg, s.session.peer_name);
+                    try push_msg.appendSlice(self.allocator, ",\"payload\":");
+                    try wire.jsonEscapeAppend(self.allocator, &push_msg, payload);
+                    try push_msg.append(self.allocator, '}');
+                    wire.writeFrameQuic(&other.session.transport, other.stream_id, push_msg.items) catch break;
+                    pushed = true;
+                    break;
+                }
+            }
+            if (!pushed) {
+                try self.pending_signals.append(self.allocator, .{
+                    .target_did = try self.allocator.dupe(u8, target),
+                    .from_did = try self.allocator.dupe(u8, s.session.peer_did),
+                    .payload = try self.allocator.dupe(u8, payload),
+                });
+            }
             try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
             return;
         }
@@ -292,11 +320,13 @@ pub const RelayService = struct {
         }
     }
 
-    fn upsertRecord(self: *RelayService, did: []const u8, name: []const u8, endpoint: []const u8) !void {
+    fn upsertRecord(self: *RelayService, did: []const u8, name: []const u8, endpoint: []const u8, ice_desc: []const u8) !void {
         for (self.records.items) |*r| {
             if (std.mem.eql(u8, r.did, did)) {
                 self.allocator.free(r.endpoint);
+                self.allocator.free(r.ice_desc);
                 r.endpoint = try self.allocator.dupe(u8, endpoint);
+                r.ice_desc = try self.allocator.dupe(u8, ice_desc);
                 r.updated_ms = compat.nowMs();
                 return;
             }
@@ -305,8 +335,214 @@ pub const RelayService = struct {
             .did = try self.allocator.dupe(u8, did),
             .name = try self.allocator.dupe(u8, name),
             .endpoint = try self.allocator.dupe(u8, endpoint),
+            .ice_desc = try self.allocator.dupe(u8, ice_desc),
             .updated_ms = compat.nowMs(),
         });
+    }
+};
+
+// Persistent relay client maintaining STUN probes, candidate registration, and ICE offer/answer signaling.
+pub const RelayClient = struct {
+    allocator: std.mem.Allocator,
+    relay_did: ?[]u8 = null,
+    stream_id: ?u64 = null,
+    rx_buf: std.ArrayList(u8) = .empty,
+    last_stun_ms: i64 = 0,
+    last_register_ms: i64 = 0,
+    last_poll_ms: i64 = 0,
+    last_auto_punch_ms: i64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator) RelayClient {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *RelayClient) void {
+        if (self.relay_did) |d| self.allocator.free(d);
+        self.rx_buf.deinit(self.allocator);
+    }
+
+    fn resetStream(self: *RelayClient) void {
+        if (self.relay_did) |d| self.allocator.free(d);
+        self.relay_did = null;
+        self.stream_id = null;
+        self.rx_buf.clearRetainingCapacity();
+    }
+
+    pub fn tick(self: *RelayClient, mgr: *peer_mgr.PeerManager, ice: *ice_mod.IceManager) void {
+        if (mgr.config.node_role == .relay) return;
+        const now = compat.nowMs();
+
+        const relay_sess = mgr.findRelaySession() orelse {
+            self.resetStream();
+            // Even before QUIC session completes, fire STUN probes to configured relays.
+            if (mgr.config.relays.items.len > 0 and (self.last_stun_ms == 0 or now - self.last_stun_ms >= 15_000)) {
+                self.last_stun_ms = now;
+                for (mgr.config.relays.items) |rel| {
+                    ice.sendStunProbe(mgr.udp_fd, rel) catch {};
+                }
+            }
+            return;
+        };
+
+        // Periodically refresh STUN reflexive address via the relay's UDP port.
+        if (self.last_stun_ms == 0 or now - self.last_stun_ms >= 25_000) {
+            self.last_stun_ms = now;
+            if (relay_sess.transport.peer_address) |pa| {
+                if (wire.formatStorage(self.allocator, pa)) |rel_ep| {
+                    defer self.allocator.free(rel_ep);
+                    ice.sendStunProbe(mgr.udp_fd, rel_ep) catch {};
+                } else |_| {}
+            }
+        }
+
+        // Open persistent 0x50 control stream to relay if needed.
+        const need_open = self.stream_id == null or self.relay_did == null or !std.mem.eql(u8, self.relay_did.?, relay_sess.peer_did);
+        if (need_open) {
+            self.resetStream();
+            const sid = relay_sess.transport.openStream() catch return;
+            relay_sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.relay)}) catch return;
+            self.relay_did = self.allocator.dupe(u8, relay_sess.peer_did) catch return;
+            self.stream_id = sid;
+            self.last_register_ms = 0;
+        }
+        const sid = self.stream_id orelse return;
+
+        // Register our srflx endpoint + libdice ICE candidates on the relay.
+        if (self.last_register_ms == 0 or ice.srflx_dirty or now - self.last_register_ms >= 25_000) {
+            self.sendRegister(relay_sess, sid, ice) catch {};
+            ice.srflx_dirty = false;
+            self.last_register_ms = now;
+        }
+
+        // Poll queued signals if any arrived before our control stream opened.
+        if (self.last_poll_ms == 0 or now - self.last_poll_ms >= 1000) {
+            wire.writeFrameQuic(&relay_sess.transport, sid, "{\"op\":\"signal_poll\"}") catch {
+                self.resetStream();
+                return;
+            };
+            self.last_poll_ms = now;
+        }
+
+        // Drain incoming frames from relay stream 0x50.
+        var tmp: [8192]u8 = undefined;
+        while (true) {
+            const n = relay_sess.transport.receiveFromStream(sid, &tmp) catch |err| {
+                if (err == error.StreamClosed) self.resetStream();
+                return;
+            };
+            if (n == 0) break;
+            self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
+        }
+        while (wire.tryPopFrameFromBuffer(self.allocator, &self.rx_buf, 256 * 1024) catch null) |frame| {
+            defer self.allocator.free(frame);
+            self.handleRelayMessage(mgr, relay_sess, sid, ice, frame) catch {};
+        }
+
+        // Proactively initiate ICE hole-punching to any trusted peer in roster without a live session.
+        if (self.last_auto_punch_ms == 0 or now - self.last_auto_punch_ms >= 10_000) {
+            self.last_auto_punch_ms = now;
+            for (mgr.roster.peers.items) |peer| {
+                if (peer.status != .trusted) continue;
+                if (std.mem.eql(u8, peer.did, mgr.identity.did)) continue;
+                if (peer.role == .relay) continue;
+                if (mgr.findSessionByDid(peer.did) != null) continue;
+                if (ice.hasActivePunch(peer.did)) continue;
+                // Only controlling side initiates periodic offers to avoid duplicate storms.
+                if (std.mem.order(u8, mgr.identity.did, peer.did) == .lt) {
+                    self.sendIceSignal(relay_sess, sid, ice, peer.did, "ice_offer") catch {};
+                }
+            }
+        }
+    }
+
+    pub fn triggerPunch(self: *RelayClient, mgr: *peer_mgr.PeerManager, ice: *ice_mod.IceManager, target_did: []const u8) !void {
+        const relay_sess = mgr.findRelaySession() orelse return error.NoRelayConnected;
+        const sid = self.stream_id orelse return error.NoRelayStream;
+        try self.sendIceSignal(relay_sess, sid, ice, target_did, "ice_offer");
+    }
+
+    fn sendRegister(self: *RelayClient, sess: *qs.PeerSession, sid: u64, ice: *const ice_mod.IceManager) !void {
+        const desc = try ice.encodeLocalDescription(self.allocator);
+        defer self.allocator.free(desc);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+        try out.appendSlice(self.allocator, "{\"op\":\"register\"");
+        if (ice.srflx_str) |ep| {
+            try out.appendSlice(self.allocator, ",\"endpoint\":");
+            try wire.jsonEscapeAppend(self.allocator, &out, ep);
+        }
+        try out.appendSlice(self.allocator, ",\"ice\":");
+        try wire.jsonEscapeAppend(self.allocator, &out, desc);
+        try out.append(self.allocator, '}');
+        try wire.writeFrameQuic(&sess.transport, sid, out.items);
+    }
+
+    fn sendIceSignal(
+        self: *RelayClient,
+        sess: *qs.PeerSession,
+        sid: u64,
+        ice: *const ice_mod.IceManager,
+        target_did: []const u8,
+        kind: []const u8,
+    ) !void {
+        const desc = try ice.encodeLocalDescription(self.allocator);
+        defer self.allocator.free(desc);
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.allocator);
+        try payload.appendSlice(self.allocator, "{\"type\":");
+        try wire.jsonEscapeAppend(self.allocator, &payload, kind);
+        try payload.appendSlice(self.allocator, ",\"ice\":");
+        try wire.jsonEscapeAppend(self.allocator, &payload, desc);
+        try payload.append(self.allocator, '}');
+
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(self.allocator);
+        try frame.appendSlice(self.allocator, "{\"op\":\"signal_send\",\"target\":");
+        try wire.jsonEscapeAppend(self.allocator, &frame, target_did);
+        try frame.appendSlice(self.allocator, ",\"payload\":");
+        try wire.jsonEscapeAppend(self.allocator, &frame, payload.items);
+        try frame.append(self.allocator, '}');
+        try wire.writeFrameQuic(&sess.transport, sid, frame.items);
+    }
+
+    fn handleRelayMessage(
+        self: *RelayClient,
+        mgr: *peer_mgr.PeerManager,
+        relay_sess: *qs.PeerSession,
+        sid: u64,
+        ice: *ice_mod.IceManager,
+        raw: []const u8,
+    ) !void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const obj = parsed.value.object;
+
+        const from_did = getStr(obj, "from") orelse return;
+        const payload_str = getStr(obj, "payload") orelse return;
+        const from_name = getStr(obj, "from_name") orelse blk: {
+            if (mgr.roster.findPeerByDid(from_did)) |p| break :blk p.name;
+            break :blk from_did;
+        };
+
+        // Ignore signals from untrusted/revoked DIDs.
+        if (!mgr.roster.isTrustedDid(from_did)) return;
+
+        const inner = std.json.parseFromSlice(std.json.Value, self.allocator, payload_str, .{}) catch return;
+        defer inner.deinit();
+        if (inner.value != .object) return;
+        const kind = getStr(inner.value.object, "type") orelse return;
+        const remote_ice = getStr(inner.value.object, "ice") orelse return;
+
+        if (std.mem.eql(u8, kind, "ice_offer")) {
+            // Reply immediately with our candidates AND start punching simultaneously!
+            self.sendIceSignal(relay_sess, sid, ice, from_did, "ice_answer") catch {};
+            ice.startPunch(mgr.identity.did, from_did, from_name, remote_ice) catch {};
+        } else if (std.mem.eql(u8, kind, "ice_answer")) {
+            ice.startPunch(mgr.identity.did, from_did, from_name, remote_ice) catch {};
+        }
     }
 };
 

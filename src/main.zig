@@ -35,6 +35,7 @@ pub const pipe = @import("broker/pipe.zig");
 pub const fleet_cmd = @import("cli/fleet_cmd.zig");
 pub const broker_cmd = @import("cli/broker_cmd.zig");
 pub const relay = @import("mesh/relay.zig");
+pub const ice = @import("mesh/ice.zig");
 pub const forward = @import("proxy/forward.zig");
 pub const socks5 = @import("proxy/socks5.zig");
 pub const proxy_cmd = @import("cli/proxy_cmd.zig");
@@ -503,6 +504,7 @@ test {
     _ = fleet_cmd;
     _ = broker_cmd;
     _ = relay;
+    _ = ice;
     _ = forward;
     _ = socks5;
     _ = proxy_cmd;

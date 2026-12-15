@@ -120,6 +120,49 @@ pub const PeerManager = struct {
         return null;
     }
 
+    // Return a live QUIC session to a relay peer (role == .relay or matching configured relays).
+    pub fn findRelaySession(self: *PeerManager) ?*qs.PeerSession {
+        var it = self.sessions.valueIterator();
+        while (it.next()) |s| {
+            if (self.roster.findPeerByDid(s.*.peer_did)) |p| {
+                if (p.role == .relay) return s.*;
+            }
+        }
+        if (self.config.relays.items.len > 0) {
+            var it2 = self.sessions.valueIterator();
+            while (it2.next()) |s| {
+                if (s.*.transport.peer_address) |pa| {
+                    const fmt = wire.formatStorage(self.allocator, pa) catch continue;
+                    defer self.allocator.free(fmt);
+                    for (self.config.relays.items) |rel| {
+                        if (std.mem.eql(u8, rel, fmt)) return s.*;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    // Update a peer's preferred endpoint in the in-memory roster after hole-punching or reconnect.
+    pub fn updatePeerEndpoint(self: *PeerManager, did: []const u8, endpoint: []const u8) void {
+        if (endpoint.len == 0) return;
+        const p = self.roster.findPeerByDidMut(did) orelse return;
+        for (p.endpoints.items, 0..) |ep, i| {
+            if (std.mem.eql(u8, ep, endpoint)) {
+                if (i != 0) {
+                    const tmp = p.endpoints.items[0];
+                    p.endpoints.items[0] = p.endpoints.items[i];
+                    p.endpoints.items[i] = tmp;
+                }
+                return;
+            }
+        }
+        const dup = self.allocator.dupe(u8, endpoint) catch return;
+        p.endpoints.insert(self.allocator, 0, dup) catch {
+            self.allocator.free(dup);
+        };
+    }
+
     pub fn disconnectDid(self: *PeerManager, did: []const u8) void {
         var to_remove: std.ArrayList(u64) = .empty;
         defer to_remove.deinit(self.allocator);
@@ -501,6 +544,10 @@ pub const PeerManager = struct {
         self.disconnectDid(ch.client_did);
 
         const resolved_name = if (self.roster.findPeerByDid(ch.client_did)) |p| p.name else ch.client_name;
+        if (wire.formatStorage(self.allocator, src)) |src_ep| {
+            defer self.allocator.free(src_ep);
+            self.updatePeerEndpoint(ch.client_did, src_ep);
+        } else |_| {}
         const sess = qs.PeerSession.init(
             self.allocator,
             self.udp_fd,

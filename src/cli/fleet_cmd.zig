@@ -9,7 +9,72 @@ const identity_mod = @import("../mesh/identity.zig");
 const roster_mod = @import("../mesh/roster.zig");
 const invite_mod = @import("../mesh/invite.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
+const wire = @import("../mesh/wire.zig");
 const link = @import("../fleet/link.zig");
+const client = @import("client.zig");
+
+const DaemonExecReply = struct {
+    exit_code: u8,
+    stdout: []u8,
+    stderr: []u8,
+    endpoint: []u8,
+
+    fn deinit(self: *DaemonExecReply, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+        allocator.free(self.endpoint);
+    }
+};
+
+fn tryDaemonExec(
+    allocator: std.mem.Allocator,
+    sock_path: []const u8,
+    peer_q: []const u8,
+    cd: []const u8,
+    cmd: []const u8,
+    timeout_ms: u32,
+) ?DaemonExecReply {
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    req.appendSlice(allocator, "{\"call\":\"fleet.exec\",\"arg\":{\"peer\":") catch return null;
+    wire.jsonEscapeAppend(allocator, &req, peer_q) catch return null;
+    req.appendSlice(allocator, ",\"cd\":") catch return null;
+    wire.jsonEscapeAppend(allocator, &req, cd) catch return null;
+    req.appendSlice(allocator, ",\"cmd\":") catch return null;
+    wire.jsonEscapeAppend(allocator, &req, cmd) catch return null;
+    var tbuf: [32]u8 = undefined;
+    req.appendSlice(allocator, ",\"timeout_ms\":") catch return null;
+    req.appendSlice(allocator, std.fmt.bufPrint(&tbuf, "{d}", .{timeout_ms}) catch "15000") catch return null;
+    req.appendSlice(allocator, "}}") catch return null;
+
+    const resp = client.callDaemon(allocator, sock_path, req.items) catch return null;
+    defer allocator.free(resp);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("ok")) |ok_v| {
+        if (ok_v != .bool or !ok_v.bool) return null;
+    } else return null;
+    const res = parsed.value.object.get("result") orelse return null;
+    if (res != .array or res.array.items.len == 0 or res.array.items[0] != .object) return null;
+    const obj = res.array.items[0].object;
+
+    const ec: u8 = blk: {
+        if (obj.get("exit_code")) |v| if (v == .integer and v.integer >= 0 and v.integer <= 255) break :blk @intCast(v.integer);
+        break :blk 1;
+    };
+    const out_s = if (obj.get("stdout")) |v| (if (v == .string) v.string else "") else "";
+    const err_s = if (obj.get("stderr")) |v| (if (v == .string) v.string else "") else "";
+    const ep_s = if (obj.get("endpoint")) |v| (if (v == .string) v.string else peer_q) else peer_q;
+
+    return .{
+        .exit_code = ec,
+        .stdout = allocator.dupe(u8, out_s) catch return null,
+        .stderr = allocator.dupe(u8, err_s) catch return null,
+        .endpoint = allocator.dupe(u8, ep_s) catch return null,
+    };
+}
 
 const PeerTarget = struct {
     name: []u8,
@@ -23,12 +88,10 @@ const PeerTarget = struct {
 
 fn resolvePeerEndpoint(allocator: std.mem.Allocator, roster: *const roster_mod.Roster, query: []const u8) !PeerTarget {
     if (roster.findPeer(query)) |p| {
-        if (p.endpoints.items.len > 0) {
-            return .{
-                .name = try allocator.dupe(u8, p.name),
-                .endpoint = try allocator.dupe(u8, p.endpoints.items[0]),
-            };
-        }
+        return .{
+            .name = try allocator.dupe(u8, p.name),
+            .endpoint = try allocator.dupe(u8, if (p.endpoints.items.len > 0) p.endpoints.items[0] else ""),
+        };
     }
     if (std.mem.indexOfScalar(u8, query, ':') != null) {
         return .{
@@ -61,6 +124,21 @@ pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
+
+    // Non-TTY exec reuses the live daemon's NAT-punched QUIC session when available.
+    if (cmd.len > 0 and !parsed.hasFlag("tty")) {
+        const sock = try p.socketFile();
+        defer allocator.free(sock);
+        if (tryDaemonExec(allocator, sock, peer_q, cd, cmd, timeout_ms)) |res_val| {
+            var res = res_val;
+            defer res.deinit(allocator);
+            compat.writeStdout(res.stdout);
+            compat.writeStderr(res.stderr);
+            if (res.exit_code != 0) std.process.exit(res.exit_code);
+            return;
+        }
+    }
+
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
@@ -144,10 +222,9 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
         for (roster.peers.items) |peer| {
             if (peer.status != .trusted or std.mem.eql(u8, peer.did, id.did)) continue;
             if (filter_tag) |tag| if (!peer.hasTag(tag)) continue;
-            if (peer.endpoints.items.len == 0) continue;
             try targets.append(allocator, .{
                 .name = try allocator.dupe(u8, peer.name),
-                .endpoint = try allocator.dupe(u8, peer.endpoints.items[0]),
+                .endpoint = try allocator.dupe(u8, if (peer.endpoints.items.len > 0) peer.endpoints.items[0] else ""),
             });
         }
     } else if (parsed.positionals.items.len > 0) {
@@ -159,9 +236,37 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 15_000;
     const cd = parsed.getValue("cd") orelse "";
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
     var failed: usize = 0;
 
     for (targets.items) |t| {
+        if (tryDaemonExec(allocator, sock, t.name, cd, cmd, timeout_ms)) |dres_val| {
+            var dres = dres_val;
+            defer dres.deinit(allocator);
+            var exit_buf: [24]u8 = undefined;
+            const exit_label = if (dres.exit_code == 0)
+                "ok"
+            else
+                std.fmt.bufPrint(&exit_buf, "exit {d}", .{dres.exit_code}) catch "failed";
+            ui.printHeadingBadge(
+                allocator,
+                t.name,
+                exit_label,
+                if (dres.exit_code == 0) .ok else .bad,
+                dres.endpoint,
+            );
+            compat.writeStdout(dres.stdout);
+            compat.writeStderr(dres.stderr);
+            if (dres.exit_code != 0) failed += 1;
+            continue;
+        }
+
+        if (t.endpoint.len == 0) {
+            ui.printErr(allocator, "[{s}] no direct endpoint and daemon offline", .{t.name});
+            failed += 1;
+            continue;
+        }
         var invites = invite_mod.InviteStore.init(allocator);
         defer invites.deinit();
         var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");

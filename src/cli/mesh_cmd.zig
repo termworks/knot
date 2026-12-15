@@ -136,6 +136,14 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
     const st = ui.Style.init();
     if (client.callDaemon(allocator, sock, req.items)) |resp| {
         defer allocator.free(resp);
+        if (client.daemonReplyError(allocator, resp)) |err_msg| {
+            defer allocator.free(err_msg);
+            ui.printErr(allocator, "join failed: {s}", .{err_msg});
+            if (std.mem.eql(u8, err_msg, "DialTimeout")) {
+                ui.printHintStderr(allocator, "check that UDP is reachable on {s} (firewall / listening daemon)", .{tok.inviter_addr});
+            }
+            std.process.exit(1);
+        }
         ui.printOk(allocator, "joined mesh via daemon ({s}{s}{s})", .{ st.info(), tok.inviter_addr, st.reset() });
         ui.printHint(allocator, "run `knot peers` to inspect the mesh", .{});
         return;
@@ -247,13 +255,18 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                         const ip_c = try ui.paint(allocator, st, st.info(), ip4);
                         try owned.append(allocator, ip_c);
 
-                        const path_dot = if (std.mem.eql(u8, path, "direct")) "●" else if (std.mem.eql(u8, path, "offline")) "○" else "◐";
+                        const is_self = blk: {
+                            if (item.object.get("is_self")) |sv| if (sv == .bool) break :blk sv.bool;
+                            break :blk false;
+                        };
+                        const path_dot = if (is_self or std.mem.eql(u8, path, "direct")) "●" else if (std.mem.eql(u8, path, "offline")) "○" else "◐";
+                        const path_fg = if (is_self) st.info() else st.kindFg(ui.Style.pathKind(path));
                         const path_c = try std.fmt.allocPrint(allocator, "{s}{s} {s}{s}", .{
-                            st.kindFg(ui.Style.pathKind(path)), path_dot, path, st.reset(),
+                            path_fg, path_dot, path, st.reset(),
                         });
                         try owned.append(allocator, path_c);
 
-                        const rtt_c = if (std.mem.eql(u8, path, "offline"))
+                        const rtt_c = if (is_self or std.mem.eql(u8, path, "offline"))
                             try ui.paint(allocator, st, st.mute(), "—")
                         else
                             try std.fmt.allocPrint(allocator, "{s}{d}ms{s}", .{ st.latencyFg(rtt_ms), rtt_ms, st.reset() });
@@ -367,6 +380,11 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
     const st = ui.Style.init();
     if (client.callDaemon(allocator, sock, req.items)) |resp| {
         defer allocator.free(resp);
+        if (client.daemonReplyError(allocator, resp)) |err_msg| {
+            defer allocator.free(err_msg);
+            ui.printErr(allocator, "revoke failed: {s}", .{err_msg});
+            std.process.exit(1);
+        }
         ui.printOk(allocator, "revoked {s}{s}{s} (disconnected & gossiped)", .{ st.bad(), target, st.reset() });
         return;
     } else |_| {}

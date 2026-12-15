@@ -78,6 +78,20 @@ pub fn callDaemon(allocator: std.mem.Allocator, sock_path: []const u8, request_j
     return wire.readFrameFd(allocator, fd, 8 * 1024 * 1024);
 }
 
+// Return owned error string if the daemon replied with {"ok":false,"error":"..."}.
+pub fn daemonReplyError(allocator: std.mem.Allocator, resp_json: []const u8) ?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("ok")) |ok_v| {
+        if (ok_v == .bool and ok_v.bool) return null;
+    }
+    if (parsed.value.object.get("error")) |err_v| {
+        if (err_v == .string) return allocator.dupe(u8, err_v.string) catch null;
+    }
+    return allocator.dupe(u8, "daemon request failed") catch null;
+}
+
 fn makeUnixAddr(path: []const u8) !posix.sockaddr.un {
     var addr: posix.sockaddr.un = std.mem.zeroes(posix.sockaddr.un);
     addr.family = posix.AF.UNIX;
