@@ -10,6 +10,10 @@ const peer_mgr = @import("../mesh/peer_mgr.zig");
 
 const attached = liblink.attached;
 
+pub fn sendAccessDenied(transport: anytype, stream_id: u64) void {
+    attached.sendFrame(transport, stream_id, .err, "RelayNoShellAccess") catch {};
+}
+
 const SshMode = enum {
     awaiting_req,
     exec_running,
@@ -325,8 +329,12 @@ pub fn clientExec(
     var tmp: [8192]u8 = undefined;
     while (compat.nowMs() < deadline) {
         try mgr.tick(10);
+        var stream_closed = false;
         while (true) {
-            const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
+            const n = sess.transport.receiveFromStream(sid, &tmp) catch |err| {
+                if (err == error.StreamClosed) stream_closed = true;
+                break;
+            };
             if (n == 0) break;
             try rx_buf.appendSlice(allocator, tmp[0..n]);
         }
@@ -348,6 +356,7 @@ pub fn clientExec(
                 else => {},
             }
         }
+        if (stream_closed or sess.transport.isRemoteClosed()) return error.ConnectionClosed;
     }
     return error.ExecTimeout;
 }
@@ -393,8 +402,12 @@ pub fn clientPtyCommand(
             }
         }
 
+        var stream_closed = false;
         while (true) {
-            const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
+            const n = sess.transport.receiveFromStream(sid, &tmp) catch |err| {
+                if (err == error.StreamClosed) stream_closed = true;
+                break;
+            };
             if (n == 0) break;
             try rx_buf.appendSlice(allocator, tmp[0..n]);
         }
@@ -421,6 +434,7 @@ pub fn clientPtyCommand(
                 else => {},
             }
         }
+        if (stream_closed or sess.transport.isRemoteClosed()) return error.ConnectionClosed;
     }
     return error.PtyTimeout;
 }

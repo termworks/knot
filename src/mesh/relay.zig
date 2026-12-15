@@ -130,6 +130,25 @@ pub const RelayService = struct {
         self.streams.append(self.allocator, s) catch s.deinit();
     }
 
+    // Purge any relay streams referencing a session that is about to be freed.
+    pub fn dropSession(self: *RelayService, dead: *qs.PeerSession) void {
+        var i: usize = 0;
+        while (i < self.streams.items.len) {
+            const s = self.streams.items[i];
+            if (s.partner_sess == dead) {
+                s.partner_sess = null;
+                s.bridging = false;
+                s.done = true;
+            }
+            if (s.session == dead) {
+                s.deinit();
+                _ = self.streams.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub fn tick(self: *RelayService, mgr: *peer_mgr.PeerManager) void {
         var tmp: [16384]u8 = undefined;
         var i: usize = 0;

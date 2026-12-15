@@ -53,6 +53,13 @@ pub const StreamDispatcher = struct {
     }
 
     pub fn deinit(self: *StreamDispatcher) void {
+        if (self.mgr_ref) |m| {
+            m.hook_ctx = null;
+            m.on_stream = null;
+            m.on_datagram = null;
+            m.on_raw_packet = null;
+            m.on_session_closed = null;
+        }
         for (self.ssh_streams.items) |s| s.deinit();
         self.ssh_streams.deinit(self.allocator);
         for (self.pipe_streams.items) |p| p.deinit();
@@ -76,6 +83,40 @@ pub const StreamDispatcher = struct {
         mgr.on_stream = onStreamCallback;
         mgr.on_datagram = onDatagramCallback;
         mgr.on_raw_packet = onRawUdpCallback;
+        mgr.on_session_closed = onSessionClosedCallback;
+    }
+
+    fn onSessionClosedCallback(ctx: ?*anyopaque, dead: *qs.PeerSession) void {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        self.relay_service.dropSession(dead);
+        var i: usize = 0;
+        while (i < self.ssh_streams.items.len) {
+            if (self.ssh_streams.items[i].session == dead) {
+                self.ssh_streams.items[i].deinit();
+                _ = self.ssh_streams.orderedRemove(i);
+            } else i += 1;
+        }
+        i = 0;
+        while (i < self.pipe_streams.items.len) {
+            if (self.pipe_streams.items[i].session == dead) {
+                self.pipe_streams.items[i].deinit();
+                _ = self.pipe_streams.orderedRemove(i);
+            } else i += 1;
+        }
+        i = 0;
+        while (i < self.proxy_streams.items.len) {
+            if (self.proxy_streams.items[i].session == dead) {
+                self.proxy_streams.items[i].deinit();
+                _ = self.proxy_streams.orderedRemove(i);
+            } else i += 1;
+        }
+        i = 0;
+        while (i < self.rbsr_streams.items.len) {
+            if (self.rbsr_streams.items[i].session == dead) {
+                self.rbsr_streams.items[i].deinit();
+                _ = self.rbsr_streams.orderedRemove(i);
+            } else i += 1;
+        }
     }
 
     fn onDatagramCallback(ctx: ?*anyopaque, session: *qs.PeerSession, kind: wire.DatagramKind, payload: []const u8) void {
@@ -96,6 +137,19 @@ pub const StreamDispatcher = struct {
 
     fn onStreamCallback(ctx: ?*anyopaque, session: *qs.PeerSession, stream_id: u64, kind: wire.StreamKind) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        // Blind relay nodes deny shell/pipe/rbsr access and only allow proxy when exposes are explicitly configured.
+        if (self.mgr_ref) |m| {
+            if (m.config.node_role == .relay and kind != .relay) {
+                const allow_proxy = (kind == .proxy and m.config.exposes.items.len > 0);
+                if (!allow_proxy) {
+                    if (kind == .ssh) {
+                        link.sendAccessDenied(&session.transport, stream_id);
+                    }
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                }
+            }
+        }
         switch (kind) {
             .ssh => {
                 const s = link.ActiveSshStream.init(self.allocator, session, stream_id) catch return;
@@ -639,4 +693,9 @@ test "3-node relay-signaled libdice STUN + ICE hole-punch establishes direct P2P
     defer res.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), res.exit_code);
     try std.testing.expectEqualStrings("libdice-p2p-ok\n", res.stdout);
+
+    // Verify blind relay denies inbound SSH/exec even from a trusted peer!
+    const gate_sess = mgr_tron.findSessionByDid(id_gate.did).?;
+    const relay_exec_res = link.clientExec(allocator, &mgr_tron, gate_sess, "", "echo should-not-run", 1500);
+    try std.testing.expect(relay_exec_res == error.RemoteExecFailed or relay_exec_res == error.ConnectionClosed);
 }

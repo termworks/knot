@@ -221,6 +221,7 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (parsed.hasFlag("all") or filter_tag != null) {
         for (roster.peers.items) |peer| {
             if (peer.status != .trusted or std.mem.eql(u8, peer.did, id.did)) continue;
+            if (peer.role == .relay) continue;
             if (filter_tag) |tag| if (!peer.hasTag(tag)) continue;
             try targets.append(allocator, .{
                 .name = try allocator.dupe(u8, peer.name),

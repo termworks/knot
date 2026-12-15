@@ -28,6 +28,7 @@ pub const PendingDial = struct {
 pub const StreamHandlerFn = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession, stream_id: u64, kind: wire.StreamKind) void;
 pub const DatagramHandlerFn = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession, kind: wire.DatagramKind, payload: []const u8) void;
 pub const RawPacketHandlerFn = *const fn (ctx: ?*anyopaque, fd: posix.socket_t, data: []const u8, src: posix.sockaddr.storage) void;
+pub const SessionClosedFn = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession) void;
 
 pub const PeerManager = struct {
     allocator: std.mem.Allocator,
@@ -51,6 +52,7 @@ pub const PeerManager = struct {
     on_stream: ?StreamHandlerFn = null,
     on_datagram: ?DatagramHandlerFn = null,
     on_raw_packet: ?RawPacketHandlerFn = null,
+    on_session_closed: ?SessionClosedFn = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -86,7 +88,10 @@ pub const PeerManager = struct {
 
     pub fn deinit(self: *PeerManager) void {
         var sit = self.sessions.valueIterator();
-        while (sit.next()) |s| s.*.deinit();
+        while (sit.next()) |s| {
+            if (self.on_session_closed) |cb| cb(self.hook_ctx, s.*);
+            s.*.deinit();
+        }
         self.sessions.deinit();
 
         var pit = self.pending_dials.valueIterator();
@@ -175,6 +180,7 @@ pub const PeerManager = struct {
         }
         for (to_remove.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
+                if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
                 kv.value.transport.sendClose() catch {};
                 kv.value.deinit();
             }
@@ -354,7 +360,10 @@ pub const PeerManager = struct {
         }
 
         for (closed_keys.items) |key| {
-            if (self.sessions.fetchRemove(key)) |kv| kv.value.deinit();
+            if (self.sessions.fetchRemove(key)) |kv| {
+                if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
+                kv.value.deinit();
+            }
         }
         for (newly_revoked.items) |rev_did| {
             self.disconnectDid(rev_did);
