@@ -207,6 +207,14 @@ fn installSignalHandlers() void {
     };
     _ = linux.sigaction(linux.SIG.INT, &sa, null);
     _ = linux.sigaction(linux.SIG.TERM, &sa, null);
+
+    // Ignore SIGPIPE so disconnected CLI Unix sockets never kill the daemon.
+    var ign: linux.Sigaction = .{
+        .handler = .{ .handler = linux.SIG.IGN },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(linux.SIG.PIPE, &ign, null);
 }
 
 pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !void {
