@@ -240,6 +240,26 @@ pub const ActiveRbsrStream = struct {
     }
 };
 
+const RbsrConn = union(enum) {
+    quic: struct {
+        mgr: *peer_mgr.PeerManager,
+        sess: *qs.PeerSession,
+        sid: u64,
+        rx_buf: *std.ArrayList(u8),
+    },
+    fd: std.posix.socket_t,
+};
+
+fn rbsrRpcConn(allocator: std.mem.Allocator, conn: RbsrConn, req: []const u8) ![]u8 {
+    switch (conn) {
+        .quic => |q| return rbsrRpc(allocator, q.mgr, q.sess, q.sid, q.rx_buf, req),
+        .fd => |fd| {
+            try wire.writeFrameFd(fd, req);
+            return wire.readFrameFd(allocator, fd, 8 * 1024 * 1024);
+        },
+    }
+}
+
 /// Reconcile one `(tool, scope)` between a local `BlindRelayStore` and a remote peer over QUIC stream 0x30.
 pub fn syncStoreOverQuic(
     allocator: std.mem.Allocator,
@@ -254,10 +274,41 @@ pub fn syncStoreOverQuic(
 ) !SyncReport {
     const sid = try sess.transport.openStream();
     try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.rbsr)});
-
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
+    const report = try syncStoreOverConn(allocator, .{ .quic = .{
+        .mgr = mgr,
+        .sess = sess,
+        .sid = sid,
+        .rx_buf = &rx_buf,
+    } }, tool, scope, local_store, allow_pull, allow_push, dry_run);
+    sess.transport.closeStream(sid) catch {};
+    return report;
+}
 
+pub fn syncStoreOverFd(
+    allocator: std.mem.Allocator,
+    stream_fd: std.posix.socket_t,
+    tool: []const u8,
+    scope: []const u8,
+    local_store: *rbsr.BlindRelayStore,
+    allow_pull: bool,
+    allow_push: bool,
+    dry_run: bool,
+) !SyncReport {
+    return syncStoreOverConn(allocator, .{ .fd = stream_fd }, tool, scope, local_store, allow_pull, allow_push, dry_run);
+}
+
+fn syncStoreOverConn(
+    allocator: std.mem.Allocator,
+    conn: RbsrConn,
+    tool: []const u8,
+    scope: []const u8,
+    local_store: *rbsr.BlindRelayStore,
+    allow_pull: bool,
+    allow_push: bool,
+    dry_run: bool,
+) !SyncReport {
     // 1. Open scope on remote.
     {
         var open_req: std.ArrayList(u8) = .empty;
@@ -267,7 +318,7 @@ pub fn syncStoreOverQuic(
         try open_req.appendSlice(allocator, ",\"scope\":");
         try wire.jsonEscapeAppend(allocator, &open_req, scope);
         try open_req.append(allocator, '}');
-        const resp = try rbsrRpc(allocator, mgr, sess, sid, &rx_buf, open_req.items);
+        const resp = try rbsrRpcConn(allocator, conn, open_req.items);
         defer allocator.free(resp);
         if (std.mem.indexOf(u8, resp, "\"ok\":true") == null) return error.RbsrRejected;
     }
@@ -322,7 +373,7 @@ pub fn syncStoreOverQuic(
         try wire.jsonEscapeAppend(allocator, &req, &fp_hex);
         try req.append(allocator, '}');
 
-        const resp = try rbsrRpc(allocator, mgr, sess, sid, &rx_buf, req.items);
+        const resp = try rbsrRpcConn(allocator, conn, req.items);
         defer allocator.free(resp);
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
         defer parsed.deinit();
@@ -385,7 +436,7 @@ pub fn syncStoreOverQuic(
             try req.appendSlice(allocator, "{\"op\":\"get\",\"id\":");
             try wire.jsonEscapeAppend(allocator, &req, id);
             try req.append(allocator, '}');
-            const resp = try rbsrRpc(allocator, mgr, sess, sid, &rx_buf, req.items);
+            const resp = try rbsrRpcConn(allocator, conn, req.items);
             defer allocator.free(resp);
             const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
             defer parsed.deinit();
@@ -433,7 +484,7 @@ pub fn syncStoreOverQuic(
             try wire.jsonEscapeAppend(allocator, &req, enc);
             try req.append(allocator, '}');
 
-            const resp = try rbsrRpc(allocator, mgr, sess, sid, &rx_buf, req.items);
+            const resp = try rbsrRpcConn(allocator, conn, req.items);
             defer allocator.free(resp);
             if (std.mem.indexOf(u8, resp, "\"applied\":true") != null) report.pushed += 1;
         }
@@ -441,9 +492,75 @@ pub fn syncStoreOverQuic(
         report.pushed = to_push.items.len;
     }
 
-    const close_resp = rbsrRpc(allocator, mgr, sess, sid, &rx_buf, "{\"op\":\"close\"}") catch null;
+    const close_resp = rbsrRpcConn(allocator, conn, "{\"op\":\"close\"}") catch null;
     if (close_resp) |cr| allocator.free(cr);
-    sess.transport.closeStream(sid) catch {};
+    return report;
+}
+
+pub fn syncAdapterToolOverFd(
+    allocator: std.mem.Allocator,
+    stream_fd: std.posix.socket_t,
+    node_id_hex: []const u8,
+    tool: *const config_mod.ToolSpec,
+    scope: []const u8,
+    ledgers_dir: []const u8,
+    relay_dir: []const u8,
+    allow_pull: bool,
+    allow_push: bool,
+    dry_run: bool,
+) !SyncReport {
+    var node_tie: [16]u8 = undefined;
+    @memcpy(&node_tie, node_id_hex[0..16]);
+
+    var led = try ledger_mod.HashLedger.load(allocator, ledgers_dir, tool.name, scope, node_tie);
+    defer led.deinit();
+
+    var manifest = try adapter_mod.fetchManifest(allocator, tool, scope);
+    defer {
+        for (manifest.items) |*it| it.deinit(allocator);
+        manifest.deinit(allocator);
+    }
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer ids.deinit(allocator);
+    var hashes: std.ArrayList([]const u8) = .empty;
+    defer hashes.deinit(allocator);
+    for (manifest.items) |it| {
+        try ids.append(allocator, it.id);
+        try hashes.append(allocator, it.hash);
+    }
+    try led.observeManifest(ids.items, hashes.items);
+
+    var local_mirror = try rbsr.BlindRelayStore.load(allocator, relay_dir, tool.name, scope);
+    defer local_mirror.deinit();
+
+    for (led.entries.items) |e| {
+        if (e.stamp.del) {
+            _ = try local_mirror.apply(e.id, e.stamp, "");
+        } else {
+            const needs_export = if (local_mirror.get(e.id)) |existing| !rbsr.Stamp.eql(existing.stamp, e.stamp) else true;
+            if (needs_export) {
+                const payload = adapter_mod.exportPayload(allocator, tool, scope, e.id) catch continue;
+                defer allocator.free(payload);
+                _ = try local_mirror.apply(e.id, e.stamp, payload);
+            }
+        }
+    }
+
+    const report = try syncStoreOverFd(allocator, stream_fd, tool.name, scope, &local_mirror, allow_pull, allow_push, dry_run);
+
+    if (report.pulled > 0 and !dry_run) {
+        for (local_mirror.records.items) |rec| {
+            const cur = led.findStamp(rec.id);
+            if (cur == null or !rbsr.Stamp.eql(cur.?, rec.stamp)) {
+                try adapter_mod.applyPayload(allocator, tool, scope, rec.id, rec.stamp.del, rec.payload);
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(rec.payload, &digest, .{});
+                const hhex = rbsr.fpToHex(digest);
+                try led.recordRemoteApply(rec.id, &hhex, rec.stamp);
+            }
+        }
+    }
+    try led.save();
     return report;
 }
 

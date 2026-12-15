@@ -214,12 +214,93 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
     );
     ui.printRule(allocator, 64);
 
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+
     var synced_peers: usize = 0;
     for (roster.peers.items) |peer| {
         if (peer.status != .trusted or std.mem.eql(u8, peer.did, id.did)) continue;
+        if (peer.role == .relay and peer_query == null) continue;
         if (peer_query) |q| {
             if (!std.mem.eql(u8, peer.name, q) and !std.mem.eql(u8, peer.did, q)) continue;
         }
+
+        // Try daemon-bridged NAT-punched QUIC streams first!
+        var used_daemon = false;
+        for (tools_to_sync.items) |tname| {
+            const tool = rt.config.findTool(tname) orelse continue;
+            if (tool.mode == .rbsr) {
+                for (tool.scopes.items) |sc| {
+                    if (only_scope) |o| if (!std.mem.eql(u8, sc, o)) continue;
+                    if (client.openDaemonStream(allocator, sock, peer.name, .rbsr)) |ds_val| {
+                        var ds = ds_val;
+                        defer ds.deinit(allocator);
+                        used_daemon = true;
+                        const rep = sync_mod.syncAdapterToolOverFd(
+                            allocator,
+                            ds.fd,
+                            &id.node_id_hex,
+                            tool,
+                            sc,
+                            ldir,
+                            rdir,
+                            allow_pull,
+                            allow_push,
+                            dry_run,
+                        ) catch |err| {
+                            ui.printErr(allocator, "{s} {s}/{s}: {s}", .{ peer.name, tname, sc, @errorName(err) });
+                            continue;
+                        };
+                        ui.printOk(allocator, "{s}{s}{s} {s}{s}/{s}{s}  {s}+{d} pulled{s}  {s}↑{d} pushed{s}", .{
+                            st.bold(), peer.name, st.reset(),
+                            st.pink(), tname, sc, st.reset(),
+                            st.ok(), rep.pulled, st.reset(),
+                            st.info(), rep.pushed, st.reset(),
+                        });
+                    } else |_| {}
+                }
+            } else if (tool.mode == .pipe and tool.local_cmd.items.len > 0) {
+                if (client.openDaemonStream(allocator, sock, peer.name, .pipe)) |ds_val| {
+                    var ds = ds_val;
+                    defer ds.deinit(allocator);
+                    used_daemon = true;
+                    const code = pipe.clientPipeLocalCmdOverFd(
+                        allocator,
+                        ds.fd,
+                        id.did,
+                        rt.config.node_name,
+                        rt.config.node_role.asStr(),
+                        peer.did,
+                        peer.name,
+                        .{
+                            .tool = tname,
+                            .scopes = only_scope orelse "",
+                            .direction = if (allow_pull and allow_push) "both" else if (allow_pull) "pull" else "push",
+                            .dry_run = dry_run,
+                        },
+                        tool.local_cmd.items,
+                        tool.transport,
+                    ) catch |err| {
+                        ui.printErr(allocator, "{s} {s} (pipe): {s}", .{ peer.name, tname, @errorName(err) });
+                        continue;
+                    };
+                    if (code == 0) {
+                        ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}(pipe synced){s}", .{
+                            st.bold(), peer.name, st.reset(),
+                            st.pink(), tname, st.reset(),
+                            st.ok(), st.reset(),
+                        });
+                    } else {
+                        ui.printErr(allocator, "{s} {s} (pipe): exit {d}", .{ peer.name, tname, code });
+                    }
+                } else |_| {}
+            }
+        }
+        if (used_daemon) {
+            synced_peers += 1;
+            continue;
+        }
+
         if (peer.endpoints.items.len == 0) continue;
 
         const sess = mgr.dial(peer.endpoints.items[0], null, 4000) catch |err| {
