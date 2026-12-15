@@ -553,13 +553,14 @@ pub fn handleCheck(allocator: std.mem.Allocator, args: []const []const u8) !void
         if (mgr.dial(peer.endpoints.items[0], null, timeout_ms)) |_| {
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
             compat.printStdout(allocator, "  {s}●{s} {s}{s:<14}{s} {s}{d:>4}ms{s}  {s}{s}{s}\n", .{
-                st.ok(), st.reset(), st.bold(), peer.name, st.reset(),
-                st.latencyFg(elapsed), elapsed, st.reset(), st.mute(), peer.endpoints.items[0], st.reset(),
+                st.ok(),               st.reset(), st.bold(),  peer.name, st.reset(),
+                st.latencyFg(elapsed), elapsed,    st.reset(), st.mute(), peer.endpoints.items[0],
+                st.reset(),
             });
         } else |err| {
             failures += 1;
             compat.printStderr(allocator, "  {s}✗{s} {s}{s:<14}{s} {s}unreachable{s}  {s}({s}){s}\n", .{
-                st.bad(), st.reset(), st.bold(), peer.name, st.reset(),
+                st.bad(), st.reset(), st.bold(), peer.name,       st.reset(),
                 st.bad(), st.reset(), st.mute(), @errorName(err), st.reset(),
             });
         }

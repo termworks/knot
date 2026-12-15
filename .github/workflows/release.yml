@@ -27,18 +27,19 @@ jobs:
       matrix:
         include:
           - target: linux-amd64
+            zig_target: x86_64-linux-musl
             runner: ubuntu-latest
           - target: linux-arm64
+            zig_target: aarch64-linux-musl
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      # Everything is built inside this project's own flake, so what ships was compiled by the
-      # toolchain the dev shell hands a developer. A version pinned in this file as well would be a
-      # second pin, and two pins drift.
-      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
 
       - name: Name the artifact
         id: meta
@@ -50,14 +51,13 @@ jobs:
           echo "name=knot-${tag#v}-${{ matrix.target }}" >> "$GITHUB_OUTPUT"
 
       - name: Build
-        # VERSION is the tag without its `v`, exported so a build that stamps its own version has
-        # the one being released rather than whatever the working tree last said.
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          nix develop --impure --command bash -c '
-            set -euo pipefail
-            zig build -Doptimize=ReleaseSafe -Dversion="$VERSION"'
+          set -euo pipefail
+          zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.zig_target }} -Dstrip=true -Dversion="$VERSION"
+          file zig-out/bin/knot
+          file zig-out/bin/knot | grep -q "statically linked"
 
       - name: Package
         run: |

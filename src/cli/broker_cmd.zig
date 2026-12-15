@@ -250,9 +250,9 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
                 };
                 if (code == 0) {
                     ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}synced{s}", .{
-                        st.bold(), peer.name, st.reset(),
-                        st.pink(), tname, st.reset(),
-                        st.ok(), st.reset(),
+                        st.bold(), peer.name,  st.reset(),
+                        st.pink(), tname,      st.reset(),
+                        st.ok(),   st.reset(),
                     });
                 } else {
                     ui.printErr(allocator, "{s} {s}: exit {d}", .{ peer.name, tname, code });
@@ -286,9 +286,9 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
             };
             if (code == 0) {
                 ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}synced{s}", .{
-                    st.bold(), peer.name, st.reset(),
-                    st.pink(), tname, st.reset(),
-                    st.ok(), st.reset(),
+                    st.bold(), peer.name,  st.reset(),
+                    st.pink(), tname,      st.reset(),
+                    st.ok(),   st.reset(),
                 });
             } else {
                 ui.printErr(allocator, "{s} {s}: exit {d}", .{ peer.name, tname, code });

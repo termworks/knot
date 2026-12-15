@@ -12,10 +12,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
       - name: Verify
         run: |
           zig fmt --check build.zig src
-          zig build test -Doptimize=ReleaseSafe
+          zig build test
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dstrip=true
 

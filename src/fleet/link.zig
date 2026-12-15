@@ -532,7 +532,7 @@ pub fn clientCpPull(
 fn writeAttachedFrameFd(fd: posix.socket_t, msg_type: attached.MsgType, payload: []const u8) !void {
     if (payload.len > 4 * 1024 * 1024) return error.FrameTooLarge;
     var hdr: [5]u8 = undefined;
-    hdr[0] = @intFromEnum(msg_type);
+    hdr[0] = @backingInt(msg_type);
     std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
     try compat.writeAllFd(fd, &hdr);
     if (payload.len > 0) try compat.writeAllFd(fd, payload);
