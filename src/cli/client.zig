@@ -78,6 +78,79 @@ pub fn callDaemon(allocator: std.mem.Allocator, sock_path: []const u8, request_j
     return wire.readFrameFd(allocator, fd, 8 * 1024 * 1024);
 }
 
+pub const OpenedDaemonStream = struct {
+    fd: posix.socket_t,
+    endpoint: []u8,
+
+    pub fn deinit(self: *OpenedDaemonStream, allocator: std.mem.Allocator) void {
+        compat.closeFd(self.fd);
+        allocator.free(self.endpoint);
+    }
+};
+
+// Open a raw multiplexed QUIC stream bridged through the live daemon's NAT-punched socket.
+pub fn openDaemonStream(
+    allocator: std.mem.Allocator,
+    sock_path: []const u8,
+    peer_q: []const u8,
+    kind: wire.StreamKind,
+) !OpenedDaemonStream {
+    const fd = try connectUnixSocket(sock_path);
+    errdefer compat.closeFd(fd);
+
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    try req.appendSlice(allocator, "{\"call\":\"stream.open\",\"arg\":{\"peer\":");
+    try wire.jsonEscapeAppend(allocator, &req, peer_q);
+    var kbuf: [16]u8 = undefined;
+    try req.appendSlice(allocator, ",\"kind\":");
+    try req.appendSlice(allocator, try std.fmt.bufPrint(&kbuf, "{d}", .{@backingInt(kind)}));
+    try req.appendSlice(allocator, "}}");
+
+    try wire.writeFrameFd(fd, req.items);
+    const resp = try wire.readFrameFd(allocator, fd, 64 * 1024);
+    defer allocator.free(resp);
+
+    if (daemonReplyError(allocator, resp)) |err_msg| {
+        defer allocator.free(err_msg);
+        return error.DaemonStreamFailed;
+    }
+
+    var ep: []u8 = try allocator.dupe(u8, peer_q);
+    errdefer allocator.free(ep);
+    if (std.json.parseFromSlice(std.json.Value, allocator, resp, .{})) |parsed| {
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("result")) |res| {
+                if (res == .array and res.array.items.len > 0 and res.array.items[0] == .object) {
+                    if (res.array.items[0].object.get("endpoint")) |ev| {
+                        if (ev == .string and ev.string.len > 0) {
+                            allocator.free(ep);
+                            ep = try allocator.dupe(u8, ev.string);
+                        }
+                    }
+                }
+            }
+        }
+    } else |_| {}
+
+    return .{ .fd = fd, .endpoint = ep };
+}
+
+// Return owned error string if the daemon replied with {"ok":false,"error":"..."}.
+pub fn daemonReplyError(allocator: std.mem.Allocator, resp_json: []const u8) ?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("ok")) |ok_v| {
+        if (ok_v == .bool and ok_v.bool) return null;
+    }
+    if (parsed.value.object.get("error")) |err_v| {
+        if (err_v == .string) return allocator.dupe(u8, err_v.string) catch null;
+    }
+    return allocator.dupe(u8, "daemon request failed") catch null;
+}
+
 fn makeUnixAddr(path: []const u8) !posix.sockaddr.un {
     var addr: posix.sockaddr.un = std.mem.zeroes(posix.sockaddr.un);
     addr.family = posix.AF.UNIX;

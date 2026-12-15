@@ -35,17 +35,15 @@ pub const pipe = @import("broker/pipe.zig");
 pub const fleet_cmd = @import("cli/fleet_cmd.zig");
 pub const broker_cmd = @import("cli/broker_cmd.zig");
 pub const relay = @import("mesh/relay.zig");
+pub const ice = @import("mesh/ice.zig");
 pub const forward = @import("proxy/forward.zig");
 pub const socks5 = @import("proxy/socks5.zig");
 pub const proxy_cmd = @import("cli/proxy_cmd.zig");
+pub const help_cmd = @import("cli/help_cmd.zig");
 pub const vpn_routes = @import("vpn/routes.zig");
 pub const vpn_tun = @import("vpn/tun.zig");
 pub const vpn_dns = @import("vpn/dns.zig");
 pub const lua_rpc = @import("core/lua/rpc.zig");
-pub const rbsr = @import("broker/rbsr.zig");
-pub const ledger = @import("broker/ledger.zig");
-pub const adapter = @import("broker/adapter.zig");
-pub const sync = @import("broker/sync.zig");
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var gpa = std.heap.DebugAllocator(.{}).init;
@@ -56,130 +54,117 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer raw_args.deinit(allocator);
     var it = std.process.Args.Iterator.init(init.args);
     _ = it.skip();
+    var saw_sep = false;
     while (it.next()) |arg| {
+        if (!saw_sep and std.mem.eql(u8, arg, "--")) {
+            saw_sep = true;
+            try raw_args.append(allocator, arg);
+            continue;
+        }
+        if (!saw_sep and std.mem.eql(u8, arg, "--no-color")) {
+            ui.g_force_no_color = true;
+            continue;
+        }
         try raw_args.append(allocator, arg);
     }
 
     if (raw_args.items.len == 0) {
-        printHelp(allocator);
+        help_cmd.printOverview(allocator);
         return;
     }
 
-    const cmd = raw_args.items[0];
+    const raw_cmd = raw_args.items[0];
     const rest = raw_args.items[1..];
 
-    if (std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "help")) {
-        printHelp(allocator);
+    if (std.mem.eql(u8, raw_cmd, "-h") or std.mem.eql(u8, raw_cmd, "--help") or std.mem.eql(u8, raw_cmd, "help")) {
+        help_cmd.handleHelp(allocator, rest);
         return;
     }
-    if (std.mem.eql(u8, cmd, "-V") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "version")) {
-        compat.printStdout(allocator, "knot {s}\n", .{build_options.version});
-        return;
-    }
-
-    if (std.mem.eql(u8, cmd, "id")) {
-        try handleId(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "daemon")) {
-        try daemon_cmd.handleDaemon(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "status")) {
-        try daemon_cmd.handleStatus(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "invite")) {
-        try mesh_cmd.handleInvite(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "join")) {
-        try mesh_cmd.handleJoin(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "peers")) {
-        try mesh_cmd.handlePeers(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "revoke")) {
-        try mesh_cmd.handleRevoke(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "acl")) {
-        try mesh_cmd.handleAcl(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "check")) {
-        try mesh_cmd.handleCheck(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "ssh")) {
-        try fleet_cmd.handleSsh(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "run")) {
-        try fleet_cmd.handleRun(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "cp")) {
-        try fleet_cmd.handleCp(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "facts")) {
-        try fleet_cmd.handleFacts(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "pipe")) {
-        try broker_cmd.handlePipe(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "sync")) {
-        try broker_cmd.handleSync(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "lua-api")) {
-        try broker_cmd.handleLuaApi(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "_rpc")) {
-        try broker_cmd.handleRpc(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "tunnel")) {
-        try proxy_cmd.handleTunnel(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "expose")) {
-        try proxy_cmd.handleExpose(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "proxy")) {
-        try proxy_cmd.handleProxy(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "up")) {
-        try daemon_cmd.handleUpDown(allocator, rest, true);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "down")) {
-        try daemon_cmd.handleUpDown(allocator, rest, false);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "exit")) {
-        try daemon_cmd.handleExitNode(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "config") or std.mem.eql(u8, cmd, "cfg")) {
-        try handleConfig(allocator, rest);
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "tools")) {
-        try handleTools(allocator, rest);
+    if (std.mem.eql(u8, raw_cmd, "-V") or std.mem.eql(u8, raw_cmd, "--version") or std.mem.eql(u8, raw_cmd, "version")) {
+        const st = ui.Style.init();
+        const b = ui.badge(allocator, st, build_options.version, .accent) catch {
+            compat.printStdout(allocator, "knot {s}\n", .{build_options.version});
+            return;
+        };
+        defer allocator.free(b);
+        compat.printStdout(allocator, "{s}{s}◈ knot{s} {s}  {s}pure-QUIC mesh & pipe broker{s}\n", .{
+            st.accent(), st.bold(), st.reset(), b, st.mute(), st.reset(),
+        });
         return;
     }
 
-    ui.printErr(allocator, "unknown command: {s} (run `knot --help`)", .{cmd});
+    const cmd = help_cmd.resolveAlias(raw_cmd);
+
+    if (help_cmd.hasHelpFlag(rest)) {
+        if (help_cmd.printCommandHelp(allocator, cmd)) return;
+    }
+
+    dispatchCommand(allocator, cmd, rest) catch |err| {
+        reportCliError(allocator, cmd, err);
+        std.process.exit(1);
+    };
+}
+
+fn dispatchCommand(allocator: std.mem.Allocator, cmd: []const u8, rest: []const []const u8) !void {
+    if (std.mem.eql(u8, cmd, "id")) return handleId(allocator, rest);
+    if (std.mem.eql(u8, cmd, "doctor")) return handleDoctor(allocator, rest);
+    if (std.mem.eql(u8, cmd, "daemon")) return daemon_cmd.handleDaemon(allocator, rest);
+    if (std.mem.eql(u8, cmd, "status")) return daemon_cmd.handleStatus(allocator, rest);
+    if (std.mem.eql(u8, cmd, "invite")) return mesh_cmd.handleInvite(allocator, rest);
+    if (std.mem.eql(u8, cmd, "join")) return mesh_cmd.handleJoin(allocator, rest);
+    if (std.mem.eql(u8, cmd, "peers")) return mesh_cmd.handlePeers(allocator, rest);
+    if (std.mem.eql(u8, cmd, "revoke")) return mesh_cmd.handleRevoke(allocator, rest);
+    if (std.mem.eql(u8, cmd, "acl")) return mesh_cmd.handleAcl(allocator, rest);
+    if (std.mem.eql(u8, cmd, "check")) return mesh_cmd.handleCheck(allocator, rest);
+    if (std.mem.eql(u8, cmd, "ssh")) return fleet_cmd.handleSsh(allocator, rest);
+    if (std.mem.eql(u8, cmd, "run")) return fleet_cmd.handleRun(allocator, rest);
+    if (std.mem.eql(u8, cmd, "cp")) return fleet_cmd.handleCp(allocator, rest);
+    if (std.mem.eql(u8, cmd, "facts")) return fleet_cmd.handleFacts(allocator, rest);
+    if (std.mem.eql(u8, cmd, "pipe")) return broker_cmd.handlePipe(allocator, rest);
+    if (std.mem.eql(u8, cmd, "sync")) return broker_cmd.handleSync(allocator, rest);
+    if (std.mem.eql(u8, cmd, "lua-api")) return broker_cmd.handleLuaApi(allocator, rest);
+    if (std.mem.eql(u8, cmd, "_rpc")) return broker_cmd.handleRpc(allocator, rest);
+    if (std.mem.eql(u8, cmd, "tunnel")) return proxy_cmd.handleTunnel(allocator, rest);
+    if (std.mem.eql(u8, cmd, "expose")) return proxy_cmd.handleExpose(allocator, rest);
+    if (std.mem.eql(u8, cmd, "proxy")) return proxy_cmd.handleProxy(allocator, rest);
+    if (std.mem.eql(u8, cmd, "up")) return daemon_cmd.handleUpDown(allocator, rest, true);
+    if (std.mem.eql(u8, cmd, "down")) return daemon_cmd.handleUpDown(allocator, rest, false);
+    if (std.mem.eql(u8, cmd, "exit")) return daemon_cmd.handleExitNode(allocator, rest);
+    if (std.mem.eql(u8, cmd, "config")) return handleConfig(allocator, rest);
+    if (std.mem.eql(u8, cmd, "tools")) return handleTools(allocator, rest);
+    if (std.mem.eql(u8, cmd, "completions")) {
+        help_cmd.handleCompletions(allocator, rest);
+        return;
+    }
+
+    ui.printErr(allocator, "unknown command: {s}", .{cmd});
+    if (help_cmd.suggestCommand(cmd)) |sug| {
+        ui.printHintStderr(allocator, "did you mean `knot {s}`?  (run `knot --help` for all commands)", .{sug});
+    } else {
+        ui.printHintStderr(allocator, "run `knot --help` to see all commands", .{});
+    }
     std.process.exit(2);
+}
+
+fn reportCliError(allocator: std.mem.Allocator, cmd: []const u8, err: anyerror) void {
+    switch (err) {
+        error.MissingOptionValue => {
+            ui.printErr(allocator, "missing value for option in `knot {s}`", .{cmd});
+            ui.printHintStderr(allocator, "run `knot {s} -h` to see option usage", .{cmd});
+        },
+        error.PeerEndpointUnknown => {
+            ui.printErr(allocator, "unknown peer or no known endpoint", .{});
+            ui.printHintStderr(allocator, "run `knot peers` to inspect known peers, or pass HOST:PORT directly", .{});
+        },
+        error.InvalidInviteUri, error.InvalidInviteSignature => {
+            ui.printErr(allocator, "invalid or expired invite URI ({s})", .{@errorName(err)});
+            ui.printHintStderr(allocator, "ask the inviter for a fresh `knot invite` token", .{});
+        },
+        else => {
+            ui.printErr(allocator, "`knot {s}` failed: {s}", .{ cmd, @errorName(err) });
+            ui.printHintStderr(allocator, "run `knot {s} -h` or `knot doctor` for diagnostics", .{cmd});
+        },
+    }
 }
 
 fn handleId(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -210,13 +195,134 @@ fn handleId(allocator: std.mem.Allocator, args: []const []const u8) !void {
         return;
     }
 
-    ui.printHeading(allocator, rt.config.node_name, rt.config.node_role.asStr());
-    ui.printFact(allocator, "did", id.did);
-    ui.printFact(allocator, "node_id", &id.node_id_hex);
-    ui.printFact(allocator, "overlay_v4", id.overlayIpv4Str());
-    ui.printFact(allocator, "overlay_v6", id.overlayIpv6Str());
-    ui.printFact(allocator, "listen", rt.config.listen);
-    ui.printFact(allocator, "state_dir", p.state_dir);
+    const role_str = rt.config.node_role.asStr();
+    ui.printHeadingBadge(allocator, rt.config.node_name, role_str, ui.Style.roleKind(role_str), "local identity");
+    ui.printRule(allocator, 64);
+    ui.printFactColored(allocator, "did", .accent, id.did);
+    ui.printFactColored(allocator, "node_id", .mute, &id.node_id_hex);
+    ui.printFactColored(allocator, "overlay v4", .info, id.overlayIpv4Str());
+    ui.printFactColored(allocator, "overlay v6", .info, id.overlayIpv6Str());
+    ui.printFactColored(allocator, "listen", .pink, rt.config.listen);
+    ui.printFact(allocator, "state dir", p.state_dir);
+}
+
+fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{"config"});
+    defer parsed.deinit();
+
+    const is_system = parsed.hasFlag("system");
+    var p = try paths.Paths.resolve(allocator, is_system);
+    defer p.deinit();
+
+    ui.printHeadingBadge(
+        allocator,
+        "knot doctor",
+        if (is_system) "system" else "userspace",
+        if (is_system) .warn else .info,
+        "node diagnostics",
+    );
+    ui.printRule(allocator, 68);
+
+    const st = ui.Style.init();
+    var warnings: usize = 0;
+
+    // 1. Identity
+    if (identity.NodeIdentity.loadOrCreate(allocator, &p)) |id_val| {
+        var id = id_val;
+        defer id.deinit();
+        var did_buf: [40]u8 = undefined;
+        compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{s}{s}  {s}({s}){s}\n", .{
+            st.ok(), st.reset(), "identity", st.accent(), ui.shortenDid(&did_buf, id.did), st.reset(), st.info(), id.overlayIpv4Str(), st.reset(),
+        });
+
+        // 4. Roster
+        const rp = try p.rosterLockFile();
+        defer allocator.free(rp);
+        if (roster.Roster.loadOrInit(allocator, rp, id.did)) |r_val| {
+            var r = r_val;
+            defer r.deinit();
+            var trusted: usize = 0;
+            var revoked: usize = 0;
+            for (r.peers.items) |peer| {
+                if (peer.status == .trusted) trusted += 1 else revoked += 1;
+            }
+            compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{d} trusted{s}, {s}{d} revoked{s}\n", .{
+                st.ok(), st.reset(), "roster", st.ok(), trusted, st.reset(), st.mute(), revoked, st.reset(),
+            });
+        } else |err| {
+            warnings += 1;
+            compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}unreadable ({s}){s}\n", .{
+                st.warn(), st.reset(), "roster", st.warn(), @errorName(err), st.reset(),
+            });
+        }
+    } else |err| {
+        warnings += 1;
+        compat.printStdout(allocator, "  {s}✗{s} {s:<12} {s}failed ({s}){s}\n", .{
+            st.bad(), st.reset(), "identity", st.bad(), @errorName(err), st.reset(),
+        });
+    }
+
+    // 2. Lua config
+    const cfg_path = try p.userConfigFile();
+    defer allocator.free(cfg_path);
+    const has_cfg = compat.fileExists(cfg_path);
+    if (lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"))) |rt_val| {
+        var rt = rt_val;
+        defer rt.deinit();
+        if (has_cfg) {
+            compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{s}{s}  {s}({d} file(s), {d} tools, {d} acls){s}\n", .{
+                st.ok(), st.reset(), "config", st.info(), cfg_path, st.reset(), st.mute(),
+                rt.config.loaded_files.items.len, rt.config.tools.items.len, rt.config.acls.items.len, st.reset(),
+            });
+        } else {
+            compat.printStdout(allocator, "  {s}●{s} {s:<12} {s}defaults active{s}  {s}({d} built-in tools; run `knot config init` to customize){s}\n", .{
+                st.info(), st.reset(), "config", st.info(), st.reset(), st.mute(), rt.config.tools.items.len, st.reset(),
+            });
+        }
+    } else |err| {
+        warnings += 1;
+        compat.printStdout(allocator, "  {s}✗{s} {s:<12} {s}error loading Lua config ({s}){s}\n", .{
+            st.bad(), st.reset(), "config", st.bad(), @errorName(err), st.reset(),
+        });
+    }
+
+    // 3. Daemon socket
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    if (client.callDaemon(allocator, sock, "{\"call\":\"status\"}")) |resp| {
+        defer allocator.free(resp);
+        compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}running{s}  {s}({s}){s}\n", .{
+            st.ok(), st.reset(), "daemon", st.ok(), st.reset(), st.mute(), sock, st.reset(),
+        });
+    } else |_| {
+        warnings += 1;
+        compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}stopped{s}  {s}(start with `knot daemon --userspace`){s}\n", .{
+            st.warn(), st.reset(), "daemon", st.warn(), st.reset(), st.mute(), st.reset(),
+        });
+    }
+
+    // 5. /dev/net/tun check
+    if (compat.fileExists("/dev/net/tun")) {
+        compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}/dev/net/tun available{s}  {s}(L3 VPN ready in --system mode){s}\n", .{
+            st.ok(), st.reset(), "vpn tun", st.ok(), st.reset(), st.mute(), st.reset(),
+        });
+    } else {
+        compat.printStdout(allocator, "  {s}●{s} {s:<12} {s}/dev/net/tun absent{s}  {s}(userspace tunnels & SOCKS5 still work){s}\n", .{
+            st.info(), st.reset(), "vpn tun", st.mute(), st.reset(), st.mute(), st.reset(),
+        });
+    }
+
+    // 6. State dir
+    compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{s}{s}\n", .{
+        st.ok(), st.reset(), "state dir", st.mute(), p.state_dir, st.reset(),
+    });
+
+    compat.writeStdout("\n");
+    if (warnings == 0) {
+        ui.printOk(allocator, "all checks passed — knot is ready", .{});
+    } else {
+        ui.printHint(allocator, "{d} item(s) need attention — see notes above", .{warnings});
+    }
 }
 
 fn handleConfig(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -238,38 +344,74 @@ fn handleConfig(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
     if (std.mem.eql(u8, sub, "init")) {
         if (compat.fileExists(cfg_path) and !parsed.hasFlag("force")) {
-            ui.printErr(allocator, "config already exists at {s} (use --force to overwrite)", .{cfg_path});
+            ui.printErr(allocator, "config already exists at {s}", .{cfg_path});
+            ui.printHintStderr(allocator, "pass --force to overwrite it", .{});
             std.process.exit(2);
         }
         try compat.writeFileAtomic(allocator, cfg_path, lua_runtime.StarterInitLua, 0o644);
-        ui.printOk(allocator, "wrote {s}", .{cfg_path});
+        ui.printOk(allocator, "wrote starter config to {s}", .{cfg_path});
+        ui.printHint(allocator, "validate anytime with `knot config check`", .{});
         return;
     }
     if (std.mem.eql(u8, sub, "check")) {
         var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
         defer rt.deinit();
-        ui.printOk(allocator, "config OK ({d} file(s) loaded)", .{rt.config.loaded_files.items.len});
+        ui.printOk(allocator, "config OK ({d} file(s) loaded, {d} tools, {d} acls)", .{
+            rt.config.loaded_files.items.len,
+            rt.config.tools.items.len,
+            rt.config.acls.items.len,
+        });
         return;
     }
     if (std.mem.eql(u8, sub, "show")) {
         var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
         defer rt.deinit();
-        ui.printHeading(allocator, "knot config", cfg_path);
-        ui.printFact(allocator, "node", rt.config.node_name);
-        ui.printFact(allocator, "role", rt.config.node_role.asStr());
-        ui.printFact(allocator, "listen", rt.config.listen);
-        ui.printFact(allocator, "vpn", if (rt.config.vpn.enable) rt.config.vpn.interface else "disabled");
-        ui.printFact(allocator, "http3 fallback", if (rt.config.fallback_http3) "enabled" else "disabled");
-        var buf: [64]u8 = undefined;
-        const counts = std.fmt.bufPrint(&buf, "{d} tools · {d} acls · {d} tunnels", .{
-            rt.config.tools.items.len,
-            rt.config.acls.items.len,
-            rt.config.tunnels.items.len,
-        }) catch "";
+        const exists = compat.fileExists(cfg_path);
+        ui.printHeadingBadge(
+            allocator,
+            "knot config",
+            if (exists) "loaded" else "defaults",
+            if (exists) .ok else .info,
+            cfg_path,
+        );
+        ui.printRule(allocator, 64);
+        ui.printFactColored(allocator, "node", .accent, rt.config.node_name);
+        ui.printFactBadge(allocator, "role", rt.config.node_role.asStr(), ui.Style.roleKind(rt.config.node_role.asStr()), "");
+        ui.printFactColored(allocator, "listen", .pink, rt.config.listen);
+        ui.printFactBadge(
+            allocator,
+            "vpn",
+            if (rt.config.vpn.enable) rt.config.vpn.interface else "disabled",
+            if (rt.config.vpn.enable) .ok else .mute,
+            "",
+        );
+        ui.printFactBadge(
+            allocator,
+            "http3 fallback",
+            if (rt.config.fallback_http3) "enabled" else "disabled",
+            if (rt.config.fallback_http3) .info else .mute,
+            "",
+        );
+        const st = ui.Style.init();
+        const counts = try std.fmt.allocPrint(
+            allocator,
+            "{s}{d} tools{s} · {s}{d} acls{s} · {s}{d} tunnels{s}",
+            .{
+                st.pink(), rt.config.tools.items.len, st.reset(),
+                st.accent(), rt.config.acls.items.len, st.reset(),
+                st.warn(), rt.config.tunnels.items.len, st.reset(),
+            },
+        );
+        defer allocator.free(counts);
         ui.printFact(allocator, "registered", counts);
+        if (!exists) {
+            compat.writeStdout("\n");
+            ui.printHint(allocator, "run `knot config init` to generate ~/.config/knot/init.lua", .{});
+        }
         return;
     }
     ui.printErr(allocator, "unknown config subcommand: {s}", .{sub});
+    ui.printHintStderr(allocator, "valid subcommands: show, check, init, path", .{});
     std.process.exit(2);
 }
 
@@ -283,66 +425,59 @@ fn handleTools(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
 
-    ui.printHeading(allocator, "knot tools", "registered pipe and RBSR tools");
-    for (rt.config.tools.items) |t| {
-        const sb_str = if (t.sandbox.landlock) "landlock" else "unsandboxed";
-        const relay_str = if (t.relay) "relay" else "direct";
-        compat.printStdout(allocator, "  {s:<12} {s:<6} {s:<8} {s}\n", .{
-            t.name,
-            t.mode.asStr(),
-            relay_str,
-            sb_str,
-        });
-    }
-}
+    const st = ui.Style.init();
+    var count_buf: [24]u8 = undefined;
+    const count_str = std.fmt.bufPrint(&count_buf, "{d} tools", .{rt.config.tools.items.len}) catch "";
+    ui.printHeadingBadge(allocator, "knot tools", count_str, .pink, "registered QUIC pipe tools");
+    compat.writeStdout("\n");
 
-fn printHelp(allocator: std.mem.Allocator) void {
-    ui.printHeading(allocator, "knot", "pure-QUIC zero-trust mesh, SSH-over-QUIC & universal pipe broker");
-    compat.writeStdout(
-        \\
-        \\Usage: knot <command> [options]
-        \\
-        \\Daemon & Status:
-        \\  daemon [--userspace] [--relay] [--listen ADDR]  run knot QUIC daemon
-        \\  status [--json]                     show node status, overlay IP & connected peers
-        \\  id [--json]                         show local did:key, node_id & overlay IP
-        \\
-        \\Mesh & Zero-Trust:
-        \\  invite [--name N] [--tags T] [--allow CAPS] [--ttl 15m] [--addr HOST:PORT]
-        \\  join <knot://...>                   join mesh with a signed invite token
-        \\  peers [--all] [--json]              list trusted/revoked peers & paths
-        \\  revoke <peer|did>                   sign & gossip revocation immediately
-        \\  acl [list | check PEER CAP]         inspect zero-trust capability rules
-        \\  check [peer] [--timeout MS]         probe peer QUIC reachability
-        \\
-        \\Fleet (SSH-over-QUIC via liblink):
-        \\  ssh <peer> [--cd DIR] [-- CMD]      interactive PTY shell or exec over QUIC
-        \\  run <peer|--all|--tag T> -- CMD     execute command across peers over QUIC
-        \\  cp <src> <peer:dst> | <peer:src> <dst>  fast file copy over QUIC streams
-        \\  facts <peer|--all|--tag T>          gather remote host facts over QUIC
-        \\
-        \\Proxying & Tunnels (Works in System & --userspace):
-        \\  up | down                           bring libvine L3 TUN + MagicDNS up/down
-        \\  exit <peer | off>                   route default traffic through an exit node
-        \\  tunnel list|up <name|peer spec>     L4 TCP/UDP port forwards over QUIC
-        \\  expose <port> --as NAME             expose a local service to authorized peers
-        \\  proxy --socks5 ADDR --via PEER      local SOCKS5 proxy over QUIC
-        \\
-        \\Pipes & Sync:
-        \\  pipe <peer> <tool> [--stdio] [-- ARGS]  open authenticated QUIC pipe (Landlock)
-        \\  sync [TOOL...] [PEER] [--only S] [--pull|--push] [--dry-run]
-        \\  config [show|check|init|path]       manage Lua configuration (init.lua)
-        \\  lua-api                             print Lua client stub (`knot.live`)
-        \\  tools                               list registered pipe & RBSR tools
-        \\  --version, -V                       show version
-        \\  --help, -h                          show this help
-        \\
-    );
+    if (rt.config.tools.items.len == 0) {
+        ui.printHint(allocator, "no tools registered — add them in ~/.config/knot/init.lua", .{});
+        return;
+    }
+
+    var owned_cells: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_cells.items) |c| allocator.free(c);
+        owned_cells.deinit(allocator);
+    }
+    var row_slices: std.ArrayList([]const []const u8) = .empty;
+    defer row_slices.deinit(allocator);
+    var rows_storage = try allocator.alloc([4][]const u8, rt.config.tools.items.len);
+    defer allocator.free(rows_storage);
+
+    for (rt.config.tools.items, 0..) |t, idx| {
+        const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), t.name, st.reset() });
+        try owned_cells.append(allocator, name_c);
+
+        const transport_c = try ui.badge(allocator, st, t.transport.asStr(), .info);
+        try owned_cells.append(allocator, transport_c);
+
+        const sb_c = if (t.sandbox.landlock)
+            try ui.paint(allocator, st, st.ok(), "✓ landlock")
+        else
+            try ui.paint(allocator, st, st.warn(), "! unsandboxed");
+        try owned_cells.append(allocator, sb_c);
+
+        const cmd_joined = if (t.remote_cmd.items.len > 0)
+            try std.mem.join(allocator, " ", t.remote_cmd.items)
+        else
+            try allocator.dupe(u8, "—");
+        defer allocator.free(cmd_joined);
+        const cmd_c = try ui.paint(allocator, st, st.mute(), cmd_joined);
+        try owned_cells.append(allocator, cmd_c);
+
+        rows_storage[idx] = .{ name_c, transport_c, sb_c, cmd_c };
+        try row_slices.append(allocator, &rows_storage[idx]);
+    }
+
+    ui.printTable(allocator, &.{ "TOOL", "TRANSPORT", "SANDBOX", "COMMAND" }, row_slices.items);
 }
 
 test {
     _ = compat;
     _ = paths;
+    _ = ui;
     _ = cli;
     _ = config;
     _ = lua_runtime;
@@ -363,17 +498,15 @@ test {
     _ = fleet_cmd;
     _ = broker_cmd;
     _ = relay;
+    _ = ice;
     _ = forward;
     _ = socks5;
     _ = proxy_cmd;
+    _ = help_cmd;
     _ = vpn_routes;
     _ = vpn_tun;
     _ = vpn_dns;
     _ = lua_rpc;
-    _ = rbsr;
-    _ = ledger;
-    _ = adapter;
-    _ = sync;
     _ = libsafe;
     _ = libfast;
     _ = libself;

@@ -96,14 +96,6 @@ pub const Paths = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/trust.store", .{self.state_dir});
     }
 
-    pub fn ledgersDir(self: *const Paths) ![]u8 {
-        return std.fmt.allocPrint(self.allocator, "{s}/ledgers", .{self.state_dir});
-    }
-
-    pub fn relayDir(self: *const Paths) ![]u8 {
-        return std.fmt.allocPrint(self.allocator, "{s}/relay", .{self.state_dir});
-    }
-
     pub fn socketFile(self: *const Paths) ![]u8 {
         if (compat.getenv("KNOT_SOCKET")) |ov| {
             return compat.expandTilde(self.allocator, ov);

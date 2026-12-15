@@ -484,7 +484,7 @@ pub const Roster = struct {
             if (self.findPeerByDid(issuer_did)) |p| return p.status == .trusted;
         }
         if (self.findPeerByDid(issuer_did)) |p| {
-            return p.status == .trusted and (p.role == .admin or p.role == .peer);
+            return p.status == .trusted and (p.role == .admin or p.role == .peer or p.role == .relay);
         }
         return false;
     }
@@ -501,6 +501,13 @@ pub const Roster = struct {
     }
 
     pub fn findPeerByDid(self: *const Roster, did: []const u8) ?*const PeerEntry {
+        for (self.peers.items) |*p| {
+            if (std.mem.eql(u8, p.did, did)) return p;
+        }
+        return null;
+    }
+
+    pub fn findPeerByDidMut(self: *Roster, did: []const u8) ?*PeerEntry {
         for (self.peers.items) |*p| {
             if (std.mem.eql(u8, p.did, did)) return p;
         }

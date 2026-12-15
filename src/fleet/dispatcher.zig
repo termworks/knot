@@ -12,8 +12,8 @@ const pipe = @import("../broker/pipe.zig");
 const forward = @import("../proxy/forward.zig");
 const socks5 = @import("../proxy/socks5.zig");
 const relay = @import("../mesh/relay.zig");
+const ice_mod = @import("../mesh/ice.zig");
 const vpn_tun = @import("../vpn/tun.zig");
-const sync_mod = @import("../broker/sync.zig");
 
 pub const ExtraStreamHandler = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession, stream_id: u64, kind: wire.StreamKind) void;
 
@@ -22,10 +22,9 @@ pub const StreamDispatcher = struct {
     ssh_streams: std.ArrayList(*link.ActiveSshStream) = .empty,
     pipe_streams: std.ArrayList(*pipe.ActivePipeStream) = .empty,
     proxy_streams: std.ArrayList(*forward.ActiveProxyStream) = .empty,
-    rbsr_streams: std.ArrayList(*sync_mod.ActiveRbsrStream) = .empty,
-    relay_dir: []u8,
-    ledgers_dir: []u8,
     relay_service: relay.RelayService,
+    relay_client: relay.RelayClient,
+    ice_mgr: ice_mod.IceManager,
     vpn_engine: ?*vpn_tun.VpnEngine = null,
     mgr_ref: ?*peer_mgr.PeerManager = null,
     extra_ctx: ?*anyopaque = null,
@@ -34,39 +33,66 @@ pub const StreamDispatcher = struct {
     pub fn init(allocator: std.mem.Allocator) StreamDispatcher {
         return .{
             .allocator = allocator,
-            .relay_dir = allocator.dupe(u8, "/tmp/knot-relay") catch unreachable,
-            .ledgers_dir = allocator.dupe(u8, "/tmp/knot-ledgers") catch unreachable,
             .relay_service = relay.RelayService.init(allocator),
+            .relay_client = relay.RelayClient.init(allocator),
+            .ice_mgr = ice_mod.IceManager.init(allocator, 7443) catch unreachable,
         };
     }
 
-    pub fn setStateDirs(self: *StreamDispatcher, relay_dir: []const u8, ledgers_dir: []const u8) !void {
-        self.allocator.free(self.relay_dir);
-        self.allocator.free(self.ledgers_dir);
-        self.relay_dir = try self.allocator.dupe(u8, relay_dir);
-        self.ledgers_dir = try self.allocator.dupe(u8, ledgers_dir);
-    }
-
     pub fn deinit(self: *StreamDispatcher) void {
+        if (self.mgr_ref) |m| {
+            m.hook_ctx = null;
+            m.on_stream = null;
+            m.on_datagram = null;
+            m.on_raw_packet = null;
+            m.on_session_closed = null;
+        }
         for (self.ssh_streams.items) |s| s.deinit();
         self.ssh_streams.deinit(self.allocator);
         for (self.pipe_streams.items) |p| p.deinit();
         self.pipe_streams.deinit(self.allocator);
         for (self.proxy_streams.items) |px| px.deinit();
         self.proxy_streams.deinit(self.allocator);
-        for (self.rbsr_streams.items) |rs| rs.deinit();
-        self.rbsr_streams.deinit(self.allocator);
-        self.allocator.free(self.relay_dir);
-        self.allocator.free(self.ledgers_dir);
         self.relay_service.deinit();
+        self.relay_client.deinit();
+        self.ice_mgr.deinit();
     }
 
     pub fn attach(self: *StreamDispatcher, mgr: *peer_mgr.PeerManager) void {
         self.mgr_ref = mgr;
+        self.ice_mgr.local_port = mgr.bound_port;
+        self.ice_mgr.refreshHostCandidates() catch {};
         mgr.hook_ctx = self;
         mgr.on_stream = onStreamCallback;
         mgr.on_datagram = onDatagramCallback;
         mgr.on_raw_packet = onRawUdpCallback;
+        mgr.on_session_closed = onSessionClosedCallback;
+    }
+
+    fn onSessionClosedCallback(ctx: ?*anyopaque, dead: *qs.PeerSession) void {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        self.relay_service.dropSession(dead);
+        var i: usize = 0;
+        while (i < self.ssh_streams.items.len) {
+            if (self.ssh_streams.items[i].session == dead) {
+                self.ssh_streams.items[i].deinit();
+                _ = self.ssh_streams.orderedRemove(i);
+            } else i += 1;
+        }
+        i = 0;
+        while (i < self.pipe_streams.items.len) {
+            if (self.pipe_streams.items[i].session == dead) {
+                self.pipe_streams.items[i].deinit();
+                _ = self.pipe_streams.orderedRemove(i);
+            } else i += 1;
+        }
+        i = 0;
+        while (i < self.proxy_streams.items.len) {
+            if (self.proxy_streams.items[i].session == dead) {
+                self.proxy_streams.items[i].deinit();
+                _ = self.proxy_streams.orderedRemove(i);
+            } else i += 1;
+        }
     }
 
     fn onDatagramCallback(ctx: ?*anyopaque, session: *qs.PeerSession, kind: wire.DatagramKind, payload: []const u8) void {
@@ -80,11 +106,26 @@ pub const StreamDispatcher = struct {
 
     fn onRawUdpCallback(ctx: ?*anyopaque, fd: std.posix.socket_t, data: []const u8, src: std.posix.sockaddr.storage) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
-        self.relay_service.handleRawUdp(fd, data, src);
+        if (!self.ice_mgr.handleStunPacket(fd, data, src)) {
+            self.relay_service.handleRawUdp(fd, data, src);
+        }
     }
 
     fn onStreamCallback(ctx: ?*anyopaque, session: *qs.PeerSession, stream_id: u64, kind: wire.StreamKind) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        // Blind relay nodes deny shell/pipe/rbsr access and only allow proxy when exposes are explicitly configured.
+        if (self.mgr_ref) |m| {
+            if (m.config.node_role == .relay and kind != .relay) {
+                const allow_proxy = (kind == .proxy and m.config.exposes.items.len > 0);
+                if (!allow_proxy) {
+                    if (kind == .ssh) {
+                        link.sendAccessDenied(&session.transport, stream_id);
+                    }
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                }
+            }
+        }
         switch (kind) {
             .ssh => {
                 const s = link.ActiveSshStream.init(self.allocator, session, stream_id) catch return;
@@ -93,10 +134,6 @@ pub const StreamDispatcher = struct {
             .pipe => {
                 const p = pipe.ActivePipeStream.init(self.allocator, session, stream_id) catch return;
                 self.pipe_streams.append(self.allocator, p) catch p.deinit();
-            },
-            .rbsr => {
-                const rs = sync_mod.ActiveRbsrStream.init(self.allocator, session, stream_id, self.relay_dir, self.ledgers_dir) catch return;
-                self.rbsr_streams.append(self.allocator, rs) catch rs.deinit();
             },
             .proxy => {
                 const px = forward.ActiveProxyStream.init(self.allocator, session, stream_id) catch return;
@@ -142,17 +179,24 @@ pub const StreamDispatcher = struct {
                 k += 1;
             }
         }
-        var m_idx: usize = 0;
-        while (m_idx < self.rbsr_streams.items.len) {
-            const rs = self.rbsr_streams.items[m_idx];
-            if (!rs.tick(mgr)) {
-                rs.deinit();
-                _ = self.rbsr_streams.orderedRemove(m_idx);
-            } else {
-                m_idx += 1;
+        self.relay_service.tick(mgr);
+        self.relay_client.tick(mgr, &self.ice_mgr);
+
+        var ready_punches: std.ArrayList(ice_mod.PunchResult) = .empty;
+        defer {
+            for (ready_punches.items) |*r| r.deinit(self.allocator);
+            ready_punches.deinit(self.allocator);
+        }
+        self.ice_mgr.tick(mgr.udp_fd, &ready_punches);
+        for (ready_punches.items) |p| {
+            mgr.updatePeerEndpoint(p.target_did, p.endpoint);
+            if (p.controlling and mgr.findSessionByDid(p.target_did) == null) {
+                if (mgr.dial(p.endpoint, null, 2000)) |sess| {
+                    sess.rtt_ms = p.rtt_ms;
+                    sess.path = .direct;
+                } else |_| {}
             }
         }
-        self.relay_service.tick(mgr);
     }
 };
 
@@ -172,7 +216,7 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
     // Register two test pipe tools on server: echo-cat (passes binary payload) and env-check.
     var t_cat = config_mod.ToolSpec{
         .name = try allocator.dupe(u8, "cat-pipe"),
-        .mode = .pipe,
+        .transport = .stdio,
         .sandbox = .{ .landlock = true },
     };
     try t_cat.remote_cmd.append(allocator, try allocator.dupe(u8, "cat"));
@@ -180,7 +224,7 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
 
     var t_env = config_mod.ToolSpec{
         .name = try allocator.dupe(u8, "env-pipe"),
-        .mode = .pipe,
+        .transport = .stdio,
         .sandbox = .{ .landlock = true },
     };
     try t_env.remote_cmd.append(allocator, try allocator.dupe(u8, "/bin/sh"));
@@ -190,7 +234,6 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
 
     var t_fd = config_mod.ToolSpec{
         .name = try allocator.dupe(u8, "fd-pipe"),
-        .mode = .pipe,
         .transport = .fd,
         .sandbox = .{ .landlock = true },
     };
@@ -481,4 +524,139 @@ test "Slice 3 gate: L4 TCP port forward, expose, SOCKS5 CONNECT, and relay signa
     }
     try std.testing.expect(got_reply);
     try std.testing.expectEqualStrings("socks5-over-quic", rx_total.items[12..]);
+}
+
+test "3-node relay-signaled libdice STUN + ICE hole-punch establishes direct P2P QUIC and runs exec" {
+    const allocator = std.testing.allocator;
+
+    var id_gate = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x71));
+    defer id_gate.deinit();
+    var id_tron = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x72));
+    defer id_tron.deinit();
+    var id_nova = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x73));
+    defer id_nova.deinit();
+
+    var cfg_gate = try makeSlice2Config(allocator, "gate");
+    defer cfg_gate.deinit();
+    cfg_gate.node_role = .relay;
+    var cfg_tron = try makeSlice2Config(allocator, "tron");
+    defer cfg_tron.deinit();
+    var cfg_nova = try makeSlice2Config(allocator, "nova");
+    defer cfg_nova.deinit();
+
+    var r_gate = try roster_mod.Roster.init(allocator, id_gate.did);
+    defer r_gate.deinit();
+    var r_tron = try roster_mod.Roster.init(allocator, id_tron.did);
+    defer r_tron.deinit();
+    var r_nova = try roster_mod.Roster.init(allocator, id_nova.did);
+    defer r_nova.deinit();
+
+    var inv_gate = invite_mod.InviteStore.init(allocator);
+    defer inv_gate.deinit();
+    var inv_tron = invite_mod.InviteStore.init(allocator);
+    defer inv_tron.deinit();
+    var inv_nova = invite_mod.InviteStore.init(allocator);
+    defer inv_nova.deinit();
+
+    var mgr_gate = try peer_mgr.PeerManager.init(allocator, &id_gate, &cfg_gate, &r_gate, &inv_gate, "127.0.0.1:0");
+    defer mgr_gate.deinit();
+    var disp_gate = StreamDispatcher.init(allocator);
+    defer disp_gate.deinit();
+    disp_gate.attach(&mgr_gate);
+
+    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &r_tron, &inv_tron, "127.0.0.1:0");
+    defer mgr_tron.deinit();
+    var disp_tron = StreamDispatcher.init(allocator);
+    defer disp_tron.deinit();
+    disp_tron.attach(&mgr_tron);
+
+    var mgr_nova = try peer_mgr.PeerManager.init(allocator, &id_nova, &cfg_nova, &r_nova, &inv_nova, "127.0.0.1:0");
+    defer mgr_nova.deinit();
+    var disp_nova = StreamDispatcher.init(allocator);
+    defer disp_nova.deinit();
+    disp_nova.attach(&mgr_nova);
+
+    // Mint invites on gate for tron and nova.
+    var tok_tron = try invite_mod.mintInvite(allocator, &id_gate, .{
+        .inviter_addr = mgr_gate.listen_addr,
+        .name = "tron",
+        .allow = &.{"*"},
+    });
+    defer tok_tron.deinit(allocator);
+    try inv_gate.add(try tok_tron.clone(allocator));
+
+    var tok_nova = try invite_mod.mintInvite(allocator, &id_gate, .{
+        .inviter_addr = mgr_gate.listen_addr,
+        .name = "nova",
+        .allow = &.{"*"},
+    });
+    defer tok_nova.deinit(allocator);
+    try inv_gate.add(try tok_nova.clone(allocator));
+
+    var stop = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+    var gate_ctx = LoopCtx{ .mgr = &mgr_gate, .disp = &disp_gate, .stop = &stop };
+    const th_gate = try std.Thread.spawn(.{}, LoopCtx.run, .{&gate_ctx});
+    defer {
+        stop.store(true, .release);
+        th_gate.join();
+    }
+
+    // Both tron and nova join ONLY gate (neither dials the other directly!).
+    _ = try mgr_tron.dial(mgr_gate.listen_addr, &tok_tron, 2000);
+    _ = try mgr_nova.dial(mgr_gate.listen_addr, &tok_nova, 2000);
+
+    // Clear any gossiped endpoints for tron/nova so they MUST discover each other via libdice STUN + ICE signaling through gate!
+    if (r_tron.findPeerByDidMut(id_nova.did)) |p| {
+        for (p.endpoints.items) |ep| allocator.free(ep);
+        p.endpoints.clearRetainingCapacity();
+    }
+    if (r_nova.findPeerByDidMut(id_tron.did)) |p| {
+        for (p.endpoints.items) |ep| allocator.free(ep);
+        p.endpoints.clearRetainingCapacity();
+    }
+
+    // Pump tron and nova: they automatically STUN-probe gate, register candidates, exchange ICE offer/answer, punch, and establish a direct QUIC session!
+    var nova_ctx = LoopCtx{ .mgr = &mgr_nova, .disp = &disp_nova, .stop = &stop };
+    const th_nova = try std.Thread.spawn(.{}, LoopCtx.run, .{&nova_ctx});
+    defer {
+        stop.store(true, .release);
+        th_nova.join();
+    }
+
+    const deadline = compat.nowMs() + 5000;
+    var direct_sess: ?*qs.PeerSession = null;
+    while (compat.nowMs() < deadline) {
+        try mgr_tron.tick(5);
+        disp_tron.tick(&mgr_tron);
+        if (mgr_tron.findSessionByDid(id_nova.did)) |s| {
+            direct_sess = s;
+            break;
+        }
+    }
+
+    try std.testing.expect(disp_tron.ice_mgr.srflx_str != null);
+    try std.testing.expect(direct_sess != null);
+    try std.testing.expectEqualStrings("direct", direct_sess.?.path.asStr());
+
+    // Run a remote command directly P2P between tron and nova over the punched QUIC session!
+    var res = try link.clientExec(allocator, &mgr_tron, direct_sess.?, "", "echo libdice-p2p-ok", 3000);
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("libdice-p2p-ok\n", res.stdout);
+
+    // Verify blind relay denies inbound SSH/exec even from a trusted peer!
+    const gate_sess = mgr_tron.findSessionByDid(id_gate.did).?;
+    const relay_exec_res = link.clientExec(allocator, &mgr_tron, gate_sess, "", "echo should-not-run", 1500);
+    try std.testing.expect(relay_exec_res == error.RemoteExecFailed or relay_exec_res == error.ConnectionClosed);
 }

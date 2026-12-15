@@ -1,6 +1,6 @@
 .{
     .name = .knot,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .minimum_zig_version = "0.17.1",
     .paths = .{
         "build.zig",
@@ -31,8 +31,8 @@
             .hash = "libmesh-0.0.3-kqKet4ngBQA3J5IB8ul5pYlDzcYymEBOdIwwZMbaXwsA",
         },
         .libdice = .{
-            .url = "git+https://github.com/libzig/libdice?ref=0.0.4#469dad9c187e3101135d5747d50d167342996ff2",
-            .hash = "libdice-0.0.4-Axd3j206CgDheUJ24hUe_8-cAK-AbHkL-4-6xfdh66Uj",
+            .url = "git+https://github.com/libzig/libdice?ref=0.0.5#2d8226d73248f584a6086abee91b05bc366e7a63",
+            .hash = "libdice-0.0.5-Axd3j4VPCgDG2UTjHJEuEhMglKspGs9iOP-u-rw_GzGR",
         },
         .liblink = .{
             .url = "git+https://github.com/libzig/liblink?ref=0.0.15#7549b0b1322cb644fdf2b0be7fb10b31ca857f93",
@@ -47,8 +47,8 @@
             .hash = "libflux-0.0.7-bvTws7wkAwDa9GU5jEhGjK8j8LUF3FPDPuxcr-CNa4u8",
         },
         .libvine = .{
-            .url = "git+https://github.com/libzig/libvine?ref=0.0.2#30d978d06bc35ea9bc1c9d830f18479011480807",
-            .hash = "libvine-0.0.2-pwkv4geCBQD-kFTj6TQ-VJwH8dF1aADrDegAS7UN1Pcv",
+            .url = "git+https://github.com/libzig/libvine?ref=0.0.3#76b089f45b424567430732bf1cabedc037f55238",
+            .hash = "libvine-0.0.3-pwkv4geCBQBW7vGWgJmB25X_XcdjPSYJTX3NS1_wd6ju",
         },
     },
     .fingerprint = 0x3a278b79d9bae20b,

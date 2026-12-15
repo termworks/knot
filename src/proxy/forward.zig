@@ -79,11 +79,13 @@ pub const ActiveProxyStream = struct {
             if (stream_eof) {
                 _ = linux.shutdown(self.tcp_fd, posix.SHUT.WR);
             }
+            var sent_any = false;
             while (true) {
                 const rc = linux.read(self.tcp_fd, &tmp, tmp.len);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
+                    if (sent_any) break;
                     self.session.transport.closeStream(self.stream_id) catch {};
                     self.state = .done;
                     break;
@@ -92,6 +94,7 @@ pub const ActiveProxyStream = struct {
                     self.state = .done;
                     break;
                 };
+                sent_any = true;
             }
         }
 

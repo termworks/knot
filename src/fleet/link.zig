@@ -10,6 +10,10 @@ const peer_mgr = @import("../mesh/peer_mgr.zig");
 
 const attached = liblink.attached;
 
+pub fn sendAccessDenied(transport: anytype, stream_id: u64) void {
+    attached.sendFrame(transport, stream_id, .err, "RelayNoShellAccess") catch {};
+}
+
 const SshMode = enum {
     awaiting_req,
     exec_running,
@@ -325,8 +329,12 @@ pub fn clientExec(
     var tmp: [8192]u8 = undefined;
     while (compat.nowMs() < deadline) {
         try mgr.tick(10);
+        var stream_closed = false;
         while (true) {
-            const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
+            const n = sess.transport.receiveFromStream(sid, &tmp) catch |err| {
+                if (err == error.StreamClosed) stream_closed = true;
+                break;
+            };
             if (n == 0) break;
             try rx_buf.appendSlice(allocator, tmp[0..n]);
         }
@@ -348,6 +356,7 @@ pub fn clientExec(
                 else => {},
             }
         }
+        if (stream_closed or sess.transport.isRemoteClosed()) return error.ConnectionClosed;
     }
     return error.ExecTimeout;
 }
@@ -393,8 +402,12 @@ pub fn clientPtyCommand(
             }
         }
 
+        var stream_closed = false;
         while (true) {
-            const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
+            const n = sess.transport.receiveFromStream(sid, &tmp) catch |err| {
+                if (err == error.StreamClosed) stream_closed = true;
+                break;
+            };
             if (n == 0) break;
             try rx_buf.appendSlice(allocator, tmp[0..n]);
         }
@@ -421,6 +434,7 @@ pub fn clientPtyCommand(
                 else => {},
             }
         }
+        if (stream_closed or sess.transport.isRemoteClosed()) return error.ConnectionClosed;
     }
     return error.PtyTimeout;
 }
@@ -513,4 +527,155 @@ pub fn clientCpPull(
         }
     }
     return error.CpTimeout;
+}
+
+fn writeAttachedFrameFd(fd: posix.socket_t, msg_type: attached.MsgType, payload: []const u8) !void {
+    if (payload.len > 4 * 1024 * 1024) return error.FrameTooLarge;
+    var hdr: [5]u8 = undefined;
+    hdr[0] = @intFromEnum(msg_type);
+    std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
+    try compat.writeAllFd(fd, &hdr);
+    if (payload.len > 0) try compat.writeAllFd(fd, payload);
+}
+
+const Winsize = extern struct {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+};
+
+pub fn queryTerminalSize() struct { rows: u16, cols: u16 } {
+    var ws: Winsize = .{ .ws_row = 24, .ws_col = 80, .ws_xpixel = 0, .ws_ypixel = 0 };
+    const rc = linux.ioctl(posix.STDIN_FILENO, 0x5413, @intFromPtr(&ws));
+    if (linux.errno(rc) == .SUCCESS and ws.ws_row > 0 and ws.ws_col > 0) {
+        return .{ .rows = ws.ws_row, .cols = ws.ws_col };
+    }
+    return .{ .rows = 24, .cols = 80 };
+}
+
+// Interactive PTY session streamed through the daemon's live NAT-punched QUIC socket.
+pub fn clientPtyOverFd(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    cd: []const u8,
+    cmd: []const u8,
+) !u8 {
+    const sz = queryTerminalSize();
+    const term = compat.getenv("TERM") orelse "xterm-256color";
+    const req = try attached.encodePtyReq(allocator, sz.rows, sz.cols, term, cd, cmd);
+    defer allocator.free(req);
+    try writeAttachedFrameFd(stream_fd, .req_pty, req);
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var tmp: [8192]u8 = undefined;
+    var in_tmp: [1024]u8 = undefined;
+
+    while (true) {
+        var fds = [_]posix.pollfd{
+            .{ .fd = posix.STDIN_FILENO, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = stream_fd, .events = posix.POLL.IN, .revents = 0 },
+        };
+        const prc = linux.poll(&fds, fds.len, 25);
+        if (linux.errno(prc) == .INTR) continue;
+
+        if ((fds[0].revents & posix.POLL.IN) != 0) {
+            const rc = linux.read(posix.STDIN_FILENO, &in_tmp, in_tmp.len);
+            if (linux.errno(rc) == .SUCCESS) {
+                if (rc == 0) {
+                    writeAttachedFrameFd(stream_fd, .eof, "") catch {};
+                } else {
+                    writeAttachedFrameFd(stream_fd, .data, in_tmp[0..rc]) catch return error.ConnectionClosed;
+                }
+            }
+        }
+
+        if ((fds[1].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+            const rc = linux.read(stream_fd, &tmp, tmp.len);
+            const e = linux.errno(rc);
+            if (e != .SUCCESS or rc == 0) return error.ConnectionClosed;
+            try rx_buf.appendSlice(allocator, tmp[0..rc]);
+            while (try attached.tryPopFrame(allocator, &rx_buf)) |fv| {
+                var frame = fv;
+                defer frame.deinit(allocator);
+                switch (frame.msg_type) {
+                    .data => compat.writeStdout(frame.payload),
+                    .err => return error.RemotePtyFailed,
+                    .exit => return if (frame.payload.len > 0) frame.payload[0] else 0,
+                    else => {},
+                }
+            }
+        }
+    }
+}
+
+pub fn clientCpPushOverFd(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    local_path: []const u8,
+    remote_path: []const u8,
+) !usize {
+    const data = try compat.readFileAlloc(allocator, local_path, 128 * 1024 * 1024);
+    defer allocator.free(data);
+
+    const req = try attached.encodeCpPutReq(allocator, 0o644, remote_path);
+    defer allocator.free(req);
+    try writeAttachedFrameFd(stream_fd, .req_cp_put, req);
+
+    var off: usize = 0;
+    while (off < data.len) {
+        const chunk = @min(data.len - off, 32 * 1024);
+        try writeAttachedFrameFd(stream_fd, .data, data[off .. off + chunk]);
+        off += chunk;
+    }
+    try writeAttachedFrameFd(stream_fd, .eof, "");
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var tmp: [4096]u8 = undefined;
+    while (true) {
+        const rc = linux.read(stream_fd, &tmp, tmp.len);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.ConnectionClosed;
+        try rx_buf.appendSlice(allocator, tmp[0..rc]);
+        while (try attached.tryPopFrame(allocator, &rx_buf)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            if (frame.msg_type == .err) return error.RemoteCpFailed;
+            if (frame.msg_type == .exit) return data.len;
+        }
+    }
+}
+
+pub fn clientCpPullOverFd(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    remote_path: []const u8,
+    local_path: []const u8,
+) !usize {
+    try writeAttachedFrameFd(stream_fd, .req_cp_get, remote_path);
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var file_buf: std.ArrayList(u8) = .empty;
+    defer file_buf.deinit(allocator);
+    var tmp: [16384]u8 = undefined;
+    while (true) {
+        const rc = linux.read(stream_fd, &tmp, tmp.len);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.ConnectionClosed;
+        try rx_buf.appendSlice(allocator, tmp[0..rc]);
+        while (try attached.tryPopFrame(allocator, &rx_buf)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            switch (frame.msg_type) {
+                .data => try file_buf.appendSlice(allocator, frame.payload),
+                .err => return error.RemoteCpFailed,
+                .exit => {
+                    try compat.writeFileAtomic(allocator, local_path, file_buf.items, 0o644);
+                    return file_buf.items.len;
+                },
+                else => {},
+            }
+        }
+    }
 }

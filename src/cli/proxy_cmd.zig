@@ -26,14 +26,45 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer rt.deinit();
 
     if (std.mem.eql(u8, sub, "list")) {
-        ui.printHeading(allocator, "knot tunnels", "configured L4 QUIC port forwards");
+        const st = ui.Style.init();
+        var cbuf: [24]u8 = undefined;
+        ui.printHeadingBadge(
+            allocator,
+            "knot tunnels",
+            std.fmt.bufPrint(&cbuf, "{d} tunnels", .{rt.config.tunnels.items.len}) catch "tunnels",
+            .warn,
+            "configured L4 QUIC port forwards",
+        );
+        compat.writeStdout("\n");
         if (rt.config.tunnels.items.len == 0) {
-            compat.writeStdout("  (no tunnels in init.lua; use `knot tunnel up <peer> <local_port:host:port>`)\n");
+            ui.printHint(allocator, "no tunnels configured in ~/.config/knot/init.lua", .{});
+            ui.printHint(allocator, "ad-hoc forward: knot tunnel up <peer> <local_port:host:port>", .{});
             return;
         }
-        for (rt.config.tunnels.items) |t| {
-            compat.printStdout(allocator, "  {s:<14} {s:<12} {s:<8} {s}\n", .{ t.name, t.peer, t.kind.asStr(), t.spec });
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |c| allocator.free(c);
+            owned.deinit(allocator);
         }
+        var row_buf = try allocator.alloc([4][]const u8, rt.config.tunnels.items.len);
+        defer allocator.free(row_buf);
+        var row_slices: std.ArrayList([]const []const u8) = .empty;
+        defer row_slices.deinit(allocator);
+
+        for (rt.config.tunnels.items, 0..) |t, idx| {
+            const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), t.name, st.reset() });
+            try owned.append(allocator, name_c);
+            const peer_c = try ui.paint(allocator, st, st.accent(), t.peer);
+            try owned.append(allocator, peer_c);
+            const kind_s = t.kind.asStr();
+            const kind_c = try ui.badge(allocator, st, kind_s, if (std.mem.eql(u8, kind_s, "tcp")) .info else .warn);
+            try owned.append(allocator, kind_c);
+            const spec_c = try ui.paint(allocator, st, st.ok(), t.spec);
+            try owned.append(allocator, spec_c);
+            row_buf[idx] = .{ name_c, peer_c, kind_c, spec_c };
+            try row_slices.append(allocator, &row_buf[idx]);
+        }
+        ui.printTable(allocator, &.{ "NAME", "PEER", "PROTO", "MAPPING" }, row_slices.items);
         return;
     }
 
@@ -82,7 +113,14 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
         const listener = try forward.bindTcpListener("127.0.0.1", local_port);
         defer compat.closeFd(listener.fd);
-        ui.printOk(allocator, "tunnel up: 127.0.0.1:{d} -> {s} ({s})", .{ listener.port, peer_q, target });
+        const st = ui.Style.init();
+        ui.printHeadingBadge(allocator, "knot tunnel", "QUIC L4", .warn, "port forward active");
+        var lbuf: [32]u8 = undefined;
+        ui.printFactColored(allocator, "listen", .ok, std.fmt.bufPrint(&lbuf, "127.0.0.1:{d}", .{listener.port}) catch "127.0.0.1");
+        compat.printStdout(allocator, "  {s}route{s}          {s}127.0.0.1:{d}{s} {s}→{s} {s}{s}{s} ({s}{s}{s})\n", .{
+            st.mute(), st.reset(), st.ok(), listener.port, st.reset(),
+            st.warn(), st.reset(), st.accent(), peer_q, st.reset(), st.info(), target, st.reset(),
+        });
 
         const ActiveFwd = struct { fd: posix.socket_t, sid: u64 };
         var active: std.ArrayList(ActiveFwd) = .empty;
@@ -122,12 +160,19 @@ pub fn handleExpose(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer parsed.deinit();
     if (parsed.positionals.items.len == 0) {
         ui.printErr(allocator, "usage: knot expose <local_port> --as <name> [--allow TAG]", .{});
+        ui.printHintStderr(allocator, "example: knot expose 8080 --as api --allow dev", .{});
         std.process.exit(2);
     }
     const port = try std.fmt.parseInt(u16, parsed.positionals.items[0], 10);
     const name = parsed.getValue("as") orelse "svc";
     const allow = parsed.getValue("allow") orelse "*";
-    ui.printOk(allocator, "add to ~/.config/knot/init.lua: knot.expose[{s}] = {{ port = {d}, allow = {{ \"{s}\" }} }}", .{ name, port, allow });
+    const st = ui.Style.init();
+    ui.printHeadingBadge(allocator, "knot expose", name, .warn, "Lua configuration snippet");
+    ui.printRule(allocator, 64);
+    compat.printStdout(allocator, "  {s}knot.expose{s}[{s}\"{s}\"{s}] = {{ port = {s}{d}{s}, allow = {{ {s}\"{s}\"{s} }} }}\n\n", .{
+        st.accent(), st.reset(), st.ok(), name, st.reset(), st.info(), port, st.reset(), st.pink(), allow, st.reset(),
+    });
+    ui.printHint(allocator, "add this line to ~/.config/knot/init.lua and verify with `knot config check`", .{});
 }
 
 pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -137,6 +182,7 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     const listen = parsed.getValue("socks5") orelse "127.0.0.1:1080";
     const peer_q = parsed.getValue("via") orelse {
         ui.printErr(allocator, "usage: knot proxy --socks5 127.0.0.1:1080 --via <peer>", .{});
+        ui.printHintStderr(allocator, "run `knot proxy -h` for examples", .{});
         std.process.exit(2);
     };
 
@@ -164,7 +210,13 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     const hp = try wire.parseHostPort(listen, 1080);
     var srv = try socks5.Socks5Server.bind(allocator, hp.host, hp.port);
     defer srv.deinit();
-    ui.printOk(allocator, "SOCKS5 proxy listening on {s}:{d} via {s} (QUIC)", .{ hp.host, srv.port, peer_q });
+    const st = ui.Style.init();
+    ui.printHeadingBadge(allocator, "knot proxy", "SOCKS5", .warn, "tunneled over QUIC");
+    ui.printRule(allocator, 64);
+    compat.printStdout(allocator, "  {s}listen{s}         {s}{s}:{d}{s}\n", .{ st.mute(), st.reset(), st.ok(), hp.host, srv.port, st.reset() });
+    ui.printFactColored(allocator, "via peer", .accent, peer_q);
+    compat.writeStdout("\n");
+    ui.printHint(allocator, "use with: ALL_PROXY=socks5h://{s}:{d} curl https://ifconfig.me", .{ hp.host, srv.port });
 
     while (true) {
         try mgr.tick(10);

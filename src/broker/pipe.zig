@@ -395,3 +395,148 @@ fn getJsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     if (v != .string) return null;
     return v.string;
 }
+
+// Negotiate pipe open over a daemon-bridged QUIC stream fd.
+pub fn openPipeOverFd(allocator: std.mem.Allocator, stream_fd: posix.socket_t, opts: PipeClientOpts) !void {
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(allocator);
+    try hdr.appendSlice(allocator, "{\"tool\":");
+    try wire.jsonEscapeAppend(allocator, &hdr, opts.tool);
+    try hdr.appendSlice(allocator, ",\"scopes\":");
+    try wire.jsonEscapeAppend(allocator, &hdr, opts.scopes);
+    try hdr.appendSlice(allocator, ",\"direction\":");
+    try wire.jsonEscapeAppend(allocator, &hdr, opts.direction);
+    try hdr.appendSlice(allocator, ",\"dry_run\":");
+    try hdr.appendSlice(allocator, if (opts.dry_run) "true" else "false");
+    try hdr.appendSlice(allocator, ",\"args\":[");
+    for (opts.args, 0..) |a, i| {
+        if (i > 0) try hdr.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, &hdr, a);
+    }
+    try hdr.appendSlice(allocator, "]}");
+
+    try wire.writeFrameFd(stream_fd, hdr.items);
+    const resp = try wire.readFrameFd(allocator, stream_fd, 64 * 1024);
+    defer allocator.free(resp);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+    defer parsed.deinit();
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("ok")) |ok| {
+            if (ok == .bool and ok.bool) return;
+        }
+    }
+    return error.PipeRejected;
+}
+
+// Bridge a local tool process directly to a daemon-bridged QUIC stream fd.
+pub fn clientPipeLocalCmdOverFd(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    self_did: []const u8,
+    self_name: []const u8,
+    self_role: []const u8,
+    peer_did: []const u8,
+    peer_name: []const u8,
+    opts: PipeClientOpts,
+    local_cmd: []const []const u8,
+    transport: config_mod.PipeTransport,
+) !u8 {
+    try openPipeOverFd(allocator, stream_fd, opts);
+
+    const env = [_]sandbox_mod.EnvPair{
+        .{ .key = "KNOT_PROTO", .val = "knot-pipe/1" },
+        .{ .key = "KNOT_TOOL", .val = opts.tool },
+        .{ .key = "KNOT_SIDE", .val = "client" },
+        .{ .key = "KNOT_SELF_DID", .val = self_did },
+        .{ .key = "KNOT_SELF_NAME", .val = self_name },
+        .{ .key = "KNOT_SELF_ROLE", .val = self_role },
+        .{ .key = "KNOT_PEER_DID", .val = peer_did },
+        .{ .key = "KNOT_PEER_NAME", .val = peer_name },
+        .{ .key = "KNOT_SCOPES", .val = opts.scopes },
+        .{ .key = "KNOT_DIRECTION", .val = opts.direction },
+        .{ .key = "KNOT_DRY_RUN", .val = if (opts.dry_run) "1" else "0" },
+    };
+
+    var child = if (transport == .fd)
+        try sandbox_mod.spawnSocketPair(allocator, local_cmd, &env, null, true)
+    else
+        try sandbox_mod.spawnPiped(allocator, local_cmd, &env, null);
+    defer child.closeAll();
+
+    // Set stream_fd non-blocking for full-duplex splice with child.
+    const cur = linux.fcntl(stream_fd, posix.F.GETFL, @as(usize, 0));
+    if (linux.errno(cur) == .SUCCESS) {
+        _ = linux.fcntl(stream_fd, posix.F.SETFL, cur | 0o4000);
+    }
+
+    var tmp: [16384]u8 = undefined;
+    var local_eof = false;
+    var remote_eof = false;
+
+    while (true) {
+        const rd_fd = if (transport == .fd) child.pipe_fd else child.stdout_fd;
+        var fds = [_]posix.pollfd{
+            .{ .fd = if (!local_eof and rd_fd >= 0) rd_fd else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (!remote_eof) stream_fd else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (transport == .stdio and child.stderr_fd >= 0) child.stderr_fd else -1, .events = posix.POLL.IN, .revents = 0 },
+        };
+        _ = linux.poll(&fds, fds.len, 15);
+
+        const rd_fd_ptr = if (transport == .fd) &child.pipe_fd else &child.stdout_fd;
+        if (!local_eof and rd_fd_ptr.* >= 0 and (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP)) != 0) {
+            while (true) {
+                const rc = linux.read(rd_fd_ptr.*, &tmp, tmp.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    if (transport != .fd) {
+                        compat.closeFd(rd_fd_ptr.*);
+                        rd_fd_ptr.* = -1;
+                    }
+                    local_eof = true;
+                    _ = linux.shutdown(stream_fd, posix.SHUT.WR);
+                    break;
+                }
+                compat.writeAllFd(stream_fd, tmp[0..rc]) catch {
+                    local_eof = true;
+                    break;
+                };
+            }
+        }
+        if (transport == .stdio and child.stderr_fd >= 0 and (fds[2].revents & (posix.POLL.IN | posix.POLL.HUP)) != 0) {
+            while (true) {
+                const rc = linux.read(child.stderr_fd, &tmp, tmp.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    compat.closeFd(child.stderr_fd);
+                    child.stderr_fd = -1;
+                    break;
+                }
+                compat.writeStderr(tmp[0..rc]);
+            }
+        }
+        if (!remote_eof and (fds[1].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+            while (true) {
+                const rc = linux.read(stream_fd, &tmp, tmp.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    remote_eof = true;
+                    if (transport == .fd) {
+                        if (child.pipe_fd >= 0) _ = linux.shutdown(child.pipe_fd, posix.SHUT.WR);
+                    } else if (child.stdin_fd >= 0) {
+                        compat.closeFd(child.stdin_fd);
+                        child.stdin_fd = -1;
+                    }
+                    break;
+                }
+                const wr_fd = if (transport == .fd) child.pipe_fd else child.stdin_fd;
+                if (wr_fd >= 0) compat.writeAllFd(wr_fd, tmp[0..rc]) catch {};
+            }
+        }
+        if (child.pollExit()) |code| return code;
+        if (local_eof and remote_eof) return child.waitExit();
+    }
+}

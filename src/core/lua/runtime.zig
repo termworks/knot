@@ -32,19 +32,11 @@ pub const KnotPrelude: [:0]const u8 =
     \\knot.tunnel = {}
     \\knot.expose = {}
     \\knot.tool = {
-    \\  knot = {
-    \\    mode = "rbsr",
-    \\    enabled = true,
-    \\    relay = true,
-    \\    ledger = "knot",
-    \\    scopes = { "peers", "tunnels", "acls" },
-    \\  },
     \\  desk = {
-    \\    mode = "rbsr",
+    \\    transport = "fd",
     \\    enabled = true,
-    \\    relay = true,
-    \\    ledger = "knot",
-    \\    adapter = { "desk", "sync" },
+    \\    local_cmd = { "desk", "sync" },
+    \\    remote_cmd = { "desk", "sync" },
     \\    scopes = { "projects", "tasks", "plans", "docs", "rules", "agents", "skills", "templates" },
     \\    sandbox = {
     \\      landlock = true,
@@ -53,7 +45,6 @@ pub const KnotPrelude: [:0]const u8 =
     \\    },
     \\  },
     \\  hexe = {
-    \\    mode = "pipe",
     \\    transport = "fd",
     \\    enabled = true,
     \\    local_cmd = { "hexe" },
@@ -65,7 +56,6 @@ pub const KnotPrelude: [:0]const u8 =
     \\    },
     \\  },
     \\  besa = {
-    \\    mode = "pipe",
     \\    transport = "fd",
     \\    enabled = true,
     \\    local_cmd = { "besa", "sync" },
@@ -78,7 +68,6 @@ pub const KnotPrelude: [:0]const u8 =
     \\    },
     \\  },
     \\  oslo = {
-    \\    mode = "pipe",
     \\    transport = "fd",
     \\    enabled = true,
     \\    local_cmd = { "oslo", "sync" },
@@ -129,7 +118,7 @@ pub const StarterInitLua =
     \\-- Zero-trust ACLs (keyed by rule name; default-deny once any rule exists)
     \\-- knot.acl["dev-fleet"] = {
     \\--   match = { tag = "dev" },
-    \\--   allow = { "vpn", "ssh", "exec", "sftp", "pipe:*", "rbsr:*", "proxy" },
+    \\--   allow = { "vpn", "ssh", "exec", "sftp", "pipe:*", "proxy" },
     \\-- }
     \\
     \\-- Lifecycle hooks
@@ -466,24 +455,16 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
                 const tname = lua.toString(-2) catch continue;
                 const spec_idx = lua.getTop();
-                const mode_str = try getStrField(allocator, lua, spec_idx, "mode", "pipe");
-                defer allocator.free(mode_str);
-                const transport_str = try getStrField(allocator, lua, spec_idx, "transport", "stdio");
+                const transport_str = try getStrField(allocator, lua, spec_idx, "transport", "fd");
                 defer allocator.free(transport_str);
-                const ledger_str = try getStrField(allocator, lua, spec_idx, "ledger", "knot");
-                defer allocator.free(ledger_str);
 
                 var tool = cfg.ToolSpec{
                     .name = try allocator.dupe(u8, tname),
-                    .mode = cfg.ToolMode.parse(mode_str),
                     .transport = cfg.PipeTransport.parse(transport_str),
                     .enabled = getBoolField(lua, spec_idx, "enabled", true),
-                    .relay = getBoolField(lua, spec_idx, "relay", false),
-                    .ledger_managed = !std.ascii.eqlIgnoreCase(ledger_str, "tool"),
                 };
                 try readStringListField(allocator, lua, spec_idx, "local_cmd", &tool.local_cmd);
                 try readStringListField(allocator, lua, spec_idx, "remote_cmd", &tool.remote_cmd);
-                try readStringListField(allocator, lua, spec_idx, "adapter", &tool.adapter_cmd);
                 try readStringListField(allocator, lua, spec_idx, "scopes", &tool.scopes);
 
                 _ = lua.getField(spec_idx, "sandbox");
@@ -591,7 +572,7 @@ test "lua runtime loads registration-style init.lua and hooks" {
 
     const dev_tags = [_][]const u8{"dev"};
     try std.testing.expect(rt.config.allowsCapability("did:key:z1", .peer, &dev_tags, "pipe:hexe"));
-    try std.testing.expect(!rt.config.allowsCapability("did:key:z1", .peer, &dev_tags, "rbsr:desk"));
+    try std.testing.expect(!rt.config.allowsCapability("did:key:z1", .peer, &dev_tags, "proxy"));
 
     rt.fireHook("_peer_join", &.{.{ "name", "laptop" }});
     _ = rt.lua.getGlobal("__hook_peer");
