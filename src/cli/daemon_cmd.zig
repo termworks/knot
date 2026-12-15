@@ -416,7 +416,7 @@ pub fn dispatchIpcRequest(
 
     // Check existing live daemon session or trigger ICE hole-punch when checking a peer.
     if (std.mem.eql(u8, call_name, "verbs")) {
-        return allocator.dupe(u8, "{\"ok\":true,\"n\":1,\"result\":[[\"verbs\",\"client\",\"status\",\"id\",\"peers\",\"peer\",\"routes\",\"tunnels\",\"tools\",\"admin.punch\",\"fleet.exec\"]]}");
+        return allocator.dupe(u8, "{\"ok\":true,\"n\":1,\"result\":[[\"verbs\",\"client\",\"session\",\"status\",\"id\",\"peers\",\"peer\",\"routes\",\"tunnels\",\"tools\",\"admin.punch\",\"fleet.exec\"]]}");
     }
     if (std.mem.eql(u8, call_name, "client")) {
         var out: std.ArrayList(u8) = .empty;
@@ -424,6 +424,22 @@ pub fn dispatchIpcRequest(
         try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[");
         try wire.jsonEscapeAppend(allocator, &out, lua_rpc.CLIENT_LUA);
         try out.appendSlice(allocator, "]}");
+        return out.toOwnedSlice(allocator);
+    }
+    if (std.mem.eql(u8, call_name, "session")) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[{\"id\":");
+        try wire.jsonEscapeAppend(allocator, &out, &mgr.identity.node_id_hex);
+        try out.appendSlice(allocator, ",\"name\":");
+        try wire.jsonEscapeAppend(allocator, &out, rt.config.node_name);
+        try out.appendSlice(allocator, ",\"role\":");
+        try wire.jsonEscapeAppend(allocator, &out, rt.config.node_role.asStr());
+        try out.appendSlice(allocator, ",\"did\":");
+        try wire.jsonEscapeAppend(allocator, &out, mgr.identity.did);
+        try out.appendSlice(allocator, ",\"socket\":");
+        try wire.jsonEscapeAppend(allocator, &out, sock_path);
+        try out.appendSlice(allocator, "}]}");
         return out.toOwnedSlice(allocator);
     }
     if (std.mem.eql(u8, call_name, "id")) {

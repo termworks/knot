@@ -250,13 +250,9 @@ function M.connect(opts)
   local sock_path = opts.path or opts.socket or default_socket_path()
   local timeout_ms = opts.timeout_ms
 
-  local function rpc(verb, arg)
-    local req
-    if arg ~= nil then
-      req = '{"call":' .. json_escape(verb) .. ',"arg":' .. encode_value(arg) .. '}'
-    else
-      req = '{"call":' .. json_escape(verb) .. '}'
-    end
+  local function rpc(verb, ...)
+    local args = { ... }
+    local req = '{"call":' .. json_escape(verb) .. ',"args":' .. encode_value(args) .. '}'
     local raw, why = send_request(sock_path, req, timeout_ms)
     if not raw then
       return nil, why or "no response"
@@ -275,10 +271,11 @@ function M.connect(opts)
   return setmetatable({
     socket = sock_path,
     path = sock_path,
-    call = function(_, verb, arg) return rpc(verb, arg) end,
+    call = function(_, verb, ...) return rpc(verb, ...) end,
     close = function() return true end,
     verbs = function() return rpc("verbs") end,
     client = function() return rpc("client") end,
+    session = function() return rpc("session") end,
     status = function() return rpc("status") end,
     id = function() return rpc("id") end,
     peers = function() return rpc("peers") end,
@@ -288,15 +285,15 @@ function M.connect(opts)
     tools = function() return rpc("tools") end,
   }, {
     __index = function(_, key)
-      return function(arg) return rpc(key, arg) end
+      return function(...) return rpc(key, ...) end
     end,
   })
 end
 
-function M.fetch(where, verb, arg)
+function M.fetch(where, verb, ...)
   if type(verb) ~= "string" then return nil, "fetch needs a verb" end
   local k = M.connect(where)
-  return k:call(verb, arg)
+  return k:call(verb, ...)
 end
 
 return M
