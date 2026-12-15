@@ -407,7 +407,7 @@ pub fn openPipeOverFd(allocator: std.mem.Allocator, stream_fd: posix.socket_t, o
     try hdr.appendSlice(allocator, ",\"direction\":");
     try wire.jsonEscapeAppend(allocator, &hdr, opts.direction);
     try hdr.appendSlice(allocator, ",\"dry_run\":");
-    try wire.jsonEscapeAppend(allocator, &hdr, if (opts.dry_run) "true" else "false");
+    try hdr.appendSlice(allocator, if (opts.dry_run) "true" else "false");
     try hdr.appendSlice(allocator, ",\"args\":[");
     for (opts.args, 0..) |a, i| {
         if (i > 0) try hdr.append(allocator, ',');
