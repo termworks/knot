@@ -254,11 +254,6 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     var disp = dispatcher.StreamDispatcher.init(allocator);
     defer disp.deinit();
-    const rdir = try p.relayDir();
-    defer allocator.free(rdir);
-    const ldir = try p.ledgersDir();
-    defer allocator.free(ldir);
-    try disp.setStateDirs(rdir, ldir);
     disp.attach(&mgr);
 
     // Optional libvine L3 TUN overlay VPN + MagicDNS in privileged system mode.
@@ -498,12 +493,10 @@ pub fn dispatchIpcRequest(
             if (idx > 0) try out.append(allocator, ',');
             try out.appendSlice(allocator, "{\"name\":");
             try wire.jsonEscapeAppend(allocator, &out, t.name);
-            try out.appendSlice(allocator, ",\"mode\":");
-            try wire.jsonEscapeAppend(allocator, &out, t.mode.asStr());
-            try out.appendSlice(allocator, ",\"relay\":");
-            try out.appendSlice(allocator, if (t.relay) "true" else "false");
+            try out.appendSlice(allocator, ",\"transport\":");
+            try wire.jsonEscapeAppend(allocator, &out, t.transport.asStr());
             try out.appendSlice(allocator, ",\"landlock\":");
-            try out.appendSlice(allocator, if (t.sandbox.landlock) "true" else "false");
+            try wire.jsonEscapeAppend(allocator, &out, if (t.sandbox.landlock) "true" else "false");
             try out.append(allocator, '}');
         }
         try out.appendSlice(allocator, "]]}");

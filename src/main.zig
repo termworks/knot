@@ -44,10 +44,6 @@ pub const vpn_routes = @import("vpn/routes.zig");
 pub const vpn_tun = @import("vpn/tun.zig");
 pub const vpn_dns = @import("vpn/dns.zig");
 pub const lua_rpc = @import("core/lua/rpc.zig");
-pub const rbsr = @import("broker/rbsr.zig");
-pub const ledger = @import("broker/ledger.zig");
-pub const adapter = @import("broker/adapter.zig");
-pub const sync = @import("broker/sync.zig");
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var gpa = std.heap.DebugAllocator(.{}).init;
@@ -432,7 +428,7 @@ fn handleTools(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const st = ui.Style.init();
     var count_buf: [24]u8 = undefined;
     const count_str = std.fmt.bufPrint(&count_buf, "{d} tools", .{rt.config.tools.items.len}) catch "";
-    ui.printHeadingBadge(allocator, "knot tools", count_str, .pink, "registered pipe & RBSR tools");
+    ui.printHeadingBadge(allocator, "knot tools", count_str, .pink, "registered QUIC pipe tools");
     compat.writeStdout("\n");
 
     if (rt.config.tools.items.len == 0) {
@@ -447,22 +443,15 @@ fn handleTools(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
     var row_slices: std.ArrayList([]const []const u8) = .empty;
     defer row_slices.deinit(allocator);
-    var rows_storage = try allocator.alloc([5][]const u8, rt.config.tools.items.len);
+    var rows_storage = try allocator.alloc([4][]const u8, rt.config.tools.items.len);
     defer allocator.free(rows_storage);
 
     for (rt.config.tools.items, 0..) |t, idx| {
         const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), t.name, st.reset() });
         try owned_cells.append(allocator, name_c);
 
-        const mode_kind: ui.BadgeKind = if (t.mode == .rbsr) .accent else .info;
-        const mode_c = try ui.badge(allocator, st, t.mode.asStr(), mode_kind);
-        try owned_cells.append(allocator, mode_c);
-
-        const relay_c = if (t.relay)
-            try ui.paint(allocator, st, st.blue(), "● relay")
-        else
-            try ui.paint(allocator, st, st.mute(), "○ direct");
-        try owned_cells.append(allocator, relay_c);
+        const transport_c = try ui.badge(allocator, st, t.transport.asStr(), .info);
+        try owned_cells.append(allocator, transport_c);
 
         const sb_c = if (t.sandbox.landlock)
             try ui.paint(allocator, st, st.ok(), "✓ landlock")
@@ -470,14 +459,19 @@ fn handleTools(allocator: std.mem.Allocator, args: []const []const u8) !void {
             try ui.paint(allocator, st, st.warn(), "! unsandboxed");
         try owned_cells.append(allocator, sb_c);
 
-        const transport_c = try ui.paint(allocator, st, st.mute(), t.transport.asStr());
-        try owned_cells.append(allocator, transport_c);
+        const cmd_joined = if (t.remote_cmd.items.len > 0)
+            try std.mem.join(allocator, " ", t.remote_cmd.items)
+        else
+            try allocator.dupe(u8, "—");
+        defer allocator.free(cmd_joined);
+        const cmd_c = try ui.paint(allocator, st, st.mute(), cmd_joined);
+        try owned_cells.append(allocator, cmd_c);
 
-        rows_storage[idx] = .{ name_c, mode_c, relay_c, sb_c, transport_c };
+        rows_storage[idx] = .{ name_c, transport_c, sb_c, cmd_c };
         try row_slices.append(allocator, &rows_storage[idx]);
     }
 
-    ui.printTable(allocator, &.{ "TOOL", "MODE", "RELAY", "SANDBOX", "TRANSPORT" }, row_slices.items);
+    ui.printTable(allocator, &.{ "TOOL", "TRANSPORT", "SANDBOX", "COMMAND" }, row_slices.items);
 }
 
 test {
@@ -513,10 +507,6 @@ test {
     _ = vpn_tun;
     _ = vpn_dns;
     _ = lua_rpc;
-    _ = rbsr;
-    _ = ledger;
-    _ = adapter;
-    _ = sync;
     _ = libsafe;
     _ = libfast;
     _ = libself;

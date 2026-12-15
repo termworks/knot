@@ -14,7 +14,6 @@ const socks5 = @import("../proxy/socks5.zig");
 const relay = @import("../mesh/relay.zig");
 const ice_mod = @import("../mesh/ice.zig");
 const vpn_tun = @import("../vpn/tun.zig");
-const sync_mod = @import("../broker/sync.zig");
 
 pub const ExtraStreamHandler = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession, stream_id: u64, kind: wire.StreamKind) void;
 
@@ -23,9 +22,6 @@ pub const StreamDispatcher = struct {
     ssh_streams: std.ArrayList(*link.ActiveSshStream) = .empty,
     pipe_streams: std.ArrayList(*pipe.ActivePipeStream) = .empty,
     proxy_streams: std.ArrayList(*forward.ActiveProxyStream) = .empty,
-    rbsr_streams: std.ArrayList(*sync_mod.ActiveRbsrStream) = .empty,
-    relay_dir: []u8,
-    ledgers_dir: []u8,
     relay_service: relay.RelayService,
     relay_client: relay.RelayClient,
     ice_mgr: ice_mod.IceManager,
@@ -37,19 +33,10 @@ pub const StreamDispatcher = struct {
     pub fn init(allocator: std.mem.Allocator) StreamDispatcher {
         return .{
             .allocator = allocator,
-            .relay_dir = allocator.dupe(u8, "/tmp/knot-relay") catch unreachable,
-            .ledgers_dir = allocator.dupe(u8, "/tmp/knot-ledgers") catch unreachable,
             .relay_service = relay.RelayService.init(allocator),
             .relay_client = relay.RelayClient.init(allocator),
             .ice_mgr = ice_mod.IceManager.init(allocator, 7443) catch unreachable,
         };
-    }
-
-    pub fn setStateDirs(self: *StreamDispatcher, relay_dir: []const u8, ledgers_dir: []const u8) !void {
-        self.allocator.free(self.relay_dir);
-        self.allocator.free(self.ledgers_dir);
-        self.relay_dir = try self.allocator.dupe(u8, relay_dir);
-        self.ledgers_dir = try self.allocator.dupe(u8, ledgers_dir);
     }
 
     pub fn deinit(self: *StreamDispatcher) void {
@@ -66,10 +53,6 @@ pub const StreamDispatcher = struct {
         self.pipe_streams.deinit(self.allocator);
         for (self.proxy_streams.items) |px| px.deinit();
         self.proxy_streams.deinit(self.allocator);
-        for (self.rbsr_streams.items) |rs| rs.deinit();
-        self.rbsr_streams.deinit(self.allocator);
-        self.allocator.free(self.relay_dir);
-        self.allocator.free(self.ledgers_dir);
         self.relay_service.deinit();
         self.relay_client.deinit();
         self.ice_mgr.deinit();
@@ -108,13 +91,6 @@ pub const StreamDispatcher = struct {
             if (self.proxy_streams.items[i].session == dead) {
                 self.proxy_streams.items[i].deinit();
                 _ = self.proxy_streams.orderedRemove(i);
-            } else i += 1;
-        }
-        i = 0;
-        while (i < self.rbsr_streams.items.len) {
-            if (self.rbsr_streams.items[i].session == dead) {
-                self.rbsr_streams.items[i].deinit();
-                _ = self.rbsr_streams.orderedRemove(i);
             } else i += 1;
         }
     }
@@ -158,10 +134,6 @@ pub const StreamDispatcher = struct {
             .pipe => {
                 const p = pipe.ActivePipeStream.init(self.allocator, session, stream_id) catch return;
                 self.pipe_streams.append(self.allocator, p) catch p.deinit();
-            },
-            .rbsr => {
-                const rs = sync_mod.ActiveRbsrStream.init(self.allocator, session, stream_id, self.relay_dir, self.ledgers_dir) catch return;
-                self.rbsr_streams.append(self.allocator, rs) catch rs.deinit();
             },
             .proxy => {
                 const px = forward.ActiveProxyStream.init(self.allocator, session, stream_id) catch return;
@@ -207,16 +179,6 @@ pub const StreamDispatcher = struct {
                 k += 1;
             }
         }
-        var m_idx: usize = 0;
-        while (m_idx < self.rbsr_streams.items.len) {
-            const rs = self.rbsr_streams.items[m_idx];
-            if (!rs.tick(mgr)) {
-                rs.deinit();
-                _ = self.rbsr_streams.orderedRemove(m_idx);
-            } else {
-                m_idx += 1;
-            }
-        }
         self.relay_service.tick(mgr);
         self.relay_client.tick(mgr, &self.ice_mgr);
 
@@ -254,7 +216,7 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
     // Register two test pipe tools on server: echo-cat (passes binary payload) and env-check.
     var t_cat = config_mod.ToolSpec{
         .name = try allocator.dupe(u8, "cat-pipe"),
-        .mode = .pipe,
+        .transport = .stdio,
         .sandbox = .{ .landlock = true },
     };
     try t_cat.remote_cmd.append(allocator, try allocator.dupe(u8, "cat"));
@@ -262,7 +224,7 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
 
     var t_env = config_mod.ToolSpec{
         .name = try allocator.dupe(u8, "env-pipe"),
-        .mode = .pipe,
+        .transport = .stdio,
         .sandbox = .{ .landlock = true },
     };
     try t_env.remote_cmd.append(allocator, try allocator.dupe(u8, "/bin/sh"));
@@ -272,7 +234,6 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
 
     var t_fd = config_mod.ToolSpec{
         .name = try allocator.dupe(u8, "fd-pipe"),
-        .mode = .pipe,
         .transport = .fd,
         .sandbox = .{ .landlock = true },
     };

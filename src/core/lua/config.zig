@@ -20,23 +20,6 @@ pub const NodeRole = enum {
     }
 };
 
-pub const ToolMode = enum {
-    pipe,
-    rbsr,
-
-    pub fn parse(s: []const u8) ToolMode {
-        if (std.ascii.eqlIgnoreCase(s, "rbsr")) return .rbsr;
-        return .pipe;
-    }
-
-    pub fn asStr(self: ToolMode) []const u8 {
-        return switch (self) {
-            .pipe => "pipe",
-            .rbsr => "rbsr",
-        };
-    }
-};
-
 pub const SandboxSpec = struct {
     landlock: bool = true,
     read: std.ArrayList([]u8) = .empty,
@@ -69,14 +52,10 @@ pub const PipeTransport = enum {
 
 pub const ToolSpec = struct {
     name: []u8,
-    mode: ToolMode = .pipe,
-    transport: PipeTransport = .stdio,
+    transport: PipeTransport = .fd,
     enabled: bool = true,
-    relay: bool = false,
-    ledger_managed: bool = true,
     local_cmd: std.ArrayList([]u8) = .empty,
     remote_cmd: std.ArrayList([]u8) = .empty,
-    adapter_cmd: std.ArrayList([]u8) = .empty,
     scopes: std.ArrayList([]u8) = .empty,
     sandbox: SandboxSpec = .{},
 
@@ -86,8 +65,6 @@ pub const ToolSpec = struct {
         self.local_cmd.deinit(allocator);
         for (self.remote_cmd.items) |s| allocator.free(s);
         self.remote_cmd.deinit(allocator);
-        for (self.adapter_cmd.items) |s| allocator.free(s);
-        self.adapter_cmd.deinit(allocator);
         for (self.scopes.items) |s| allocator.free(s);
         self.scopes.deinit(allocator);
         self.sandbox.deinit(allocator);
@@ -278,7 +255,6 @@ test "capability wildcard matching works" {
     try std.testing.expect(capMatches("*", "ssh"));
     try std.testing.expect(capMatches("pipe:*", "pipe:hexe"));
     try std.testing.expect(capMatches("pipe:*", "pipe:besa"));
-    try std.testing.expect(!capMatches("pipe:*", "rbsr:desk"));
-    try std.testing.expect(capMatches("rbsr:desk", "rbsr:desk"));
-    try std.testing.expect(!capMatches("rbsr:desk", "rbsr:knot"));
+    try std.testing.expect(capMatches("pipe:*", "pipe:desk"));
+    try std.testing.expect(!capMatches("pipe:oslo", "pipe:desk"));
 }

@@ -12,7 +12,6 @@ const invite_mod = @import("../mesh/invite.zig");
 const wire = @import("../mesh/wire.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const pipe = @import("../broker/pipe.zig");
-const sync_mod = @import("../broker/sync.zig");
 const lua_rpc = @import("../core/lua/rpc.zig");
 const client = @import("client.zig");
 
@@ -171,11 +170,6 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
     var invites = invite_mod.InviteStore.init(allocator);
     defer invites.deinit();
 
-    const rdir = try p.relayDir();
-    defer allocator.free(rdir);
-    const ldir = try p.ledgersDir();
-    defer allocator.free(ldir);
-
     const allow_pull = !parsed.hasFlag("push") or parsed.hasFlag("pull");
     const allow_push = !parsed.hasFlag("pull") or parsed.hasFlag("push");
     const dry_run = parsed.hasFlag("dry-run");
@@ -225,76 +219,45 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
             if (!std.mem.eql(u8, peer.name, q) and !std.mem.eql(u8, peer.did, q)) continue;
         }
 
-        // Try daemon-bridged NAT-punched QUIC streams first!
+        // Try daemon-bridged NAT-punched QUIC pipes first!
         var used_daemon = false;
         for (tools_to_sync.items) |tname| {
             const tool = rt.config.findTool(tname) orelse continue;
-            if (tool.mode == .rbsr) {
-                for (tool.scopes.items) |sc| {
-                    if (only_scope) |o| if (!std.mem.eql(u8, sc, o)) continue;
-                    if (client.openDaemonStream(allocator, sock, peer.name, .rbsr)) |ds_val| {
-                        var ds = ds_val;
-                        defer ds.deinit(allocator);
-                        used_daemon = true;
-                        const rep = sync_mod.syncAdapterToolOverFd(
-                            allocator,
-                            ds.fd,
-                            &id.node_id_hex,
-                            tool,
-                            sc,
-                            ldir,
-                            rdir,
-                            allow_pull,
-                            allow_push,
-                            dry_run,
-                        ) catch |err| {
-                            ui.printErr(allocator, "{s} {s}/{s}: {s}", .{ peer.name, tname, sc, @errorName(err) });
-                            continue;
-                        };
-                        ui.printOk(allocator, "{s}{s}{s} {s}{s}/{s}{s}  {s}+{d} pulled{s}  {s}↑{d} pushed{s}", .{
-                            st.bold(), peer.name, st.reset(),
-                            st.pink(), tname, sc, st.reset(),
-                            st.ok(), rep.pulled, st.reset(),
-                            st.info(), rep.pushed, st.reset(),
-                        });
-                    } else |_| {}
+            if (tool.local_cmd.items.len == 0) continue;
+            if (client.openDaemonStream(allocator, sock, peer.name, .pipe)) |ds_val| {
+                var ds = ds_val;
+                defer ds.deinit(allocator);
+                used_daemon = true;
+                const code = pipe.clientPipeLocalCmdOverFd(
+                    allocator,
+                    ds.fd,
+                    id.did,
+                    rt.config.node_name,
+                    rt.config.node_role.asStr(),
+                    peer.did,
+                    peer.name,
+                    .{
+                        .tool = tname,
+                        .scopes = only_scope orelse "",
+                        .direction = if (allow_pull and allow_push) "both" else if (allow_pull) "pull" else "push",
+                        .dry_run = dry_run,
+                    },
+                    tool.local_cmd.items,
+                    tool.transport,
+                ) catch |err| {
+                    ui.printErr(allocator, "{s} {s}: {s}", .{ peer.name, tname, @errorName(err) });
+                    continue;
+                };
+                if (code == 0) {
+                    ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}synced{s}", .{
+                        st.bold(), peer.name, st.reset(),
+                        st.pink(), tname, st.reset(),
+                        st.ok(), st.reset(),
+                    });
+                } else {
+                    ui.printErr(allocator, "{s} {s}: exit {d}", .{ peer.name, tname, code });
                 }
-            } else if (tool.mode == .pipe and tool.local_cmd.items.len > 0) {
-                if (client.openDaemonStream(allocator, sock, peer.name, .pipe)) |ds_val| {
-                    var ds = ds_val;
-                    defer ds.deinit(allocator);
-                    used_daemon = true;
-                    const code = pipe.clientPipeLocalCmdOverFd(
-                        allocator,
-                        ds.fd,
-                        id.did,
-                        rt.config.node_name,
-                        rt.config.node_role.asStr(),
-                        peer.did,
-                        peer.name,
-                        .{
-                            .tool = tname,
-                            .scopes = only_scope orelse "",
-                            .direction = if (allow_pull and allow_push) "both" else if (allow_pull) "pull" else "push",
-                            .dry_run = dry_run,
-                        },
-                        tool.local_cmd.items,
-                        tool.transport,
-                    ) catch |err| {
-                        ui.printErr(allocator, "{s} {s} (pipe): {s}", .{ peer.name, tname, @errorName(err) });
-                        continue;
-                    };
-                    if (code == 0) {
-                        ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}(pipe synced){s}", .{
-                            st.bold(), peer.name, st.reset(),
-                            st.pink(), tname, st.reset(),
-                            st.ok(), st.reset(),
-                        });
-                    } else {
-                        ui.printErr(allocator, "{s} {s} (pipe): exit {d}", .{ peer.name, tname, code });
-                    }
-                } else |_| {}
-            }
+            } else |_| {}
         }
         if (used_daemon) {
             synced_peers += 1;
@@ -311,50 +274,24 @@ pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void 
 
         for (tools_to_sync.items) |tname| {
             const tool = rt.config.findTool(tname) orelse continue;
-            if (tool.mode == .rbsr) {
-                for (tool.scopes.items) |sc| {
-                    if (only_scope) |o| if (!std.mem.eql(u8, sc, o)) continue;
-                    const rep = sync_mod.syncAdapterToolOverQuic(
-                        allocator,
-                        &mgr,
-                        sess,
-                        tool,
-                        sc,
-                        ldir,
-                        rdir,
-                        allow_pull,
-                        allow_push,
-                        dry_run,
-                    ) catch |err| {
-                        ui.printErr(allocator, "{s} {s}/{s}: {s}", .{ peer.name, tname, sc, @errorName(err) });
-                        continue;
-                    };
-                    ui.printOk(allocator, "{s}{s}{s} {s}{s}/{s}{s}  {s}+{d} pulled{s}  {s}↑{d} pushed{s}", .{
-                        st.bold(), peer.name, st.reset(),
-                        st.pink(), tname, sc, st.reset(),
-                        st.ok(), rep.pulled, st.reset(),
-                        st.info(), rep.pushed, st.reset(),
-                    });
-                }
-            } else if (tool.mode == .pipe and tool.local_cmd.items.len > 0) {
-                const code = pipe.clientPipeLocalCmd(allocator, &mgr, sess, .{
-                    .tool = tname,
-                    .scopes = only_scope orelse "",
-                    .direction = if (allow_pull and allow_push) "both" else if (allow_pull) "pull" else "push",
-                    .dry_run = dry_run,
-                }, tool.local_cmd.items, tool.transport) catch |err| {
-                    ui.printErr(allocator, "{s} {s} (pipe): {s}", .{ peer.name, tname, @errorName(err) });
-                    continue;
-                };
-                if (code == 0) {
-                    ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}(pipe synced){s}", .{
-                        st.bold(), peer.name, st.reset(),
-                        st.pink(), tname, st.reset(),
-                        st.ok(), st.reset(),
-                    });
-                } else {
-                    ui.printErr(allocator, "{s} {s} (pipe): exit {d}", .{ peer.name, tname, code });
-                }
+            if (tool.local_cmd.items.len == 0) continue;
+            const code = pipe.clientPipeLocalCmd(allocator, &mgr, sess, .{
+                .tool = tname,
+                .scopes = only_scope orelse "",
+                .direction = if (allow_pull and allow_push) "both" else if (allow_pull) "pull" else "push",
+                .dry_run = dry_run,
+            }, tool.local_cmd.items, tool.transport) catch |err| {
+                ui.printErr(allocator, "{s} {s}: {s}", .{ peer.name, tname, @errorName(err) });
+                continue;
+            };
+            if (code == 0) {
+                ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}synced{s}", .{
+                    st.bold(), peer.name, st.reset(),
+                    st.pink(), tname, st.reset(),
+                    st.ok(), st.reset(),
+                });
+            } else {
+                ui.printErr(allocator, "{s} {s}: exit {d}", .{ peer.name, tname, code });
             }
         }
     }

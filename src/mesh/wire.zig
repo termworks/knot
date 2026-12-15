@@ -10,7 +10,6 @@ pub const StreamKind = enum(u8) {
     ctrl = 0x00,
     ssh = 0x10,
     pipe = 0x20,
-    rbsr = 0x30,
     proxy = 0x40,
     relay = 0x50,
 

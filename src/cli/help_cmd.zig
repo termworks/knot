@@ -368,10 +368,10 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .aliases = &.{},
         .group = "Pipes",
         .kind = .pink,
-        .summary = "Sync registered tools (RBSR or pipe) across peers",
+        .summary = "Run pipe-based sync tools across peers over QUIC",
         .usage = "knot sync [TOOL...] [PEER] [--only SCOPE] [--pull|--push] [--dry-run]",
         .options = &.{
-            .{ .flag = "--only SCOPE", .desc = "Sync only one RBSR scope" },
+            .{ .flag = "--only SCOPE", .desc = "Pass scope filter via KNOT_SCOPES" },
             .{ .flag = "--pull", .desc = "Pull changes only" },
             .{ .flag = "--push", .desc = "Push changes only" },
             .{ .flag = "--dry-run", .desc = "Preview diff without applying" },
@@ -386,13 +386,13 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .aliases = &.{},
         .group = "Pipes",
         .kind = .pink,
-        .summary = "List registered pipe and RBSR sync tools from init.lua",
+        .summary = "List registered QUIC pipe tools from init.lua",
         .usage = "knot tools [--config FILE]",
         .options = &.{
             .{ .flag = "--config FILE", .desc = "Override init.lua path" },
         },
         .examples = &.{
-            .{ .cmd = "knot tools", .note = "show tool modes, relay policy, and sandboxing" },
+            .{ .cmd = "knot tools", .note = "show pipe transports, sandboxing, and commands" },
         },
     },
     .{
@@ -570,8 +570,8 @@ pub fn printOverview(allocator: std.mem.Allocator) void {
 
     ui.printSection(allocator, "⚡", "Pipes, Sync & Config", .pink);
     printCmdRow(allocator, st, "pipe", "", .pink, "open an authenticated Landlock QUIC tool pipe");
-    printCmdRow(allocator, st, "sync", "", .pink, "sync tools across peers (RBSR or pipe)");
-    printCmdRow(allocator, st, "tools", "", .pink, "list registered pipe & RBSR tools");
+    printCmdRow(allocator, st, "sync", "", .pink, "run pipe sync tools across peers over QUIC");
+    printCmdRow(allocator, st, "tools", "", .pink, "list registered QUIC pipe tools");
     printCmdRow(allocator, st, "config", "cfg", .pink, "show, check, init, or locate init.lua");
     printCmdRow(allocator, st, "lua-api", "", .pink, "print Lua client stub (knot.live)");
     printCmdRow(allocator, st, "completions", "", .pink, "generate bash, zsh, or fish completions");
@@ -704,7 +704,7 @@ pub fn handleCompletions(allocator: std.mem.Allocator, args: []const []const u8)
             \\    'proxy:local SOCKS5 proxy over QUIC'
             \\    'pipe:open authenticated Landlock pipe'
             \\    'sync:sync tools across peers'
-            \\    'tools:list registered pipe/RBSR tools'
+            \\    'tools:list registered QUIC pipe tools'
             \\    'config:manage init.lua configuration'
             \\    'lua-api:print knot.live Lua client stub'
             \\    'completions:generate shell completions'
