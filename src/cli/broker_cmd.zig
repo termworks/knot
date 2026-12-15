@@ -42,6 +42,70 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
     var invites = invite_mod.InviteStore.init(allocator);
     defer invites.deinit();
 
+    const opts = pipe.PipeClientOpts{
+        .tool = tool_name,
+        .scopes = parsed.getValue("scopes") orelse "",
+        .direction = parsed.getValue("direction") orelse "both",
+        .dry_run = parsed.hasFlag("dry-run"),
+        .args = parsed.passthrough.items,
+        .timeout_ms = timeout_ms,
+    };
+
+    const tool_spec = rt.config.findTool(tool_name);
+    const use_stdio = parsed.hasFlag("stdio") or tool_spec == null or tool_spec.?.local_cmd.items.len == 0;
+
+    // Prefer daemon-bridged QUIC stream (reuses NAT-punched P2P socket!).
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    if (client.openDaemonStream(allocator, sock, peer_q, .pipe)) |ds_val| {
+        var ds = ds_val;
+        defer ds.deinit(allocator);
+        if (use_stdio) {
+            try pipe.openPipeOverFd(allocator, ds.fd, opts);
+            var buf: [16384]u8 = undefined;
+            var stdin_eof = false;
+            while (true) {
+                var fds = [_]posix.pollfd{
+                    .{ .fd = if (!stdin_eof) posix.STDIN_FILENO else -1, .events = posix.POLL.IN, .revents = 0 },
+                    .{ .fd = ds.fd, .events = posix.POLL.IN, .revents = 0 },
+                };
+                _ = linux.poll(&fds, fds.len, 25);
+                if (!stdin_eof and (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP)) != 0) {
+                    const rc = linux.read(posix.STDIN_FILENO, &buf, buf.len);
+                    if (linux.errno(rc) == .SUCCESS) {
+                        if (rc == 0) {
+                            stdin_eof = true;
+                            _ = linux.shutdown(ds.fd, posix.SHUT.WR);
+                        } else {
+                            try compat.writeAllFd(ds.fd, buf[0..rc]);
+                        }
+                    }
+                }
+                if ((fds[1].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+                    const rc = linux.read(ds.fd, &buf, buf.len);
+                    if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+                    compat.writeStdout(buf[0..rc]);
+                }
+            }
+        }
+        const peer_did = if (roster.findPeer(peer_q)) |pr| pr.did else peer_q;
+        const peer_name = if (roster.findPeer(peer_q)) |pr| pr.name else peer_q;
+        const code = try pipe.clientPipeLocalCmdOverFd(
+            allocator,
+            ds.fd,
+            id.did,
+            rt.config.node_name,
+            rt.config.node_role.asStr(),
+            peer_did,
+            peer_name,
+            opts,
+            tool_spec.?.local_cmd.items,
+            tool_spec.?.transport,
+        );
+        if (code != 0) std.process.exit(code);
+        return;
+    } else |_| {}
+
     const endpoint = blk: {
         if (roster.findPeer(peer_q)) |peer| {
             if (peer.endpoints.items.len > 0) break :blk peer.endpoints.items[0];
@@ -55,18 +119,8 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
     defer mgr.deinit();
     const sess = try mgr.dial(endpoint, null, 5000);
 
-    const opts = pipe.PipeClientOpts{
-        .tool = tool_name,
-        .scopes = parsed.getValue("scopes") orelse "",
-        .direction = parsed.getValue("direction") orelse "both",
-        .dry_run = parsed.hasFlag("dry-run"),
-        .args = parsed.passthrough.items,
-        .timeout_ms = timeout_ms,
-    };
-
     // If --stdio or tool has no local_cmd, bridge current stdin/stdout directly to the QUIC pipe.
-    const tool_spec = rt.config.findTool(tool_name);
-    if (parsed.hasFlag("stdio") or tool_spec == null or tool_spec.?.local_cmd.items.len == 0) {
+    if (use_stdio) {
         const sid = try pipe.openPipeStream(allocator, &mgr, sess, opts);
         var buf: [16384]u8 = undefined;
         var stdin_eof = false;

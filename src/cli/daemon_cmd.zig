@@ -11,6 +11,7 @@ const identity_mod = @import("../mesh/identity.zig");
 const roster_mod = @import("../mesh/roster.zig");
 const invite_mod = @import("../mesh/invite.zig");
 const wire = @import("../mesh/wire.zig");
+const qs = @import("../mesh/quic_session.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const dispatcher = @import("../fleet/dispatcher.zig");
 const link = @import("../fleet/link.zig");
@@ -19,6 +20,180 @@ const vpn_dns = @import("../vpn/dns.zig");
 const client = @import("client.zig");
 
 var g_stop_requested = std.atomic.Value(bool).init(false);
+
+const BridgedUnixStream = struct {
+    cfd: posix.socket_t,
+    sess_key: u64,
+    sid: u64,
+    pending_to_cfd: std.ArrayList(u8) = .empty,
+    cfd_eof: bool = false,
+    quic_eof: bool = false,
+
+    fn deinit(self: *BridgedUnixStream, allocator: std.mem.Allocator) void {
+        compat.closeFd(self.cfd);
+        self.pending_to_cfd.deinit(allocator);
+    }
+};
+
+fn setFdNonBlock(fd: posix.socket_t) void {
+    const cur = linux.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+    if (linux.errno(cur) == .SUCCESS) {
+        _ = linux.fcntl(fd, posix.F.SETFL, cur | 0o4000);
+    }
+}
+
+fn findSessionKey(mgr: *peer_mgr.PeerManager, target: *qs.PeerSession) ?u64 {
+    var it = mgr.sessions.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* == target) return e.key_ptr.*;
+    }
+    return null;
+}
+
+fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, list: *std.ArrayList(BridgedUnixStream)) void {
+    var buf: [16384]u8 = undefined;
+    var i: usize = 0;
+    while (i < list.items.len) {
+        var b = &list.items[i];
+        const sess = mgr.sessions.get(b.sess_key) orelse {
+            b.deinit(allocator);
+            _ = list.orderedRemove(i);
+            continue;
+        };
+
+        // 1. Local CLI Unix fd -> remote QUIC stream.
+        if (!b.cfd_eof) {
+            var rounds: usize = 0;
+            while (rounds < 8) : (rounds += 1) {
+                const rc = linux.read(b.cfd, &buf, buf.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    b.cfd_eof = true;
+                    sess.transport.closeStream(b.sid) catch {};
+                    break;
+                }
+                sess.transport.sendOnStream(b.sid, buf[0..rc]) catch {
+                    b.cfd_eof = true;
+                    break;
+                };
+            }
+        }
+
+        // 2. Remote QUIC stream -> pending_to_cfd -> local CLI Unix fd.
+        if (!b.quic_eof) {
+            var rounds: usize = 0;
+            while (rounds < 8) : (rounds += 1) {
+                const n = sess.transport.receiveFromStream(b.sid, &buf) catch |err| {
+                    if (err == error.StreamClosed) b.quic_eof = true;
+                    break;
+                };
+                if (n == 0) break;
+                b.pending_to_cfd.appendSlice(allocator, buf[0..n]) catch break;
+            }
+        }
+
+        if (b.pending_to_cfd.items.len > 0) {
+            const rc = linux.write(b.cfd, b.pending_to_cfd.items.ptr, b.pending_to_cfd.items.len);
+            const e = linux.errno(rc);
+            if (e == .SUCCESS and rc > 0) {
+                const written: usize = @intCast(rc);
+                if (written >= b.pending_to_cfd.items.len) {
+                    b.pending_to_cfd.clearRetainingCapacity();
+                } else {
+                    const rem = b.pending_to_cfd.items.len - written;
+                    std.mem.copyForwards(u8, b.pending_to_cfd.items[0..rem], b.pending_to_cfd.items[written..]);
+                    b.pending_to_cfd.items.len = rem;
+                }
+            } else if (e != .AGAIN and e != .INTR) {
+                b.deinit(allocator);
+                _ = list.orderedRemove(i);
+                continue;
+            }
+        }
+
+        if (b.quic_eof and b.pending_to_cfd.items.len == 0) {
+            b.deinit(allocator);
+            _ = list.orderedRemove(i);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn tryHandleStreamOpen(
+    allocator: std.mem.Allocator,
+    mgr: *peer_mgr.PeerManager,
+    disp: *dispatcher.StreamDispatcher,
+    cfd: posix.socket_t,
+    bridged: *std.ArrayList(BridgedUnixStream),
+    req_json: []const u8,
+) !bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, req_json, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const call_v = parsed.value.object.get("call") orelse return false;
+    if (call_v != .string or !std.mem.eql(u8, call_v.string, "stream.open")) return false;
+
+    const arg_v = parsed.value.object.get("arg") orelse return error.MissingArg;
+    if (arg_v != .object) return error.InvalidArg;
+    const peer_q = getStr(arg_v.object, "peer") orelse return error.MissingPeer;
+    const kind_int: u8 = blk: {
+        if (arg_v.object.get("kind")) |kv| if (kv == .integer and kv.integer >= 0 and kv.integer <= 255) break :blk @intCast(kv.integer);
+        return error.InvalidKind;
+    };
+    const kind = wire.StreamKind.fromByte(kind_int) orelse return error.InvalidKind;
+
+    const sess = mgr.findSessionByNameOrDid(peer_q) orelse blk: {
+        if (mgr.roster.findPeer(peer_q)) |peer| {
+            if (peer.endpoints.items.len > 0) {
+                if (mgr.dial(peer.endpoints.items[0], null, 3000)) |s| break :blk s else |_| {}
+            }
+            if (disp.relay_client.triggerPunch(mgr, &disp.ice_mgr, peer.did)) |_| {
+                const deadline = compat.nowMs() + 4000;
+                while (compat.nowMs() < deadline) {
+                    try mgr.tick(15);
+                    disp.tick(mgr);
+                    if (mgr.findSessionByDid(peer.did)) |s| break :blk s;
+                }
+            } else |_| {}
+        }
+        if (std.mem.indexOfScalar(u8, peer_q, ':') != null) {
+            break :blk try mgr.dial(peer_q, null, 3000);
+        }
+        return error.PeerOffline;
+    };
+
+    const sess_key = findSessionKey(mgr, sess) orelse return error.SessionNotFound;
+    const sid = try sess.transport.openStream();
+    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(kind)});
+
+    const ep_str = if (sess.transport.peer_address) |pa|
+        wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, sess.peer_name)
+    else
+        try allocator.dupe(u8, sess.peer_name);
+    defer allocator.free(ep_str);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var nbuf: [32]u8 = undefined;
+    try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[{\"stream_id\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{sid}));
+    try out.appendSlice(allocator, ",\"endpoint\":");
+    try wire.jsonEscapeAppend(allocator, &out, ep_str);
+    try out.appendSlice(allocator, ",\"path\":");
+    try wire.jsonEscapeAppend(allocator, &out, sess.path.asStr());
+    try out.appendSlice(allocator, "}]}");
+
+    try wire.writeFrameFd(cfd, out.items);
+    setFdNonBlock(cfd);
+    try bridged.append(allocator, .{
+        .cfd = cfd,
+        .sess_key = sess_key,
+        .sid = sid,
+    });
+    return true;
+}
 
 fn handleSignal(_: linux.SIG) callconv(.c) void {
     g_stop_requested.store(true, .release);
@@ -128,9 +303,15 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     ui.printFactColored(allocator, "quic udp", .pink, mgr.listen_addr);
     ui.printFact(allocator, "socket", sock_path);
 
-    // Dial configured relays and known peer endpoints on startup (best-effort).
+    // Dial configured relays and persisted roster relays on startup (best-effort).
     for (rt.config.relays.items) |rel| {
         _ = mgr.dial(rel, null, 800) catch {};
+    }
+    for (roster.peers.items) |peer| {
+        if (peer.status != .trusted or peer.role != .relay) continue;
+        if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
+            _ = mgr.dial(peer.endpoints.items[0], null, 1500) catch {};
+        }
     }
 
     var ipc_clients: std.ArrayList(posix.socket_t) = .empty;
@@ -138,10 +319,16 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         for (ipc_clients.items) |fd| compat.closeFd(fd);
         ipc_clients.deinit(allocator);
     }
+    var bridged_streams: std.ArrayList(BridgedUnixStream) = .empty;
+    defer {
+        for (bridged_streams.items) |*b| b.deinit(allocator);
+        bridged_streams.deinit(allocator);
+    }
 
     while (!g_stop_requested.load(.acquire)) {
-        try mgr.tick(20);
+        try mgr.tick(if (bridged_streams.items.len > 0) 4 else 20);
         disp.tick(&mgr);
+        pumpBridgedStreams(allocator, &mgr, &bridged_streams);
         if (vpn_engine) |*ve| ve.pumpTunOutbound(&mgr);
         if (magic_dns) |*md| md.tick(&roster);
 
@@ -164,6 +351,17 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 continue;
             };
             defer allocator.free(req);
+
+            const promoted = tryHandleStreamOpen(allocator, &mgr, &disp, cfd, &bridged_streams, req) catch |err| blk: {
+                const emsg = std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
+                defer if (emsg.len > 12) allocator.free(emsg);
+                wire.writeFrameFd(cfd, emsg) catch {};
+                break :blk false;
+            };
+            if (promoted) {
+                _ = ipc_clients.orderedRemove(i);
+                continue;
+            }
 
             const resp = dispatchIpcRequest(allocator, &mgr, &disp, &rt, sock_path, userspace, if (vpn_engine != null) &vpn_engine.? else null, req) catch |err|
                 try std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});

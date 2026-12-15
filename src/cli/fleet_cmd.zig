@@ -125,10 +125,10 @@ pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
 
-    // Non-TTY exec reuses the live daemon's NAT-punched QUIC session when available.
+    // Try daemon-bridged raw QUIC stream first (reuses NAT-punched P2P socket!).
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
     if (cmd.len > 0 and !parsed.hasFlag("tty")) {
-        const sock = try p.socketFile();
-        defer allocator.free(sock);
         if (tryDaemonExec(allocator, sock, peer_q, cd, cmd, timeout_ms)) |res_val| {
             var res = res_val;
             defer res.deinit(allocator);
@@ -137,7 +137,30 @@ pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
             if (res.exit_code != 0) std.process.exit(res.exit_code);
             return;
         }
-    }
+    } else if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
+        var ds = ds_val;
+        defer ds.deinit(allocator);
+
+        var orig_termios: posix.termios = undefined;
+        const is_tty = posix.tcgetattr(posix.STDIN_FILENO) catch null;
+        if (is_tty) |t| {
+            orig_termios = t;
+            var raw = t;
+            raw.lflag.ICANON = false;
+            raw.lflag.ECHO = false;
+            raw.lflag.ISIG = false;
+            raw.iflag.ICRNL = false;
+            raw.iflag.IXON = false;
+            posix.tcsetattr(posix.STDIN_FILENO, .NOW, raw) catch {};
+        }
+        defer if (is_tty != null) {
+            posix.tcsetattr(posix.STDIN_FILENO, .NOW, orig_termios) catch {};
+        };
+
+        const code = try link.clientPtyOverFd(allocator, ds.fd, cd, cmd);
+        if (code != 0) std.process.exit(code);
+        return;
+    } else |_| {}
 
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
@@ -344,12 +367,27 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     const st = ui.Style.init();
     var sz_buf: [32]u8 = undefined;
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
     if (std.mem.indexOfScalar(u8, dst, ':')) |colon| {
         const peer_q = dst[0..colon];
         const remote_path = dst[colon + 1 ..];
+        const start = compat.nowMs();
+        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
+            var ds = ds_val;
+            defer ds.deinit(allocator);
+            const bytes = try link.clientCpPushOverFd(allocator, ds.fd, src, remote_path);
+            const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+            ui.printOk(allocator, "pushed {s}{s}{s} {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                st.ok(), ui.formatBytes(&sz_buf, bytes), st.reset(),
+                st.info(), st.reset(),
+                st.bold(), peer_q, st.reset(), remote_path,
+                st.mute(), elapsed, st.reset(),
+            });
+            return;
+        } else |_| {}
         var target = try resolvePeerEndpoint(allocator, &roster, peer_q);
         defer target.deinit(allocator);
-        const start = compat.nowMs();
         const sess = try mgr.dial(target.endpoint, null, 5000);
         const bytes = try link.clientCpPush(allocator, &mgr, sess, src, remote_path, timeout_ms);
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
@@ -362,9 +400,22 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
     } else if (std.mem.indexOfScalar(u8, src, ':')) |colon| {
         const peer_q = src[0..colon];
         const remote_path = src[colon + 1 ..];
+        const start = compat.nowMs();
+        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
+            var ds = ds_val;
+            defer ds.deinit(allocator);
+            const bytes = try link.clientCpPullOverFd(allocator, ds.fd, remote_path, dst);
+            const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+            ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                st.ok(), ui.formatBytes(&sz_buf, bytes), st.reset(),
+                st.ok(), st.reset(),
+                st.bold(), peer_q, st.reset(), remote_path,
+                st.mute(), elapsed, st.reset(),
+            });
+            return;
+        } else |_| {}
         var target = try resolvePeerEndpoint(allocator, &roster, peer_q);
         defer target.deinit(allocator);
-        const start = compat.nowMs();
         const sess = try mgr.dial(target.endpoint, null, 5000);
         const bytes = try link.clientCpPull(allocator, &mgr, sess, remote_path, dst, timeout_ms);
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
