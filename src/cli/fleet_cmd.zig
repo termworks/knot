@@ -379,10 +379,10 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             const bytes = try link.clientCpPushOverFd(allocator, ds.fd, src, remote_path);
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
             ui.printOk(allocator, "pushed {s}{s}{s} {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-                st.ok(), ui.formatBytes(&sz_buf, bytes), st.reset(),
-                st.info(), st.reset(),
-                st.bold(), peer_q, st.reset(), remote_path,
-                st.mute(), elapsed, st.reset(),
+                st.ok(),   ui.formatBytes(&sz_buf, bytes), st.reset(),
+                st.info(), st.reset(),                     st.bold(),
+                peer_q,    st.reset(),                     remote_path,
+                st.mute(), elapsed,                        st.reset(),
             });
             return;
         } else |_| {}
@@ -392,10 +392,10 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const bytes = try link.clientCpPush(allocator, &mgr, sess, src, remote_path, timeout_ms);
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
         ui.printOk(allocator, "pushed {s}{s}{s} {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-            st.ok(), ui.formatBytes(&sz_buf, bytes), st.reset(),
-            st.info(), st.reset(),
-            st.bold(), target.name, st.reset(), remote_path,
-            st.mute(), elapsed, st.reset(),
+            st.ok(),     ui.formatBytes(&sz_buf, bytes), st.reset(),
+            st.info(),   st.reset(),                     st.bold(),
+            target.name, st.reset(),                     remote_path,
+            st.mute(),   elapsed,                        st.reset(),
         });
     } else if (std.mem.indexOfScalar(u8, src, ':')) |colon| {
         const peer_q = src[0..colon];
@@ -407,10 +407,10 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             const bytes = try link.clientCpPullOverFd(allocator, ds.fd, remote_path, dst);
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
             ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-                st.ok(), ui.formatBytes(&sz_buf, bytes), st.reset(),
-                st.ok(), st.reset(),
-                st.bold(), peer_q, st.reset(), remote_path,
-                st.mute(), elapsed, st.reset(),
+                st.ok(),   ui.formatBytes(&sz_buf, bytes), st.reset(),
+                st.ok(),   st.reset(),                     st.bold(),
+                peer_q,    st.reset(),                     remote_path,
+                st.mute(), elapsed,                        st.reset(),
             });
             return;
         } else |_| {}
@@ -420,10 +420,10 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const bytes = try link.clientCpPull(allocator, &mgr, sess, remote_path, dst, timeout_ms);
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
         ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-            st.ok(), ui.formatBytes(&sz_buf, bytes), st.reset(),
-            st.ok(), st.reset(),
-            st.bold(), target.name, st.reset(), remote_path,
-            st.mute(), elapsed, st.reset(),
+            st.ok(),     ui.formatBytes(&sz_buf, bytes), st.reset(),
+            st.ok(),     st.reset(),                     st.bold(),
+            target.name, st.reset(),                     remote_path,
+            st.mute(),   elapsed,                        st.reset(),
         });
     } else {
         ui.printErr(allocator, "one of source or destination must be <peer:path>", .{});

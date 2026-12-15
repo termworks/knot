@@ -271,7 +271,7 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer rt.deinit();
         if (has_cfg) {
             compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{s}{s}  {s}({d} file(s), {d} tools, {d} acls){s}\n", .{
-                st.ok(), st.reset(), "config", st.info(), cfg_path, st.reset(), st.mute(),
+                st.ok(),                          st.reset(),                "config",                 st.info(),  cfg_path, st.reset(), st.mute(),
                 rt.config.loaded_files.items.len, rt.config.tools.items.len, rt.config.acls.items.len, st.reset(),
             });
         } else {
@@ -397,9 +397,9 @@ fn handleConfig(allocator: std.mem.Allocator, args: []const []const u8) !void {
             allocator,
             "{s}{d} tools{s} · {s}{d} acls{s} · {s}{d} tunnels{s}",
             .{
-                st.pink(), rt.config.tools.items.len, st.reset(),
-                st.accent(), rt.config.acls.items.len, st.reset(),
-                st.warn(), rt.config.tunnels.items.len, st.reset(),
+                st.pink(),   rt.config.tools.items.len,   st.reset(),
+                st.accent(), rt.config.acls.items.len,    st.reset(),
+                st.warn(),   rt.config.tunnels.items.len, st.reset(),
             },
         );
         defer allocator.free(counts);

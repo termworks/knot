@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0] - 2026-12-15
+
+### <!-- 7 -->⚙️ Miscellaneous Tasks
+
+- Static musl builds with zig 0.17.1
+
+## [0.1.2] - 2026-12-15
+
 ## [0.1.2] - 2026-12-15
 
 ### <!-- 0 -->⛰️  Features

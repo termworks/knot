@@ -118,8 +118,9 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         var lbuf: [32]u8 = undefined;
         ui.printFactColored(allocator, "listen", .ok, std.fmt.bufPrint(&lbuf, "127.0.0.1:{d}", .{listener.port}) catch "127.0.0.1");
         compat.printStdout(allocator, "  {s}route{s}          {s}127.0.0.1:{d}{s} {s}→{s} {s}{s}{s} ({s}{s}{s})\n", .{
-            st.mute(), st.reset(), st.ok(), listener.port, st.reset(),
-            st.warn(), st.reset(), st.accent(), peer_q, st.reset(), st.info(), target, st.reset(),
+            st.mute(), st.reset(), st.ok(),     listener.port, st.reset(),
+            st.warn(), st.reset(), st.accent(), peer_q,        st.reset(),
+            st.info(), target,     st.reset(),
         });
 
         const ActiveFwd = struct { fd: posix.socket_t, sid: u64 };
