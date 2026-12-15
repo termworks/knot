@@ -311,14 +311,17 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     ui.printFactColored(allocator, "quic udp", .pink, mgr.listen_addr);
     ui.printFact(allocator, "socket", sock_path);
 
-    // Dial configured relays and persisted roster relays on startup (best-effort).
-    for (rt.config.relays.items) |rel| {
-        _ = mgr.dial(rel, null, 800) catch {};
-    }
-    for (roster.peers.items) |peer| {
-        if (peer.status != .trusted or peer.role != .relay) continue;
-        if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
-            _ = mgr.dial(peer.endpoints.items[0], null, 1500) catch {};
+    // Dial configured relays and persisted roster relays on startup (non-relay nodes only).
+    if (rt.config.node_role != .relay) {
+        for (rt.config.relays.items) |rel| {
+            _ = mgr.dial(rel, null, 800) catch {};
+        }
+        for (roster.peers.items) |peer| {
+            if (peer.status != .trusted or peer.role != .relay) continue;
+            if (std.mem.eql(u8, peer.did, id.did)) continue;
+            if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
+                _ = mgr.dial(peer.endpoints.items[0], null, 1500) catch {};
+            }
         }
     }
 
