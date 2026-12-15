@@ -103,6 +103,15 @@ pub fn applyLandlockInChild(allocator: std.mem.Allocator, spec: *const config_mo
         rules.append(allocator, .{ .path = exp, .access = .read, .try_ = true }) catch {};
     }
     const home = compat.getHome();
+    if (home.len > 0) {
+        if (std.fmt.allocPrint(allocator, "{s}/.local/bin", .{home})) |local_bin| {
+            if (owned_paths.append(allocator, local_bin)) {
+                rules.append(allocator, .{ .path = local_bin, .access = .read, .try_ = true }) catch {};
+            } else |_| {
+                allocator.free(local_bin);
+            }
+        } else |_| {}
+    }
     for (spec.read_write.items) |raw_p| {
         const exp = expandEnvAndTilde(allocator, raw_p) catch continue;
         if (std.mem.startsWith(u8, exp, home)) {
