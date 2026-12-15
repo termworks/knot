@@ -338,8 +338,12 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         if (vpn_engine) |*ve| ve.pumpTunOutbound(&mgr);
         if (magic_dns) |*md| md.tick(&roster);
 
-        // Accept new local Unix-socket IPC clients (non-blocking).
+        // Accept new local Unix-socket IPC clients (non-blocking, capped at 8).
         while (client.acceptUnixVerified(ipc_fd, true) catch null) |cfd| {
+            if (ipc_clients.items.len >= 8) {
+                compat.closeFd(cfd);
+                continue;
+            }
             try ipc_clients.append(allocator, cfd);
         }
 
@@ -351,7 +355,7 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 i += 1;
                 continue;
             }
-            const req = wire.readFrameFd(allocator, cfd, 4 * 1024 * 1024) catch {
+            const req = wire.readFrameFd(allocator, cfd, 64 * 1024) catch {
                 compat.closeFd(cfd);
                 _ = ipc_clients.orderedRemove(i);
                 continue;
@@ -403,7 +407,12 @@ pub fn dispatchIpcRequest(
     const call_v = parsed.value.object.get("call") orelse return error.MissingCall;
     if (call_v != .string) return error.InvalidCall;
     const call_name = call_v.string;
-    const arg_v = parsed.value.object.get("arg");
+    const arg_v = parsed.value.object.get("arg") orelse blk: {
+        if (parsed.value.object.get("args")) |av| {
+            if (av == .array and av.array.items.len > 0) break :blk av.array.items[0];
+        }
+        break :blk null;
+    };
 
     // Check existing live daemon session or trigger ICE hole-punch when checking a peer.
     if (std.mem.eql(u8, call_name, "verbs")) {
