@@ -1,0 +1,26 @@
+# Changelog
+
+## [0.1.1] - 2026-12-15
+
+### <!-- 0 -->⛰️  Features
+
+- Route RBSR and pipe sync via daemon
+- Stream.open raw QUIC bridge for CLI
+- Wire full libdice STUN and ICE punch
+- Colorful UI, per-command help, doctor
+- Initial pure-QUIC zero-trust mesh and pipe
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Harden daemon rpc and client stub
+- Allow ~/.local/bin exec in landlock
+- Skip self-dial on relay startup
+- Ignore SIGPIPE on client disconnect
+- Encode dry_run as JSON boolean
+- Pre-create home rw dirs for Landlock
+- Enforce blind relay and fix stream UAF
+
+### <!-- 2 -->🚜 Refactor
+
+- Remove RBSR, pure QUIC pipes
+
