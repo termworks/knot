@@ -85,9 +85,13 @@ pub fn applyLandlockInChild(allocator: std.mem.Allocator, spec: *const config_mo
     }
 
     // Standard dynamic loader / system runtime read-only paths so binaries can execute.
-    const default_ro = [_][]const u8{ "/lib", "/lib64", "/usr", "/bin", "/nix/store", "/run/current-system", "/etc/ld.so.cache", "/proc/self" };
+    const default_ro = [_][]const u8{ "/lib", "/lib64", "/usr", "/bin", "/nix/store", "/run/current-system", "/etc/profiles", "/etc/ld.so.cache", "/proc/self", "/dev" };
     for (default_ro) |p| {
         rules.append(allocator, .{ .path = p, .access = .read, .try_ = true }) catch {};
+    }
+    const default_rw = [_][]const u8{ "/dev/null", "/dev/urandom", "/dev/zero", "/dev/ptmx", "/dev/pts" };
+    for (default_rw) |p| {
+        rules.append(allocator, .{ .path = p, .access = .read_write, .try_ = true }) catch {};
     }
 
     for (spec.read.items) |raw_p| {
@@ -98,8 +102,12 @@ pub fn applyLandlockInChild(allocator: std.mem.Allocator, spec: *const config_mo
         };
         rules.append(allocator, .{ .path = exp, .access = .read, .try_ = true }) catch {};
     }
+    const home = compat.getHome();
     for (spec.read_write.items) |raw_p| {
         const exp = expandEnvAndTilde(allocator, raw_p) catch continue;
+        if (std.mem.startsWith(u8, exp, home)) {
+            compat.mkdirp(exp) catch {};
+        }
         owned_paths.append(allocator, exp) catch {
             allocator.free(exp);
             continue;
