@@ -12,6 +12,20 @@ const qs = @import("../mesh/quic_session.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const routes_mod = @import("routes.zig");
 
+const TUNSETIFF: u32 = 0x400454ca;
+const IFF_TUN: u16 = 0x0001;
+const IFF_NO_PI: u16 = 0x1000;
+
+const TunIfreqData = extern union {
+    flags: u16,
+    padding: [24]u8,
+};
+
+const TunIfreq = extern struct {
+    name: [16]u8,
+    data: TunIfreqData,
+};
+
 pub const VpnEngine = struct {
     allocator: std.mem.Allocator,
     tun: libvine.linux.tun.TunDevice,
@@ -29,21 +43,36 @@ pub const VpnEngine = struct {
         };
     }
 
-    /// Open a real Linux TUN interface via libvine (requires CAP_NET_ADMIN).
+    // Open a real Linux TUN interface named `ifname` (requires CAP_NET_ADMIN) and configure IPv4/MTU/UP.
     pub fn initLive(allocator: std.mem.Allocator, ifname: []const u8, local_ipv4: [4]u8) !VpnEngine {
-        var tun = try libvine.linux.tun.TunDevice.open();
-        var name_buf: [16]u8 = @splat(0);
-        const n = @min(ifname.len, 15);
-        @memcpy(name_buf[0..n], ifname[0..n]);
+        const open_rc = linux.open("/dev/net/tun", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+        const fd: i32 = switch (linux.errno(open_rc)) {
+            .SUCCESS => @intCast(open_rc),
+            .NOENT => return error.TunUnavailable,
+            .ACCES, .PERM => return error.PermissionDenied,
+            else => return error.TunOpenFailed,
+        };
+        errdefer _ = linux.close(fd);
 
+        var ifr: TunIfreq = std.mem.zeroes(TunIfreq);
+        const n = @min(ifname.len, 15);
+        @memcpy(ifr.name[0..n], ifname[0..n]);
+        ifr.data = .{ .flags = IFF_TUN | IFF_NO_PI };
+        const ioctl_rc = linux.ioctl(fd, TUNSETIFF, @intFromPtr(&ifr));
+        if (@as(isize, @bitCast(ioctl_rc)) < 0) return error.TunSetIffFailed;
+
+        var tun = libvine.linux.tun.TunDevice{
+            .fd = fd,
+            .ifname = ifr.name,
+            .live = true,
+        };
         tun.applyConfig(.{
-            .ifname = name_buf,
+            .ifname = ifr.name,
             .local_address = libvine.core.types.VineAddress.init(local_ipv4),
             .prefix_len = 16,
             .mtu = 1400,
         });
 
-        // Set non-blocking for event-loop polling.
         const cur = linux.fcntl(tun.fd, posix.F.GETFL, @as(usize, 0));
         if (linux.errno(cur) == .SUCCESS) {
             _ = linux.fcntl(tun.fd, posix.F.SETFL, cur | 0o4000);
@@ -55,6 +84,10 @@ pub const VpnEngine = struct {
             .routes = routes_mod.RouteTable.init(allocator),
             .active = true,
         };
+    }
+
+    pub fn ifnameSlice(self: *const VpnEngine) []const u8 {
+        return std.mem.sliceTo(&self.tun.ifname, 0);
     }
 
     pub fn deinit(self: *VpnEngine) void {
