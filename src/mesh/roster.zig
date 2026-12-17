@@ -547,7 +547,7 @@ pub const Roster = struct {
                     .role = att.role,
                     .status = if (att.action == .revoke) .revoked else .trusted,
                     .last_seq = att.seq,
-                    .overlay_ipv4 = try self.allocator.dupe(u8, att.overlay_ipv4),
+                    .overlay_ipv4 = try normalizeOverlayIpv4(self.allocator, att.overlay_ipv4),
                     .overlay_ipv6 = try self.allocator.dupe(u8, att.overlay_ipv6),
                     .exit_node = att.exit_node,
                 });
@@ -577,7 +577,7 @@ pub const Roster = struct {
                 p.role = att.role;
                 if (att.overlay_ipv4.len > 0) {
                     self.allocator.free(p.overlay_ipv4);
-                    p.overlay_ipv4 = try self.allocator.dupe(u8, att.overlay_ipv4);
+                    p.overlay_ipv4 = try normalizeOverlayIpv4(self.allocator, att.overlay_ipv4);
                 }
                 if (att.overlay_ipv6.len > 0) {
                     self.allocator.free(p.overlay_ipv6);
@@ -599,6 +599,13 @@ pub const Roster = struct {
         }
     }
 };
+
+fn normalizeOverlayIpv4(allocator: std.mem.Allocator, ip: []const u8) ![]u8 {
+    if (std.mem.startsWith(u8, ip, "100.96.")) {
+        return std.fmt.allocPrint(allocator, "100.100.{s}", .{ip["100.96.".len..]});
+    }
+    return allocator.dupe(u8, ip);
+}
 
 fn getJsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;

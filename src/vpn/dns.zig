@@ -158,20 +158,20 @@ test "Slice 4: MagicDNS resolves <peer>.knot, <tag>.knot, and NXDOMAIN for revok
         .subject_did = id_b.did,
         .subject_name = "core",
         .tags = &.{"dev"},
-        .overlay_ipv4 = "100.96.42.7",
+        .overlay_ipv4 = "100.100.42.7",
     });
     a1.deinit(allocator);
 
     var qbuf: [128]u8 = undefined;
     var rbuf: [512]u8 = undefined;
 
-    // 1. Resolve core.knot -> 100.96.42.7
+    // 1. Resolve core.knot -> 100.100.42.7
     const qlen = buildTestQuery("core.knot", QTYPE_A, &qbuf);
     const resp = try buildDnsResponse(allocator, qbuf[0..qlen], "knot", &roster, &rbuf);
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, resp[6..8], .big));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 100, 96, 42, 7 }, resp[resp.len - 4 ..]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 100, 100, 42, 7 }, resp[resp.len - 4 ..]);
 
-    // 2. Resolve dev.knot (tag query) -> 100.96.42.7
+    // 2. Resolve dev.knot (tag query) -> 100.100.42.7
     const qlen2 = buildTestQuery("dev.knot", QTYPE_A, &qbuf);
     const resp2 = try buildDnsResponse(allocator, qbuf[0..qlen2], "knot", &roster, &rbuf);
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, resp2[6..8], .big));

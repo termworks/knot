@@ -44,7 +44,7 @@ pub const VpnEngine = struct {
     }
 
     // Open a real Linux TUN interface named `ifname` (requires CAP_NET_ADMIN) and configure IPv4/MTU/UP.
-    pub fn initLive(allocator: std.mem.Allocator, ifname: []const u8, local_ipv4: [4]u8) !VpnEngine {
+    pub fn initLive(allocator: std.mem.Allocator, ifname: []const u8, local_ipv4: [4]u8, prefix_len: u8) !VpnEngine {
         const open_rc = linux.open("/dev/net/tun", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
         const fd: i32 = switch (linux.errno(open_rc)) {
             .SUCCESS => @intCast(open_rc),
@@ -69,7 +69,7 @@ pub const VpnEngine = struct {
         tun.applyConfig(.{
             .ifname = ifr.name,
             .local_address = libvine.core.types.VineAddress.init(local_ipv4),
-            .prefix_len = 16,
+            .prefix_len = prefix_len,
             .mtu = 1400,
         });
 
@@ -198,7 +198,7 @@ test "Slice 4: libvine TUN <-> RFC 9221 QUIC DATAGRAM 0x01 two-node loopback" {
         .subject_did = id_b.did,
         .subject_name = "core",
         .role = .admin,
-        .overlay_ipv4 = "100.96.2.2",
+        .overlay_ipv4 = "100.100.2.2",
     });
     att_b.deinit(allocator);
     var att_a = try roster_a.issue(&id_a, .{
@@ -206,7 +206,7 @@ test "Slice 4: libvine TUN <-> RFC 9221 QUIC DATAGRAM 0x01 two-node loopback" {
         .subject_did = id_a.did,
         .subject_name = "tron",
         .role = .admin,
-        .overlay_ipv4 = "100.96.1.1",
+        .overlay_ipv4 = "100.100.1.1",
     });
     att_a.deinit(allocator);
 
@@ -269,7 +269,7 @@ test "Slice 4: libvine TUN <-> RFC 9221 QUIC DATAGRAM 0x01 two-node loopback" {
     _ = try mgr_a.dial(addr_b, null, 2000);
 
     var pkt_buf: [128]u8 = undefined;
-    const ip_pkt = buildTestIpv4Packet(.{ 100, 96, 1, 1 }, .{ 100, 96, 2, 2 }, "ping-over-libvine", &pkt_buf);
+    const ip_pkt = buildTestIpv4Packet(.{ 100, 100, 1, 1 }, .{ 100, 100, 2, 2 }, "ping-over-libvine", &pkt_buf);
     const sent = try vpn_a.routeOutboundPacket(&mgr_a, ip_pkt);
     try std.testing.expect(sent);
 

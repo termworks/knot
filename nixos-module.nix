@@ -18,6 +18,7 @@ let
 
     knot.vpn.enable = ${if cfg.vpn.enable then "true" else "false"}
     knot.vpn.interface = ${luaStr cfg.vpn.interface}
+    knot.vpn.cidr = ${luaStr cfg.vpn.cidr}
     knot.vpn.dns = { enable = ${if cfg.vpn.dns.enable then "true" else "false"}, domain = ${luaStr cfg.vpn.dns.domain}, port = ${toString cfg.vpn.dns.port} }
     knot.vpn.exit_node = ${if cfg.vpn.exitNode then "true" else "false"}
     knot.vpn.subnets = ${luaList cfg.vpn.subnets}
@@ -89,6 +90,12 @@ in
         description = "TUN interface name.";
       };
 
+      cidr = lib.mkOption {
+        type = lib.types.str;
+        default = "100.100.0.0/16";
+        description = "Split-tunnel overlay IPv4 CIDR for knot0.";
+      };
+
       dns = {
         enable = lib.mkOption {
           type = lib.types.bool;
@@ -150,7 +157,7 @@ in
       wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/knot daemon --system --config /etc/knot/init.lua"
+        ExecStart = "${cfg.package}/bin/knot daemon --system --config /etc/knot/init.lua --cidr ${cfg.vpn.cidr}"
           + lib.optionalString (cfg.role == "relay") " --relay"
           + lib.optionalString cfg.vpn.dns.enable " --dns --dns-port ${toString cfg.vpn.dns.port}";
         Restart = "on-failure";
