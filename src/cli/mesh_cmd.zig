@@ -1,8 +1,11 @@
 const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
 const compat = @import("../core/compat.zig");
 const paths_mod = @import("../core/paths.zig");
 const cli = @import("../core/cli.zig");
 const ui = @import("../core/ui.zig");
+const qr = @import("../core/qr.zig");
 const config_mod = @import("../core/lua/config.zig");
 const lua_runtime = @import("../core/lua/runtime.zig");
 const identity_mod = @import("../mesh/identity.zig");
@@ -12,6 +15,28 @@ const wire = @import("../mesh/wire.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const client = @import("client.zig");
 const daemon_cmd = @import("daemon_cmd.zig");
+const top_cmd = @import("top_cmd.zig");
+
+var g_ping_stop = std.atomic.Value(bool).init(false);
+
+fn handlePingSig(_: linux.SIG) callconv(.c) void {
+    g_ping_stop.store(true, .release);
+}
+
+fn detectDaemonPublicAddr(allocator: std.mem.Allocator, sock: []const u8) ?[]u8 {
+    const resp = client.callDaemon(allocator, sock, "{\"call\":\"status\"}") catch return null;
+    defer allocator.free(resp);
+    const j = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch return null;
+    defer j.deinit();
+    if (j.value != .object) return null;
+    const res = j.value.object.get("result") orelse return null;
+    if (res != .array or res.array.items.len == 0 or res.array.items[0] != .object) return null;
+    const obj = res.array.items[0].object;
+    if (getStr(obj, "srflx")) |srflx| {
+        if (srflx.len > 0) return allocator.dupe(u8, srflx) catch null;
+    }
+    return null;
+}
 
 pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var parsed = try cli.parse(allocator, args, &.{ "config", "name", "tags", "allow", "role", "ttl", "addr", "for", "expires", "lease" });
@@ -31,14 +56,23 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
     const ttl_sec = try invite_mod.parseTtlSec(ttl_label);
     const lease_label = parsed.getValue("for") orelse parsed.getValue("expires") orelse parsed.getValue("lease");
     const peer_ttl_sec: i64 = if (lease_label) |ll| try invite_mod.parseTtlSec(ll) else 0;
+
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    var auto_addr: ?[]u8 = null;
+    defer if (auto_addr) |a| allocator.free(a);
     const addr = parsed.getValue("addr") orelse blk: {
+        if (detectDaemonPublicAddr(allocator, sock)) |pub_ep| {
+            auto_addr = pub_ep;
+            break :blk pub_ep;
+        }
         if (rt.config.relays.items.len > 0) break :blk rt.config.relays.items[0];
         const hp = try wire.parseHostPort(rt.config.listen, 7443);
         const host = if (std.mem.eql(u8, hp.host, "0.0.0.0")) "127.0.0.1" else hp.host;
-        break :blk try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, hp.port });
+        const built = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, hp.port });
+        auto_addr = built;
+        break :blk built;
     };
-    const addr_owned = parsed.getValue("addr") == null and rt.config.relays.items.len == 0;
-    defer if (addr_owned) allocator.free(addr);
 
     var tags = try splitCsv(allocator, parsed.getValue("tags"));
     defer freeSliceList(allocator, &tags);
@@ -86,13 +120,23 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         return;
     }
 
+    if (parsed.hasFlag("copy") or parsed.hasFlag("c")) {
+        if (compat.copyToClipboard(uri)) {
+            if (!parsed.hasFlag("raw") and !parsed.hasFlag("json")) {
+                ui.printOk(allocator, "copied invite URI to clipboard", .{});
+            }
+        } else {
+            ui.printWarn(allocator, "clipboard tool not found (install wl-copy or xclip)", .{});
+        }
+    }
+
     if (parsed.hasFlag("raw") or !ui.Style.isStdoutTty()) {
         compat.printStdout(allocator, "{s}\n", .{uri});
         return;
     }
 
     const st = ui.Style.init();
-    ui.printHeadingBadge(allocator, "knot invite", role.asStr(), ui.Style.roleKind(role.asStr()), "signed one-time token");
+    ui.printHeadingBadge(allocator, "knot invite", role.asStr(), ui.Style.roleKind(role.asStr()), "signed PQ one-time token");
     ui.printRule(allocator, 68);
     if (invite_name.len > 0) ui.printFactColored(allocator, "name", .accent, invite_name);
     ui.printFactColored(allocator, "address", .info, addr);
@@ -112,6 +156,19 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         defer allocator.free(joined);
         ui.printFactColored(allocator, "allow", .ok, joined);
     }
+    if (parsed.hasFlag("qr")) {
+        compat.writeStdout("\n");
+        if (qr.encode(allocator, uri)) |mat_v| {
+            var mat = mat_v;
+            defer mat.deinit();
+            if (mat.renderHalfBlocks(allocator, 2)) |qr_txt| {
+                defer allocator.free(qr_txt);
+                compat.writeStdout(qr_txt);
+            } else |_| {}
+        } else |_| {
+            ui.printWarn(allocator, "invite URI too large for QR code", .{});
+        }
+    }
     compat.printStdout(allocator, "\n  {s}{s}{s}{s}\n\n", .{ st.ok(), st.bold(), uri, st.reset() });
     if (peer_ttl_sec > 0) {
         ui.printHint(allocator, "zero-trace guest join: knot join '{s}' --ephemeral", .{uri});
@@ -120,19 +177,44 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         ui.printHint(allocator, "run on the new machine: knot join '{s}'", .{uri});
         ui.printHint(allocator, "zero-trace guest join:  knot join '{s}' --ephemeral", .{uri});
     }
-    ui.printHint(allocator, "tip: pipe directly or pass --raw for just the URI", .{});
+    ui.printHint(allocator, "tip: pass --copy (-c), --qr, or --raw for scripts", .{});
 }
 
 pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var parsed = try cli.parse(allocator, args, &.{ "config", "timeout", "listen", "cidr", "dns-port" });
     defer parsed.deinit();
 
-    if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot join <knot://...> [--ephemeral]", .{});
-        ui.printHintStderr(allocator, "run `knot join -h` for options and examples", .{});
+    var owned_uri: ?[]u8 = null;
+    defer if (owned_uri) |u| allocator.free(u);
+
+    const uri = if (parsed.positionals.items.len > 0)
+        parsed.positionals.items[0]
+    else blk: {
+        // Read invite URI from piped stdin or clipboard when omitted.
+        const stdin_tty = (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null;
+        if (!stdin_tty) {
+            if (compat.readAllFd(allocator, posix.STDIN_FILENO, 16 * 1024)) |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n'\"");
+                if (std.mem.startsWith(u8, trimmed, "knot://")) {
+                    owned_uri = raw;
+                    break :blk trimmed;
+                }
+                allocator.free(raw);
+            } else |_| {}
+        }
+        if (compat.readFromClipboard(allocator)) |clip| {
+            const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
+            if (std.mem.startsWith(u8, trimmed, "knot://")) {
+                owned_uri = clip;
+                ui.printInfo(allocator, "read invite URI from clipboard", .{});
+                break :blk trimmed;
+            }
+            allocator.free(clip);
+        }
+        ui.printErr(allocator, "usage: knot join [knot://...] [--ephemeral]", .{});
+        ui.printHintStderr(allocator, "pass a URI, pipe it via stdin, or copy it to clipboard first", .{});
         std.process.exit(2);
-    }
-    const uri = parsed.positionals.items[0];
+    };
     var tok = try invite_mod.InviteToken.fromUri(allocator, uri);
     defer tok.deinit(allocator);
     if (!tok.verify(allocator)) {
@@ -230,9 +312,17 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
     var parsed = try cli.parse(allocator, args, &.{"config"});
     defer parsed.deinit();
 
+    if (parsed.hasFlag("watch") or parsed.hasFlag("w")) {
+        return top_cmd.handleTop(allocator, args);
+    }
+    if (parsed.positionals.items.len > 0) {
+        return showPeerDetail(allocator, parsed.positionals.items[0], parsed.hasFlag("system"), parsed.hasFlag("json"));
+    }
+
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
     const show_all = parsed.hasFlag("all");
+    const wide = parsed.hasFlag("wide") or parsed.hasFlag("W");
     const st = ui.Style.init();
 
     const sock = try p.socketFile();
@@ -264,7 +354,7 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                         "knot peers",
                         std.fmt.bufPrint(&cbuf, "{d} live", .{visible_count}) catch "live",
                         .ok,
-                        "live mesh roster",
+                        if (wide) "live mesh roster (wide)" else "live mesh roster",
                     );
                     compat.writeStdout("\n");
                     if (visible_count == 0) {
@@ -277,25 +367,29 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                         for (owned.items) |c| allocator.free(c);
                         owned.deinit(allocator);
                     }
-                    var row_buf = try allocator.alloc([6][]const u8, visible_count);
-                    defer allocator.free(row_buf);
+                    var row_buf_std: [][6][]const u8 = if (!wide) try allocator.alloc([6][]const u8, visible_count) else &.{};
+                    defer if (!wide) allocator.free(row_buf_std);
+                    var row_buf_wide: [][10][]const u8 = if (wide) try allocator.alloc([10][]const u8, visible_count) else &.{};
+                    defer if (wide) allocator.free(row_buf_wide);
                     var row_slices: std.ArrayList([]const []const u8) = .empty;
                     defer row_slices.deinit(allocator);
 
                     var idx: usize = 0;
                     const now_sec = compat.nowSec();
+                    const now_ms = compat.nowMs();
                     for (items) |item| {
                         if (item != .object) continue;
-                        const status = getStr(item.object, "status") orelse "trusted";
-                        const expired = if (item.object.get("expired")) |ev| (ev == .bool and ev.bool) else false;
-                        const expires_at: i64 = if (item.object.get("expires_at")) |xv| (if (xv == .integer) xv.integer else 0) else 0;
+                        const obj = item.object;
+                        const status = getStr(obj, "status") orelse "trusted";
+                        const expired = if (obj.get("expired")) |ev| (ev == .bool and ev.bool) else false;
+                        const expires_at: i64 = if (obj.get("expires_at")) |xv| (if (xv == .integer) xv.integer else 0) else 0;
                         if (!show_all and (!std.mem.eql(u8, status, "trusted") or expired)) continue;
-                        const name = getStr(item.object, "name") orelse "?";
-                        const role = getStr(item.object, "role") orelse "peer";
-                        const ip4 = getStr(item.object, "overlay_ipv4") orelse "-";
-                        const path = getStr(item.object, "path") orelse "offline";
+                        const name = getStr(obj, "name") orelse "?";
+                        const role = getStr(obj, "role") orelse "peer";
+                        const ip4 = getStr(obj, "overlay_ipv4") orelse "-";
+                        const path = getStr(obj, "path") orelse "offline";
                         const rtt_ms: u64 = blk: {
-                            if (item.object.get("rtt_ms")) |rv| if (rv == .integer and rv.integer >= 0) break :blk @intCast(rv.integer);
+                            if (obj.get("rtt_ms")) |rv| if (rv == .integer and rv.integer >= 0) break :blk @intCast(rv.integer);
                             break :blk 0;
                         };
 
@@ -309,7 +403,7 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                         try owned.append(allocator, ip_c);
 
                         const is_self = blk: {
-                            if (item.object.get("is_self")) |sv| if (sv == .bool) break :blk sv.bool;
+                            if (obj.get("is_self")) |sv| if (sv == .bool) break :blk sv.bool;
                             break :blk false;
                         };
                         const path_dot = if (is_self or std.mem.eql(u8, path, "direct")) "●" else if (std.mem.eql(u8, path, "offline")) "○" else "◐";
@@ -325,11 +419,41 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                             try std.fmt.allocPrint(allocator, "{s}{d}ms{s}", .{ st.latencyFg(rtt_ms), rtt_ms, st.reset() });
                         try owned.append(allocator, rtt_c);
 
-                        row_buf[idx] = .{ name_c, role_c, state_c, ip_c, path_c, rtt_c };
-                        try row_slices.append(allocator, &row_buf[idx]);
+                        if (wide) {
+                            const ep = getStr(obj, "endpoint") orelse "";
+                            const ep_c = try ui.paint(allocator, st, st.mute(), if (ep.len > 0) ep else "—");
+                            try owned.append(allocator, ep_c);
+
+                            const tags_s = try joinJsonStrArray(allocator, obj.get("tags"));
+                            defer allocator.free(tags_s);
+                            const tags_c = try ui.paint(allocator, st, st.pink(), if (tags_s.len > 0) tags_s else "—");
+                            try owned.append(allocator, tags_c);
+
+                            const conn_ms: i64 = if (obj.get("connected_at_ms")) |cv| (if (cv == .integer) cv.integer else 0) else 0;
+                            const up_c = if (conn_ms > 0 and now_ms >= conn_ms) blk: {
+                                var ubuf: [32]u8 = undefined;
+                                break :blk try ui.paint(allocator, st, st.mute(), ui.formatDuration(&ubuf, @divTrunc(now_ms - conn_ms, 1000)));
+                            } else try ui.paint(allocator, st, st.mute(), "—");
+                            try owned.append(allocator, up_c);
+
+                            const pin = getStr(obj, "pq_pin") orelse "";
+                            const short_pin = if (pin.len > 12) pin[0..12] else if (pin.len > 0) pin else "—";
+                            const pin_c = try ui.paint(allocator, st, st.accent(), short_pin);
+                            try owned.append(allocator, pin_c);
+
+                            row_buf_wide[idx] = .{ name_c, role_c, state_c, ip_c, path_c, rtt_c, ep_c, tags_c, up_c, pin_c };
+                            try row_slices.append(allocator, &row_buf_wide[idx]);
+                        } else {
+                            row_buf_std[idx] = .{ name_c, role_c, state_c, ip_c, path_c, rtt_c };
+                            try row_slices.append(allocator, &row_buf_std[idx]);
+                        }
                         idx += 1;
                     }
-                    ui.printTable(allocator, &.{ "NODE", "ROLE", "STATE", "OVERLAY", "PATH", "RTT" }, row_slices.items);
+                    if (wide) {
+                        ui.printTable(allocator, &.{ "NODE", "ROLE", "STATE", "OVERLAY", "PATH", "RTT", "ENDPOINT", "TAGS", "UPTIME", "PQ PIN" }, row_slices.items);
+                    } else {
+                        ui.printTable(allocator, &.{ "NODE", "ROLE", "STATE", "OVERLAY", "PATH", "RTT" }, row_slices.items);
+                    }
                     return;
                 }
             }
@@ -413,11 +537,25 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer parsed.deinit();
 
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot revoke <peer|did>", .{});
+        ui.printErr(allocator, "usage: knot revoke <peer|did> [--yes]", .{});
         ui.printHintStderr(allocator, "run `knot peers` to see peer names and DIDs", .{});
         std.process.exit(2);
     }
     const target = parsed.positionals.items[0];
+    const skip_confirm = parsed.hasFlag("yes") or parsed.hasFlag("y");
+    if (!skip_confirm and ui.Style.isStdoutTty() and (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null) {
+        const st_c = ui.Style.init();
+        compat.printStdout(allocator, "  {s}!{s} permanently revoke {s}{s}{s} across the entire mesh? [y/N] ", .{
+            st_c.warn(), st_c.reset(), st_c.bad(), target, st_c.reset(),
+        });
+        var ans: [16]u8 = undefined;
+        const n = compat.readSomeFd(posix.STDIN_FILENO, &ans) catch 0;
+        const reply = std.mem.trim(u8, ans[0..n], " \t\r\n");
+        if (reply.len == 0 or (reply[0] != 'y' and reply[0] != 'Y')) {
+            ui.printHint(allocator, "cancelled (pass --yes to skip confirmation)", .{});
+            return;
+        }
+    }
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
 
@@ -563,12 +701,197 @@ pub fn handleAcl(allocator: std.mem.Allocator, args: []const []const u8) !void {
     std.process.exit(2);
 }
 
+pub fn handlePing(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    return runCheckOrPing(allocator, args, true);
+}
+
 pub fn handleCheck(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "timeout" });
+    return runCheckOrPing(allocator, args, false);
+}
+
+fn runCheckOrPing(allocator: std.mem.Allocator, args: []const []const u8, is_ping_cmd: bool) !void {
+    var parsed = try cli.parse(allocator, args, &.{ "config", "timeout", "c", "count" });
     defer parsed.deinit();
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    const st = ui.Style.init();
+
+    const target_q = if (parsed.positionals.items.len > 0) parsed.positionals.items[0] else null;
+    const count_opt: ?usize = blk: {
+        if (parsed.getValue("c") orelse parsed.getValue("count")) |cv| {
+            break :blk try std.fmt.parseInt(usize, cv, 10);
+        }
+        break :blk null;
+    };
+
+    // Continuous daemon-routed ping when invoked as `knot ping <peer>` (or `-c N`).
+    if (target_q != null and (is_ping_cmd or count_opt != null)) {
+        const peer_q = target_q.?;
+        const max_count = count_opt orelse 0;
+        g_ping_stop.store(false, .release);
+        var sa: linux.Sigaction = .{
+            .handler = .{ .handler = handlePingSig },
+            .mask = linux.sigemptyset(),
+            .flags = 0,
+        };
+        _ = linux.sigaction(linux.SIG.INT, &sa, null);
+        _ = linux.sigaction(linux.SIG.TERM, &sa, null);
+
+        ui.printHeadingBadge(allocator, "knot ping", peer_q, .accent, "PQ QUIC latency probe");
+        ui.printRule(allocator, 64);
+
+        var sent: usize = 0;
+        var ok_n: usize = 0;
+        var min_rtt: u64 = std.math.maxInt(u64);
+        var max_rtt: u64 = 0;
+        var sum_rtt: u64 = 0;
+
+        while (!g_ping_stop.load(.acquire)) {
+            if (max_count > 0 and sent >= max_count) break;
+            sent += 1;
+
+            var req: std.ArrayList(u8) = .empty;
+            defer req.deinit(allocator);
+            try req.appendSlice(allocator, "{\"call\":\"ping\",\"arg\":");
+            try wire.jsonEscapeAppend(allocator, &req, peer_q);
+            try req.append(allocator, '}');
+
+            if (client.callDaemon(allocator, sock, req.items)) |resp| {
+                defer allocator.free(resp);
+                if (client.daemonReplyError(allocator, resp)) |e| {
+                    defer allocator.free(e);
+                    compat.printStderr(allocator, "  {s}✗{s} seq={d:<3}  {s}{s}{s}\n", .{
+                        st.bad(), st.reset(), sent, st.bad(), e, st.reset(),
+                    });
+                } else {
+                    const j = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch null;
+                    defer if (j) |jv| jv.deinit();
+                    var path_s: []const u8 = "direct";
+                    var ep_s: []const u8 = "";
+                    var rtt: u64 = 0;
+                    if (j) |jv| {
+                        if (jv.value == .object) if (jv.value.object.get("result")) |rv| if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .object) {
+                            const obj = rv.array.items[0].object;
+                            path_s = getStr(obj, "path") orelse "direct";
+                            ep_s = getStr(obj, "endpoint") orelse "";
+                            if (obj.get("rtt_ms")) |tv| if (tv == .integer and tv.integer >= 0) {
+                                rtt = @intCast(tv.integer);
+                            };
+                        };
+                    }
+                    ok_n += 1;
+                    if (rtt < min_rtt) min_rtt = rtt;
+                    if (rtt > max_rtt) max_rtt = rtt;
+                    sum_rtt += rtt;
+                    compat.printStdout(allocator, "  {s}●{s} seq={d:<3}  {s}{s:<7}{s}  {s}{d:>4}ms{s}  {s}{s}{s}\n", .{
+                        st.ok(),                              st.reset(), sent,
+                        st.kindFg(ui.Style.pathKind(path_s)), path_s,     st.reset(),
+                        st.latencyFg(rtt),                    rtt,        st.reset(),
+                        st.mute(),                            ep_s,       st.reset(),
+                    });
+                }
+            } else |_| {
+                ui.printErr(allocator, "knot daemon is not running (required for NAT-traversed ping)", .{});
+                std.process.exit(1);
+            }
+            if (max_count > 0 and sent >= max_count) break;
+            var waited: usize = 0;
+            while (waited < 1000 and !g_ping_stop.load(.acquire)) : (waited += 50) {
+                compat.sleepMs(50);
+            }
+        }
+        compat.writeStdout("\n");
+        if (ok_n > 0) {
+            ui.printOk(allocator, "{s}: {d}/{d} ok · min/avg/max = {d}/{d}/{d}ms", .{
+                peer_q, ok_n, sent, min_rtt, sum_rtt / ok_n, max_rtt,
+            });
+        } else {
+            ui.printErr(allocator, "{s}: 0/{d} replies received", .{ peer_q, sent });
+            std.process.exit(1);
+        }
+        return;
+    }
+
+    // One-shot fleet reachability probe (daemon-first so it traverses NATs!).
+    if (client.callDaemon(allocator, sock, "{\"call\":\"peers\"}")) |peers_resp| {
+        defer allocator.free(peers_resp);
+        const j = try std.json.parseFromSlice(std.json.Value, allocator, peers_resp, .{});
+        defer j.deinit();
+        if (j.value == .object) if (j.value.object.get("result")) |rv| if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .array) {
+            ui.printHeadingBadge(allocator, "knot check", "PQ QUIC", .accent, "peer reachability probe");
+            ui.printRule(allocator, 64);
+
+            var checked: usize = 0;
+            var failures: usize = 0;
+            for (rv.array.items[0].array.items) |item| {
+                if (item != .object) continue;
+                const obj = item.object;
+                if (obj.get("is_self")) |sv| if (sv == .bool and sv.bool) continue;
+                const status = getStr(obj, "status") orelse "trusted";
+                const expired = if (obj.get("expired")) |ev| (ev == .bool and ev.bool) else false;
+                if (!std.mem.eql(u8, status, "trusted") or expired) continue;
+                const name = getStr(obj, "name") orelse continue;
+                if (target_q) |q| {
+                    if (!std.mem.eql(u8, name, q)) continue;
+                }
+                checked += 1;
+
+                var req: std.ArrayList(u8) = .empty;
+                defer req.deinit(allocator);
+                try req.appendSlice(allocator, "{\"call\":\"ping\",\"arg\":");
+                try wire.jsonEscapeAppend(allocator, &req, name);
+                try req.append(allocator, '}');
+                if (client.callDaemon(allocator, sock, req.items)) |presp| {
+                    defer allocator.free(presp);
+                    if (client.daemonReplyError(allocator, presp)) |e| {
+                        defer allocator.free(e);
+                        failures += 1;
+                        compat.printStderr(allocator, "  {s}✗{s} {s}{s:<14}{s} {s}unreachable{s}  {s}({s}){s}\n", .{
+                            st.bad(), st.reset(), st.bold(), name, st.reset(),
+                            st.bad(), st.reset(), st.mute(), e,    st.reset(),
+                        });
+                    } else {
+                        const pj = std.json.parseFromSlice(std.json.Value, allocator, presp, .{}) catch null;
+                        defer if (pj) |pv| pv.deinit();
+                        var rtt: u64 = 0;
+                        var path_s: []const u8 = "direct";
+                        var ep_s: []const u8 = "";
+                        if (pj) |pv| if (pv.value == .object) if (pv.value.object.get("result")) |prv| if (prv == .array and prv.array.items.len > 0 and prv.array.items[0] == .object) {
+                            const po = prv.array.items[0].object;
+                            path_s = getStr(po, "path") orelse "direct";
+                            ep_s = getStr(po, "endpoint") orelse "";
+                            if (po.get("rtt_ms")) |tv| if (tv == .integer and tv.integer >= 0) {
+                                rtt = @intCast(tv.integer);
+                            };
+                        };
+                        compat.printStdout(allocator, "  {s}●{s} {s}{s:<14}{s} {s}{d:>4}ms{s}  {s}{s:<7}{s}  {s}{s}{s}\n", .{
+                            st.ok(),           st.reset(), st.bold(),  name,                                 st.reset(),
+                            st.latencyFg(rtt), rtt,        st.reset(), st.kindFg(ui.Style.pathKind(path_s)), path_s,
+                            st.reset(),        st.mute(),  ep_s,       st.reset(),
+                        });
+                    }
+                } else |_| {
+                    failures += 1;
+                }
+            }
+            if (checked == 0) {
+                ui.printHint(allocator, "no active peers found in roster", .{});
+                return;
+            }
+            compat.writeStdout("\n");
+            if (failures == 0) {
+                ui.printOk(allocator, "{d}/{d} peers reachable", .{ checked, checked });
+            } else {
+                ui.printErr(allocator, "{d}/{d} peers reachable ({d} failed)", .{ checked - failures, checked, failures });
+                std.process.exit(1);
+            }
+            return;
+        };
+    } else |_| {}
+
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
@@ -584,9 +907,7 @@ pub fn handleCheck(allocator: std.mem.Allocator, args: []const []const u8) !void
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
 
-    const target_q = if (parsed.positionals.items.len > 0) parsed.positionals.items[0] else null;
-    const st = ui.Style.init();
-    ui.printHeadingBadge(allocator, "knot check", "QUIC", .accent, "peer reachability probe");
+    ui.printHeadingBadge(allocator, "knot check", "QUIC", .accent, "peer reachability probe (offline)");
     ui.printRule(allocator, 64);
 
     var checked: usize = 0;
@@ -629,6 +950,112 @@ pub fn handleCheck(allocator: std.mem.Allocator, args: []const []const u8) !void
         ui.printErr(allocator, "{d}/{d} peers reachable ({d} failed)", .{ checked - failures, checked, failures });
         std.process.exit(1);
     }
+}
+
+fn showPeerDetail(allocator: std.mem.Allocator, query: []const u8, is_system: bool, as_json: bool) !void {
+    var p = try paths_mod.Paths.resolve(allocator, is_system);
+    defer p.deinit();
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    const st = ui.Style.init();
+
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    try req.appendSlice(allocator, "{\"call\":\"peer\",\"arg\":");
+    try wire.jsonEscapeAppend(allocator, &req, query);
+    try req.append(allocator, '}');
+
+    if (client.callDaemon(allocator, sock, req.items)) |resp| {
+        defer allocator.free(resp);
+        if (as_json) {
+            compat.printStdout(allocator, "{s}\n", .{resp});
+            return;
+        }
+        const j = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer j.deinit();
+        if (j.value == .object) if (j.value.object.get("result")) |rv| if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .object) {
+            const obj = rv.array.items[0].object;
+            const name = getStr(obj, "name") orelse query;
+            const role = getStr(obj, "role") orelse "peer";
+            const status = getStr(obj, "status") orelse "trusted";
+            const expired = if (obj.get("expired")) |ev| (ev == .bool and ev.bool) else false;
+            const expires_at: i64 = if (obj.get("expires_at")) |xv| (if (xv == .integer) xv.integer else 0) else 0;
+            const path = getStr(obj, "path") orelse "offline";
+            const rtt: u64 = if (obj.get("rtt_ms")) |tv| (if (tv == .integer and tv.integer >= 0) @intCast(tv.integer) else 0) else 0;
+            const conn_ms: i64 = if (obj.get("connected_at_ms")) |cv| (if (cv == .integer) cv.integer else 0) else 0;
+
+            ui.printHeadingBadge(allocator, name, role, ui.Style.roleKind(role), "peer details");
+            ui.printRule(allocator, 64);
+            const state_c = try formatPeerState(allocator, st, status, expires_at, expired, compat.nowSec());
+            defer allocator.free(state_c);
+            ui.printFact(allocator, "state", state_c);
+            if (getStr(obj, "did")) |v| ui.printFactColored(allocator, "did", .accent, v);
+            if (getStr(obj, "pq_pin")) |v| if (v.len > 0) ui.printFactColored(allocator, "pq pin", .pink, v);
+            if (getStr(obj, "overlay_ipv4")) |v| ui.printFactColored(allocator, "overlay v4", .info, v);
+            if (getStr(obj, "overlay_ipv6")) |v| if (v.len > 0) ui.printFactColored(allocator, "overlay v6", .info, v);
+            if (getStr(obj, "endpoint")) |v| if (v.len > 0) ui.printFactColored(allocator, "endpoint", .mute, v);
+
+            var pbuf: [64]u8 = undefined;
+            const path_str = if (std.mem.eql(u8, path, "offline") or std.mem.eql(u8, path, "self"))
+                path
+            else
+                std.fmt.bufPrint(&pbuf, "{s} ({d}ms)", .{ path, rtt }) catch path;
+            ui.printFactColored(allocator, "path", ui.Style.pathKind(path), path_str);
+
+            if (conn_ms > 0) {
+                var ubuf: [32]u8 = undefined;
+                ui.printFactColored(allocator, "uptime", .ok, ui.formatDuration(&ubuf, @divTrunc(compat.nowMs() - conn_ms, 1000)));
+            }
+            const tags_s = try joinJsonStrArray(allocator, obj.get("tags"));
+            defer allocator.free(tags_s);
+            if (tags_s.len > 0) ui.printFactColored(allocator, "tags", .pink, tags_s);
+            const allow_s = try joinJsonStrArray(allocator, obj.get("allow"));
+            defer allocator.free(allow_s);
+            if (allow_s.len > 0) ui.printFactColored(allocator, "allow", .ok, allow_s);
+            const sub_s = try joinJsonStrArray(allocator, obj.get("subnets"));
+            defer allocator.free(sub_s);
+            if (sub_s.len > 0) ui.printFactColored(allocator, "subnets", .warn, sub_s);
+            return;
+        };
+    } else |_| {}
+
+    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+    defer id.deinit();
+    const rp = try p.rosterLockFile();
+    defer allocator.free(rp);
+    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
+    defer roster.deinit();
+    const peer = roster.findPeer(query) orelse {
+        ui.printErr(allocator, "peer not found: {s}", .{query});
+        if (roster.suggestPeer(query)) |sug| {
+            ui.printHintStderr(allocator, "did you mean `{s}`?", .{sug});
+        }
+        std.process.exit(1);
+    };
+    const now_sec = compat.nowSec();
+    ui.printHeadingBadge(allocator, peer.name, peer.role.asStr(), ui.Style.roleKind(peer.role.asStr()), "peer details (offline)");
+    ui.printRule(allocator, 64);
+    const state_c = try formatPeerState(allocator, st, peer.status.asStr(), peer.expires_at, peer.isExpired(now_sec), now_sec);
+    defer allocator.free(state_c);
+    ui.printFact(allocator, "state", state_c);
+    ui.printFactColored(allocator, "did", .accent, peer.did);
+    var pin_buf: [64]u8 = undefined;
+    if (peer.pqPinB64(allocator, &pin_buf)) |pin| ui.printFactColored(allocator, "pq pin", .pink, pin);
+    ui.printFactColored(allocator, "overlay v4", .info, peer.overlay_ipv4);
+    if (peer.endpoints.items.len > 0) ui.printFactColored(allocator, "endpoint", .mute, peer.endpoints.items[0]);
+}
+
+fn joinJsonStrArray(allocator: std.mem.Allocator, val: ?std.json.Value) ![]u8 {
+    const v = val orelse return allocator.dupe(u8, "");
+    if (v != .array or v.array.items.len == 0) return allocator.dupe(u8, "");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (v.array.items, 0..) |it, i| {
+        if (it != .string) continue;
+        if (i > 0) try out.appendSlice(allocator, ", ");
+        try out.appendSlice(allocator, it.string);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn formatPeerState(

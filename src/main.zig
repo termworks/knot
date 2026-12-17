@@ -15,6 +15,7 @@ pub const zlua = @import("zlua");
 pub const compat = @import("core/compat.zig");
 pub const paths = @import("core/paths.zig");
 pub const ui = @import("core/ui.zig");
+pub const qr = @import("core/qr.zig");
 pub const cli = @import("core/cli.zig");
 pub const config = @import("core/lua/config.zig");
 pub const lua_runtime = @import("core/lua/runtime.zig");
@@ -39,6 +40,7 @@ pub const ice = @import("mesh/ice.zig");
 pub const forward = @import("proxy/forward.zig");
 pub const socks5 = @import("proxy/socks5.zig");
 pub const proxy_cmd = @import("cli/proxy_cmd.zig");
+pub const top_cmd = @import("cli/top_cmd.zig");
 pub const help_cmd = @import("cli/help_cmd.zig");
 pub const vpn_routes = @import("vpn/routes.zig");
 pub const vpn_tun = @import("vpn/tun.zig");
@@ -113,8 +115,11 @@ fn dispatchCommand(allocator: std.mem.Allocator, cmd: []const u8, rest: []const 
     if (std.mem.eql(u8, cmd, "invite")) return mesh_cmd.handleInvite(allocator, rest);
     if (std.mem.eql(u8, cmd, "join")) return mesh_cmd.handleJoin(allocator, rest);
     if (std.mem.eql(u8, cmd, "peers")) return mesh_cmd.handlePeers(allocator, rest);
+    if (std.mem.eql(u8, cmd, "top")) return top_cmd.handleTop(allocator, rest);
+    if (std.mem.eql(u8, cmd, "events")) return top_cmd.handleEvents(allocator, rest);
     if (std.mem.eql(u8, cmd, "revoke")) return mesh_cmd.handleRevoke(allocator, rest);
     if (std.mem.eql(u8, cmd, "acl")) return mesh_cmd.handleAcl(allocator, rest);
+    if (std.mem.eql(u8, cmd, "ping")) return mesh_cmd.handlePing(allocator, rest);
     if (std.mem.eql(u8, cmd, "check")) return mesh_cmd.handleCheck(allocator, rest);
     if (std.mem.eql(u8, cmd, "ssh")) return fleet_cmd.handleSsh(allocator, rest);
     if (std.mem.eql(u8, cmd, "run")) return fleet_cmd.handleRun(allocator, rest);
@@ -124,6 +129,7 @@ fn dispatchCommand(allocator: std.mem.Allocator, cmd: []const u8, rest: []const 
     if (std.mem.eql(u8, cmd, "sync")) return broker_cmd.handleSync(allocator, rest);
     if (std.mem.eql(u8, cmd, "lua-api")) return broker_cmd.handleLuaApi(allocator, rest);
     if (std.mem.eql(u8, cmd, "_rpc")) return broker_cmd.handleRpc(allocator, rest);
+    if (std.mem.eql(u8, cmd, "_complete")) return handleComplete(allocator, rest);
     if (std.mem.eql(u8, cmd, "tunnel")) return proxy_cmd.handleTunnel(allocator, rest);
     if (std.mem.eql(u8, cmd, "expose")) return proxy_cmd.handleExpose(allocator, rest);
     if (std.mem.eql(u8, cmd, "proxy")) return proxy_cmd.handleProxy(allocator, rest);
@@ -137,13 +143,134 @@ fn dispatchCommand(allocator: std.mem.Allocator, cmd: []const u8, rest: []const 
         return;
     }
 
-    ui.printErr(allocator, "unknown command: {s}", .{cmd});
-    if (help_cmd.suggestCommand(cmd)) |sug| {
+    // Direct peer shorthand: `knot nova` or `knot nova uptime` -> `knot ssh nova [cmd...]`.
+    if (tryResolveDirectPeer(allocator, cmd)) |peer_name| {
+        defer allocator.free(peer_name);
+        var ssh_args: std.ArrayList([]const u8) = .empty;
+        defer ssh_args.deinit(allocator);
+        try ssh_args.append(allocator, peer_name);
+        for (rest) |a| try ssh_args.append(allocator, a);
+        return fleet_cmd.handleSsh(allocator, ssh_args.items);
+    }
+
+    ui.printErr(allocator, "unknown command or peer: {s}", .{cmd});
+    if (trySuggestPeer(allocator, cmd)) |psug| {
+        defer allocator.free(psug);
+        ui.printHintStderr(allocator, "did you mean peer `knot {s}`?", .{psug});
+    } else if (help_cmd.suggestCommand(cmd)) |sug| {
         ui.printHintStderr(allocator, "did you mean `knot {s}`?  (run `knot --help` for all commands)", .{sug});
     } else {
-        ui.printHintStderr(allocator, "run `knot --help` to see all commands", .{});
+        ui.printHintStderr(allocator, "run `knot --help` for commands or `knot ls` for peers", .{});
     }
     std.process.exit(2);
+}
+
+fn tryResolveDirectPeer(allocator: std.mem.Allocator, query: []const u8) ?[]u8 {
+    if (query.len == 0 or query[0] == '-') return null;
+    var p = paths.Paths.resolve(allocator, false) catch return null;
+    defer p.deinit();
+    const sock = p.socketFile() catch return null;
+    defer allocator.free(sock);
+
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    req.appendSlice(allocator, "{\"call\":\"peer\",\"arg\":") catch return null;
+    wire.jsonEscapeAppend(allocator, &req, query) catch return null;
+    req.append(allocator, '}') catch return null;
+
+    if (client.callDaemon(allocator, sock, req.items)) |resp| {
+        defer allocator.free(resp);
+        const j = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch return null;
+        defer j.deinit();
+        if (j.value == .object) if (j.value.object.get("result")) |rv| if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .object) {
+            const obj = rv.array.items[0].object;
+            if (obj.get("is_self")) |sv| if (sv == .bool and sv.bool) return null;
+            if (obj.get("name")) |nv| if (nv == .string) return allocator.dupe(u8, nv.string) catch null;
+        };
+    } else |_| {}
+
+    const rp = p.rosterLockFile() catch return null;
+    defer allocator.free(rp);
+    if (!compat.fileExists(rp)) return null;
+    var r = roster.Roster.loadOrInit(allocator, rp, "") catch return null;
+    defer r.deinit();
+    if (r.findPeer(query)) |peer| {
+        if (peer.isActive(compat.nowSec())) return allocator.dupe(u8, peer.name) catch null;
+    }
+    return null;
+}
+
+fn trySuggestPeer(allocator: std.mem.Allocator, query: []const u8) ?[]u8 {
+    var p = paths.Paths.resolve(allocator, false) catch return null;
+    defer p.deinit();
+    const rp = p.rosterLockFile() catch return null;
+    defer allocator.free(rp);
+    if (!compat.fileExists(rp)) return null;
+    var r = roster.Roster.loadOrInit(allocator, rp, "") catch return null;
+    defer r.deinit();
+    if (r.suggestPeer(query)) |sug| return allocator.dupe(u8, sug) catch null;
+    return null;
+}
+
+fn handleComplete(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const kind = if (args.len > 0) args[0] else "commands";
+    if (std.mem.eql(u8, kind, "commands")) {
+        for (help_cmd.ALL_COMMANDS) |c| {
+            compat.printStdout(allocator, "{s}\n", .{c.name});
+        }
+        return;
+    }
+
+    var p = try paths.Paths.resolve(allocator, false);
+    defer p.deinit();
+
+    if (std.mem.eql(u8, kind, "peers") or std.mem.eql(u8, kind, "peers-colon")) {
+        const suffix: []const u8 = if (std.mem.eql(u8, kind, "peers-colon")) ":" else "";
+        const sock = try p.socketFile();
+        defer allocator.free(sock);
+        if (client.callDaemon(allocator, sock, "{\"call\":\"peers\"}")) |resp| {
+            defer allocator.free(resp);
+            const j = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch return;
+            defer j.deinit();
+            if (j.value == .object) if (j.value.object.get("result")) |rv| if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .array) {
+                for (rv.array.items[0].array.items) |it| {
+                    if (it != .object) continue;
+                    if (it.object.get("is_self")) |sv| if (sv == .bool and sv.bool) continue;
+                    const st_s = if (it.object.get("status")) |v| (if (v == .string) v.string else "") else "";
+                    const exp = if (it.object.get("expired")) |v| (v == .bool and v.bool) else false;
+                    if (!std.mem.eql(u8, st_s, "trusted") or exp) continue;
+                    if (it.object.get("name")) |nv| if (nv == .string) {
+                        compat.printStdout(allocator, "{s}{s}\n", .{ nv.string, suffix });
+                    };
+                }
+                return;
+            };
+        } else |_| {}
+
+        const rp = try p.rosterLockFile();
+        defer allocator.free(rp);
+        if (compat.fileExists(rp)) {
+            var r = try roster.Roster.loadOrInit(allocator, rp, "");
+            defer r.deinit();
+            const now_sec = compat.nowSec();
+            for (r.peers.items) |peer| {
+                if (peer.isActive(now_sec)) compat.printStdout(allocator, "{s}{s}\n", .{ peer.name, suffix });
+            }
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, kind, "tools") or std.mem.eql(u8, kind, "tunnels")) {
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, null);
+        defer rt.deinit();
+        if (std.mem.eql(u8, kind, "tools")) {
+            for (rt.config.tools.items) |t| compat.printStdout(allocator, "{s}\n", .{t.name});
+        } else {
+            for (rt.config.tunnels.items) |t| compat.printStdout(allocator, "{s}\n", .{t.name});
+            const sub = [_][]const u8{"peers"};
+            try handleComplete(allocator, &sub);
+        }
+    }
 }
 
 fn reportCliError(allocator: std.mem.Allocator, cmd: []const u8, err: anyerror) void {
@@ -152,9 +279,33 @@ fn reportCliError(allocator: std.mem.Allocator, cmd: []const u8, err: anyerror) 
             ui.printErr(allocator, "missing value for option in `knot {s}`", .{cmd});
             ui.printHintStderr(allocator, "run `knot {s} -h` to see option usage", .{cmd});
         },
-        error.PeerEndpointUnknown => {
-            ui.printErr(allocator, "unknown peer or no known endpoint", .{});
-            ui.printHintStderr(allocator, "run `knot peers` to inspect known peers, or pass HOST:PORT directly", .{});
+        error.PeerEndpointUnknown, error.PeerNotFound => {
+            ui.printErr(allocator, "peer not found or no endpoint known", .{});
+            ui.printHintStderr(allocator, "run `knot ls` to inspect your roster, or pass HOST:PORT directly", .{});
+        },
+        error.PeerOffline => {
+            ui.printErr(allocator, "peer is offline or unreachable", .{});
+            ui.printHintStderr(allocator, "check `knot ls` or run `knot ping <peer>` to probe connectivity", .{});
+        },
+        error.DialTimeout, error.PingTimeout => {
+            ui.printErr(allocator, "QUIC handshake timed out", .{});
+            ui.printHintStderr(allocator, "verify the remote knot daemon is running and UDP/relay is reachable", .{});
+        },
+        error.PeerRevoked => {
+            ui.printErr(allocator, "peer trust revoked or lease expired", .{});
+            ui.printHintStderr(allocator, "issue a new invite with `knot invite --for 3d` to renew access", .{});
+        },
+        error.PeerUntrusted => {
+            ui.printErr(allocator, "peer is not in the trusted roster", .{});
+            ui.printHintStderr(allocator, "pair the nodes with `knot invite` and `knot join` first", .{});
+        },
+        error.InviteRejected => {
+            ui.printErr(allocator, "invite token rejected (already redeemed or expired)", .{});
+            ui.printHintStderr(allocator, "mint a fresh one-time invite with `knot invite`", .{});
+        },
+        error.PermissionDenied => {
+            ui.printErr(allocator, "permission denied", .{});
+            ui.printHintStderr(allocator, "for knot0 L3 TUN without root, run: sudo setcap cap_net_admin+ep ~/.local/bin/knot", .{});
         },
         error.InvalidInviteUri, error.InvalidInviteSignature => {
             ui.printErr(allocator, "invalid or expired invite URI ({s})", .{@errorName(err)});

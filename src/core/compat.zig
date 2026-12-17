@@ -177,6 +177,130 @@ pub fn readSomeFd(fd: posix.fd_t, buf: []u8) !usize {
     }
 }
 
+pub fn readAllFd(allocator: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var tmp: [8192]u8 = undefined;
+    while (out.items.len < max_bytes) {
+        const n = try readSomeFd(fd, &tmp);
+        if (n == 0) break;
+        const take = @min(n, max_bytes - out.items.len);
+        try out.appendSlice(allocator, tmp[0..take]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+
+fn tryWriteCommandStdin(argv: []const [:0]const u8, data: []const u8) bool {
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return false;
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) {
+        closeFd(fds[0]);
+        closeFd(fds[1]);
+        return false;
+    }
+    const pid: posix.pid_t = @intCast(pid_rc);
+    if (pid == 0) {
+        _ = linux.dup2(fds[0], posix.STDIN_FILENO);
+        closeFd(fds[0]);
+        closeFd(fds[1]);
+        // Silence child stdout/stderr so clipboard tools never pollute terminal output.
+        const devnull = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(devnull) == .SUCCESS) {
+            const dn: i32 = @intCast(devnull);
+            _ = linux.dup2(dn, posix.STDOUT_FILENO);
+            _ = linux.dup2(dn, posix.STDERR_FILENO);
+            closeFd(dn);
+        }
+        var c_argv: [8]?[*:0]const u8 = @splat(null);
+        for (argv, 0..) |a, i| if (i < 7) {
+            c_argv[i] = a.ptr;
+        };
+        _ = execvp(argv[0].ptr, @ptrCast(&c_argv));
+        linux.exit_group(127);
+    }
+    closeFd(fds[0]);
+    const ok_w = blk: {
+        writeAllFd(fds[1], data) catch break :blk false;
+        break :blk true;
+    };
+    closeFd(fds[1]);
+    var status: i32 = 0;
+    _ = linux.waitpid(pid, &status, 0);
+    return ok_w and ((status & 0x7f) == 0) and (((status >> 8) & 0xff) == 0);
+}
+
+fn tryReadCommandStdout(allocator: std.mem.Allocator, argv: []const [:0]const u8) ?[]u8 {
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return null;
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) {
+        closeFd(fds[0]);
+        closeFd(fds[1]);
+        return null;
+    }
+    const pid: posix.pid_t = @intCast(pid_rc);
+    if (pid == 0) {
+        _ = linux.dup2(fds[1], posix.STDOUT_FILENO);
+        closeFd(fds[0]);
+        closeFd(fds[1]);
+        const devnull = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(devnull) == .SUCCESS) {
+            const dn: i32 = @intCast(devnull);
+            _ = linux.dup2(dn, posix.STDIN_FILENO);
+            _ = linux.dup2(dn, posix.STDERR_FILENO);
+            closeFd(dn);
+        }
+        var c_argv: [8]?[*:0]const u8 = @splat(null);
+        for (argv, 0..) |a, i| if (i < 7) {
+            c_argv[i] = a.ptr;
+        };
+        _ = execvp(argv[0].ptr, @ptrCast(&c_argv));
+        linux.exit_group(127);
+    }
+    closeFd(fds[1]);
+    const out = readAllFd(allocator, fds[0], 64 * 1024) catch null;
+    closeFd(fds[0]);
+    var status: i32 = 0;
+    _ = linux.waitpid(pid, &status, 0);
+    if (((status & 0x7f) == 0) and (((status >> 8) & 0xff) == 0)) {
+        return out;
+    }
+    if (out) |buf| allocator.free(buf);
+    return null;
+}
+
+pub fn copyToClipboard(data: []const u8) bool {
+    const candidates = [_][]const [:0]const u8{
+        &.{ "wl-copy", "--type", "text/plain" },
+        &.{ "xclip", "-selection", "clipboard" },
+        &.{ "xsel", "--clipboard", "--input" },
+        &.{"pbcopy"},
+    };
+    for (candidates) |cmd| {
+        if (tryWriteCommandStdin(cmd, data)) return true;
+    }
+    return false;
+}
+
+pub fn readFromClipboard(allocator: std.mem.Allocator) ?[]u8 {
+    const candidates = [_][]const [:0]const u8{
+        &.{ "wl-paste", "--no-newline" },
+        &.{ "xclip", "-o", "-selection", "clipboard" },
+        &.{ "xsel", "--clipboard", "--output" },
+        &.{"pbpaste"},
+    };
+    for (candidates) |cmd| {
+        if (tryReadCommandStdout(allocator, cmd)) |buf| {
+            if (buf.len > 0) return buf;
+            allocator.free(buf);
+        }
+    }
+    return null;
+}
+
 pub fn writeStdout(data: []const u8) void {
     writeAllFd(posix.STDOUT_FILENO, data) catch {};
 }

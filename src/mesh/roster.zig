@@ -299,6 +299,13 @@ pub const PeerEntry = struct {
         return std.crypto.timing_safe.eql([identity_mod.PQ_PUB_LEN]u8, pinned, candidate);
     }
 
+    pub fn pqPinB64(self: *const PeerEntry, allocator: std.mem.Allocator, out_buf: *[64]u8) ?[]const u8 {
+        const pk = self.pq_pub orelse return null;
+        const parsed = libself.DidKey.parse(allocator, self.did) catch return null;
+        const pin = identity_mod.computePqPin(parsed.public_key, &pk);
+        return std.base64.url_safe_no_pad.Encoder.encode(out_buf, &pin);
+    }
+
     pub fn deinit(self: *PeerEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.did);
         allocator.free(self.pq_pub_b64);
@@ -617,13 +624,40 @@ pub const Roster = struct {
     }
 
     pub fn findPeer(self: *const Roster, query: []const u8) ?*const PeerEntry {
+        if (query.len == 0) return null;
         for (self.peers.items) |*p| {
             if (std.mem.eql(u8, p.name, query) or std.mem.eql(u8, p.did, query)) return p;
         }
+        // Unique case-insensitive name prefix match (e.g. "nov" -> "nova").
+        var prefix_match: ?*const PeerEntry = null;
+        var prefix_count: usize = 0;
+        for (self.peers.items) |*p| {
+            if (p.name.len >= query.len and std.ascii.eqlIgnoreCase(p.name[0..query.len], query)) {
+                prefix_match = p;
+                prefix_count += 1;
+            }
+        }
+        if (prefix_count == 1) return prefix_match;
+
         for (self.peers.items) |*p| {
             if (std.mem.startsWith(u8, p.did, query)) return p;
         }
         return null;
+    }
+
+    pub fn suggestPeer(self: *const Roster, query: []const u8) ?[]const u8 {
+        if (query.len == 0 or query.len > 32) return null;
+        var best: ?[]const u8 = null;
+        var best_dist: usize = 3;
+        for (self.peers.items) |p| {
+            if (p.name.len == 0 or p.name.len > 32) continue;
+            const d = peerEditDistance(query, p.name);
+            if (d < best_dist) {
+                best_dist = d;
+                best = p.name;
+            }
+        }
+        return best;
     }
 
     fn rebuildState(self: *Roster) !void {
@@ -711,6 +745,26 @@ pub const Roster = struct {
         }
     }
 };
+
+fn peerEditDistance(a: []const u8, b: []const u8) usize {
+    if (a.len == 0) return b.len;
+    if (b.len == 0) return a.len;
+    var prev: [33]usize = undefined;
+    var curr: [33]usize = undefined;
+    for (0..b.len + 1) |j| prev[j] = j;
+    for (a, 0..) |ca, i| {
+        curr[0] = i + 1;
+        for (b, 0..) |cb, j| {
+            const cost: usize = if (std.ascii.toLower(ca) == std.ascii.toLower(cb)) 0 else 1;
+            const del = prev[j + 1] + 1;
+            const ins = curr[j] + 1;
+            const sub = prev[j] + cost;
+            curr[j + 1] = @min(@min(del, ins), sub);
+        }
+        prev = curr;
+    }
+    return prev[b.len];
+}
 
 fn decodePqPubB64(b64: []const u8) ?[identity_mod.PQ_PUB_LEN]u8 {
     if (b64.len == 0) return null;
@@ -871,4 +925,8 @@ test "roster signed peer lease expiration enforces trust and rejects tampering" 
     }
     try std.testing.expect(r2.isExpiredDid(guest.did));
     try std.testing.expectEqual(@as(i64, now - 5), r2.findPeer("guest").?.expires_at);
+
+    // Fuzzy unique prefix match + typo suggestion.
+    try std.testing.expectEqualStrings("guest", r1.findPeer("gue").?.name);
+    try std.testing.expectEqualStrings("guest", r1.suggestPeer("guset").?);
 }

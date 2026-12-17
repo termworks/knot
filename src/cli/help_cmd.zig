@@ -114,14 +114,16 @@ pub const ALL_COMMANDS = [_]CommandDoc{
             .{ .flag = "--tags CSV", .desc = "Comma-separated tags (e.g. dev,gpu)" },
             .{ .flag = "--allow CSV", .desc = "Capabilities granted (e.g. ssh,pipe:oslo)" },
             .{ .flag = "--ttl DUR", .desc = "Invite token validity: 15m, 2h, 1d (default 15m)" },
-            .{ .flag = "--addr HOST:PORT", .desc = "Reachable UDP address of this node" },
+            .{ .flag = "--addr HOST:PORT", .desc = "Override reachable UDP address (auto-detected from daemon)" },
+            .{ .flag = "-c, --copy", .desc = "Copy raw URI to system clipboard (wl-copy/xclip/pbcopy)" },
+            .{ .flag = "--qr", .desc = "Render scannable Unicode QR code in terminal" },
             .{ .flag = "--raw", .desc = "Print only the raw URI (auto when piped)" },
             .{ .flag = "--json", .desc = "Emit JSON with id and uri" },
         },
         .examples = &.{
-            .{ .cmd = "knot invite --name guest --for 3d", .note = "temporary peer auto-revoked after 3 days" },
-            .{ .cmd = "knot invite --name laptop --tags dev --ttl 30m", .note = "mint an invite card" },
-            .{ .cmd = "knot invite --raw | wl-copy", .note = "copy raw URI to clipboard" },
+            .{ .cmd = "knot invite --name guest --for 3d --copy", .note = "3-day lease invite copied to clipboard" },
+            .{ .cmd = "knot invite --name laptop --qr", .note = "display QR code for quick pairing" },
+            .{ .cmd = "knot invite --raw | wl-copy", .note = "pipe raw URI directly" },
         },
     },
     .{
@@ -129,8 +131,8 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .aliases = &.{"enroll"},
         .group = "Mesh",
         .kind = .accent,
-        .summary = "Join a knot mesh using a signed invite URI",
-        .usage = "knot join <knot://...> [--ephemeral] [--tun] [--cidr CIDR] [--timeout MS]",
+        .summary = "Join a knot mesh using a signed PQ invite URI",
+        .usage = "knot join [knot://...] [--ephemeral] [--tun] [--cidr CIDR] [--timeout MS]",
         .options = &.{
             .{ .flag = "--ephemeral", .desc = "Zero-trace RAM-only guest session (writes no keys/roster to disk)" },
             .{ .flag = "--tun", .desc = "Enable knot0 TUN in --ephemeral mode" },
@@ -139,8 +141,8 @@ pub const ALL_COMMANDS = [_]CommandDoc{
             .{ .flag = "--system", .desc = "Join using the system daemon/roster" },
         },
         .examples = &.{
-            .{ .cmd = "knot join 'knot://...' --ephemeral", .note = "join temporarily with zero files left behind" },
-            .{ .cmd = "knot join 'knot://...'", .note = "enroll with a signed invite" },
+            .{ .cmd = "knot join --ephemeral", .note = "read invite URI from clipboard or stdin, zero trace" },
+            .{ .cmd = "knot join 'knot://...'", .note = "enroll permanently with a signed PQ invite" },
         },
     },
     .{
@@ -148,31 +150,82 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .aliases = &.{ "ls", "peer" },
         .group = "Mesh",
         .kind = .accent,
-        .summary = "List trusted peers, roles, overlay IPs, and live QUIC paths",
-        .usage = "knot peers [--all] [--json]",
+        .summary = "List mesh peers or inspect one peer's full detail card",
+        .usage = "knot peers [peer] [--wide] [--watch] [--all] [--json]",
         .options = &.{
+            .{ .flag = "-W, --wide", .desc = "Show endpoint, tags, uptime, and PQ pin columns" },
+            .{ .flag = "-w, --watch", .desc = "Launch live interactive `knot top` dashboard" },
             .{ .flag = "--all", .desc = "Include revoked and expired peers" },
             .{ .flag = "--json", .desc = "Emit machine-readable JSON" },
             .{ .flag = "--system", .desc = "Query system daemon/roster" },
         },
         .examples = &.{
-            .{ .cmd = "knot peers", .note = "show active trusted peers table" },
-            .{ .cmd = "knot ls --all", .note = "include revoked and expired peers" },
+            .{ .cmd = "knot ls", .note = "show active trusted peers table" },
+            .{ .cmd = "knot ls -W", .note = "wide table with endpoints, tags, uptime & PQ pin" },
+            .{ .cmd = "knot peer nova", .note = "show detailed card for one peer" },
+        },
+    },
+    .{
+        .name = "top",
+        .aliases = &.{"watch"},
+        .group = "Node",
+        .kind = .info,
+        .summary = "Interactive live mesh TUI dashboard with RTT sparklines",
+        .usage = "knot top [--all] [--system]",
+        .options = &.{
+            .{ .flag = "--all", .desc = "Include revoked and expired peers" },
+            .{ .flag = "--system", .desc = "Attach to system daemon" },
+        },
+        .examples = &.{
+            .{ .cmd = "knot top", .note = "open live TUI (j/k select, Enter ssh, p ping, q quit)" },
+        },
+    },
+    .{
+        .name = "events",
+        .aliases = &.{"logs"},
+        .group = "Node",
+        .kind = .info,
+        .summary = "Show or follow live daemon mesh events (connects, joins, expiries)",
+        .usage = "knot events [-f] [-n N] [--json]",
+        .options = &.{
+            .{ .flag = "-f, --follow", .desc = "Stream new daemon events continuously" },
+            .{ .flag = "-n, --lines N", .desc = "Number of recent events to show (default 50)" },
+            .{ .flag = "--json", .desc = "Emit raw JSON" },
+        },
+        .examples = &.{
+            .{ .cmd = "knot events", .note = "show recent mesh activity" },
+            .{ .cmd = "knot logs -f", .note = "stream live daemon events" },
+        },
+    },
+    .{
+        .name = "ping",
+        .aliases = &.{},
+        .group = "Mesh",
+        .kind = .accent,
+        .summary = "Continuous PQ QUIC latency probe via live daemon (NAT-aware)",
+        .usage = "knot ping <peer> [-c N]",
+        .options = &.{
+            .{ .flag = "-c, --count N", .desc = "Stop after N pings (default continuous until Ctrl+C)" },
+        },
+        .examples = &.{
+            .{ .cmd = "knot ping nova", .note = "continuous PQ QUIC ping with min/avg/max summary" },
+            .{ .cmd = "knot ping nova -c 5", .note = "send 5 probes and print statistics" },
         },
     },
     .{
         .name = "check",
-        .aliases = &.{"ping"},
+        .aliases = &.{},
         .group = "Mesh",
         .kind = .accent,
-        .summary = "Probe peer QUIC reachability and measure handshake latency",
-        .usage = "knot check [peer] [--timeout MS]",
+        .summary = "Probe reachability and RTT across all active peers",
+        .usage = "knot check [peer] [-c N] [--timeout MS]",
         .options = &.{
+            .{ .flag = "-c, --count N", .desc = "Repeat probe N times" },
             .{ .flag = "--timeout MS", .desc = "Probe timeout per peer (default 2000)" },
         },
         .examples = &.{
-            .{ .cmd = "knot check", .note = "probe all trusted peers" },
-            .{ .cmd = "knot ping core --timeout 1000", .note = "probe one peer" },
+            .{ .cmd = "knot check", .note = "probe all trusted peers via daemon" },
+            .{ .cmd = "knot check nova", .note = "probe one peer" },
         },
     },
     .{
@@ -197,12 +250,14 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .group = "Mesh",
         .kind = .accent,
         .summary = "Revoke a peer immediately and gossip the signed revocation",
-        .usage = "knot revoke <peer|did>",
+        .usage = "knot revoke <peer|did> [--yes]",
         .options = &.{
+            .{ .flag = "-y, --yes", .desc = "Skip interactive confirmation prompt" },
             .{ .flag = "--system", .desc = "Revoke via system daemon/roster" },
         },
         .examples = &.{
-            .{ .cmd = "knot revoke old-laptop", .note = "disconnect and revoke peer" },
+            .{ .cmd = "knot revoke old-laptop", .note = "prompt then disconnect and revoke peer" },
+            .{ .cmd = "knot revoke old-laptop --yes", .note = "non-interactive revocation" },
         },
     },
     .{
@@ -227,16 +282,18 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .aliases = &.{"exec"},
         .group = "Fleet",
         .kind = .ok,
-        .summary = "Execute a command across one or many peers over QUIC",
-        .usage = "knot run <peer|--all|--tag TAG> [--cd DIR] [--timeout MS] -- <cmd...>",
+        .summary = "Execute a command concurrently across one or many peers over QUIC",
+        .usage = "knot run <peer|--all|--tag TAG> [--compact] [--serial] [--cd DIR] [--timeout MS] -- <cmd...>",
         .options = &.{
-            .{ .flag = "--all", .desc = "Run across every trusted peer" },
+            .{ .flag = "--all", .desc = "Run concurrently across every trusted peer" },
             .{ .flag = "--tag TAG", .desc = "Filter peers by roster tag" },
+            .{ .flag = "-1, --compact", .desc = "Print compact 1-line-per-peer output" },
+            .{ .flag = "--serial", .desc = "Run peers one by one instead of in parallel" },
             .{ .flag = "--cd DIR", .desc = "Remote working directory" },
             .{ .flag = "--timeout MS", .desc = "Per-peer timeout (default 15000)" },
         },
         .examples = &.{
-            .{ .cmd = "knot run --all -- uptime", .note = "check uptime across the fleet" },
+            .{ .cmd = "knot run --all -1 -- uname -sm", .note = "fast parallel 1-line fleet check" },
             .{ .cmd = "knot run --tag gpu -- nvidia-smi", .note = "run on GPU nodes" },
         },
     },
@@ -245,16 +302,17 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .aliases = &.{"copy"},
         .group = "Fleet",
         .kind = .ok,
-        .summary = "Copy files or directories to/from a peer over QUIC streams",
-        .usage = "knot cp [-r] <local> <peer:remote>  |  knot cp [-r] <peer:remote> <local>",
+        .summary = "Copy files, directories, or stdin/stdout (-) over QUIC streams",
+        .usage = "knot cp [-r] <local|-> <peer:remote>  |  knot cp [-r] <peer:remote> <local|->",
         .options = &.{
-            .{ .flag = "-r, --recursive", .desc = "Recursively copy directories" },
+            .{ .flag = "-r, --recursive", .desc = "Recursively copy directories with file counter" },
             .{ .flag = "--timeout MS", .desc = "Transfer timeout (default 30000)" },
         },
         .examples = &.{
-            .{ .cmd = "knot cp ./app.bin core:/tmp/app.bin", .note = "push local file to core" },
+            .{ .cmd = "knot cp ./app.bin core:/tmp/app.bin", .note = "push file with live progress bar" },
             .{ .cmd = "knot cp -r ./dist core:/srv/dist", .note = "push directory recursively" },
-            .{ .cmd = "knot cp core:/var/log/app.log ./app.log", .note = "pull remote file" },
+            .{ .cmd = "cat dump.sql | knot cp - core:/tmp/dump.sql", .note = "stream stdin directly to remote file" },
+            .{ .cmd = "knot cp core:/var/log/app.log - | tail", .note = "stream remote file to stdout" },
         },
     },
     .{
@@ -321,15 +379,15 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .group = "VPN",
         .kind = .warn,
         .summary = "List or open L4 TCP/UDP port forwards over QUIC",
-        .usage = "knot tunnel [list | up <name> | up <peer> <local_port:host:port>]",
+        .usage = "knot tunnel [list | up <name> | up <peer> <port|local:remote|local:host:remote>]",
         .options = &.{
             .{ .flag = "list", .desc = "List tunnels configured in init.lua" },
             .{ .flag = "up NAME", .desc = "Start a named tunnel from init.lua" },
-            .{ .flag = "up PEER SPEC", .desc = "Start an ad-hoc local_port:host:port forward" },
+            .{ .flag = "up PEER SPEC", .desc = "Ad-hoc forward: 5432, 8080:3000, or 5432:127.0.0.1:5432" },
         },
         .examples = &.{
-            .{ .cmd = "knot tunnel list", .note = "show configured tunnels" },
-            .{ .cmd = "knot tun up core 5432:127.0.0.1:5432", .note = "forward Postgres over QUIC" },
+            .{ .cmd = "knot tun up nova 5432", .note = "forward 127.0.0.1:5432 -> nova:5432" },
+            .{ .cmd = "knot tun up nova 8080:3000", .note = "forward local 8080 -> nova:3000" },
         },
     },
     .{
@@ -353,13 +411,14 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .group = "VPN",
         .kind = .warn,
         .summary = "Start a local SOCKS5 proxy tunneled over QUIC via a peer",
-        .usage = "knot proxy --via <peer> [--socks5 127.0.0.1:1080]",
+        .usage = "knot proxy <peer> [port|addr]  |  knot proxy --via <peer> [--socks5 127.0.0.1:1080]",
         .options = &.{
-            .{ .flag = "--via PEER", .desc = "Target peer to proxy traffic through (required)" },
+            .{ .flag = "--via PEER", .desc = "Target peer to proxy traffic through" },
             .{ .flag = "--socks5 ADDR", .desc = "Local bind address (default 127.0.0.1:1080)" },
         },
         .examples = &.{
-            .{ .cmd = "knot proxy --via core --socks5 127.0.0.1:1080", .note = "open local SOCKS5 proxy" },
+            .{ .cmd = "knot proxy nova", .note = "open SOCKS5 on 127.0.0.1:1080 via nova" },
+            .{ .cmd = "knot proxy nova 9050", .note = "open SOCKS5 on 127.0.0.1:9050 via nova" },
         },
     },
     .{
@@ -447,12 +506,13 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .aliases = &.{"comp"},
         .group = "Pipes",
         .kind = .pink,
-        .summary = "Generate shell tab-completion scripts (bash, zsh, fish)",
-        .usage = "knot completions <bash | zsh | fish>",
+        .summary = "Generate dynamic peer-aware tab-completion scripts (oslo, bash, zsh, fish)",
+        .usage = "knot completions <oslo | bash | zsh | fish>",
         .options = &.{},
         .examples = &.{
+            .{ .cmd = "knot completions oslo > ~/.config/oslo/completions/knot.lua", .note = "install oslo completions" },
             .{ .cmd = "knot completions fish > ~/.config/fish/completions/knot.fish", .note = "install fish completions" },
-            .{ .cmd = "eval \"$(knot completions bash)\"", .note = "enable bash completions" },
+            .{ .cmd = "eval \"$(knot completions bash)\"", .note = "enable dynamic bash completions" },
         },
     },
 };
@@ -559,18 +619,21 @@ pub fn printOverview(allocator: std.mem.Allocator) void {
     });
 
     ui.printSection(allocator, "◉", "Node & Daemon", .info);
-    printCmdRow(allocator, st, "status", "st", .info, "live node status, overlay IP & connected peers");
-    printCmdRow(allocator, st, "daemon", "serve", .info, "run knot QUIC daemon (--userspace or --system)");
-    printCmdRow(allocator, st, "id", "", .info, "show local did:key, node ID & overlay IPs");
-    printCmdRow(allocator, st, "doctor", "", .info, "check identity, config, daemon, TUN & sandbox");
+    printCmdRow(allocator, st, "status", "st", .info, "live node status, PQ suite & connected peers");
+    printCmdRow(allocator, st, "top", "watch", .info, "interactive live mesh TUI with RTT sparklines");
+    printCmdRow(allocator, st, "events", "logs", .info, "show or follow (-f) live daemon events");
+    printCmdRow(allocator, st, "daemon", "serve", .info, "run PQ QUIC daemon (--userspace/--system/--ephemeral)");
+    printCmdRow(allocator, st, "id", "", .info, "show local did:key, PQ pin & overlay IPs");
+    printCmdRow(allocator, st, "doctor", "", .info, "check identity, PQ crypto, config, daemon & TUN");
 
     ui.printSection(allocator, "◈", "Mesh & Zero-Trust", .accent);
-    printCmdRow(allocator, st, "invite", "inv", .accent, "mint a signed invite URI (knot://...)");
-    printCmdRow(allocator, st, "join", "", .accent, "join a mesh with an invite token");
-    printCmdRow(allocator, st, "peers", "ls", .accent, "list trusted peers, roles & live QUIC paths");
-    printCmdRow(allocator, st, "check", "ping", .accent, "probe peer QUIC reachability & latency");
+    printCmdRow(allocator, st, "invite", "inv", .accent, "mint PQ invite URI (--for 3d, --copy, --qr)");
+    printCmdRow(allocator, st, "join", "", .accent, "join mesh (URI, stdin, or clipboard; --ephemeral)");
+    printCmdRow(allocator, st, "peers", "ls", .accent, "list peers (-W wide, -w top) or `knot peer <name>`");
+    printCmdRow(allocator, st, "ping", "", .accent, "continuous NAT-aware PQ QUIC latency probe");
+    printCmdRow(allocator, st, "check", "", .accent, "one-shot reachability probe across all peers");
     printCmdRow(allocator, st, "acl", "", .accent, "inspect or test zero-trust capability rules");
-    printCmdRow(allocator, st, "revoke", "kick", .accent, "revoke a peer and gossip immediately");
+    printCmdRow(allocator, st, "revoke", "kick", .accent, "permanently revoke a peer and gossip immediately");
 
     ui.printSection(allocator, "▸", "Fleet & Shell (SSH-over-QUIC)", .ok);
     printCmdRow(allocator, st, "ssh", "sh", .ok, "interactive PTY shell or exec over QUIC");
@@ -596,9 +659,9 @@ pub fn printOverview(allocator: std.mem.Allocator) void {
     compat.writeStdout("\n");
     ui.printRule(allocator, 72);
     compat.printStdout(allocator, "  {s}{s}Quick start:{s}\n", .{ st.bold(), st.teal(), st.reset() });
-    compat.printStdout(allocator, "    {s}knot daemon --userspace{s}      {s}# start local node{s}\n", .{ st.ok(), st.reset(), st.mute(), st.reset() });
-    compat.printStdout(allocator, "    {s}knot invite --name laptop{s}    {s}# mint invite for another peer{s}\n", .{ st.accent(), st.reset(), st.mute(), st.reset() });
-    compat.printStdout(allocator, "    {s}knot ssh core{s}                {s}# open QUIC shell to peer{s}\n\n", .{ st.info(), st.reset(), st.mute(), st.reset() });
+    compat.printStdout(allocator, "    {s}knot nova{s}                    {s}# shorthand for `knot ssh nova`{s}\n", .{ st.info(), st.reset(), st.mute(), st.reset() });
+    compat.printStdout(allocator, "    {s}knot top{s}                     {s}# interactive live mesh dashboard{s}\n", .{ st.ok(), st.reset(), st.mute(), st.reset() });
+    compat.printStdout(allocator, "    {s}knot invite --for 3d --copy{s}  {s}# 3-day guest lease copied to clipboard{s}\n\n", .{ st.accent(), st.reset(), st.mute(), st.reset() });
     compat.printStdout(allocator, "  {s}knot <cmd> -h  or  knot help <cmd>  ·  --no-color  ·  -V, --version{s}\n\n", .{ st.mute(), st.reset() });
 }
 
@@ -671,21 +734,86 @@ pub fn handleCompletions(allocator: std.mem.Allocator, args: []const []const u8)
         return;
     }
     const shell = args[0];
+    if (std.mem.eql(u8, shell, "oslo")) {
+        compat.writeStdout(
+            \\-- Dynamic peer-aware completions for oslo shell
+            \\local function lines(cmd)
+            \\  local h = io.popen(cmd .. " 2>/dev/null")
+            \\  if not h then return {} end
+            \\  local out = {}
+            \\  for line in h:lines() do
+            \\    if #line > 0 then table.insert(out, line) end
+            \\  end
+            \\  h:close()
+            \\  return out
+            \\end
+            \\
+            \\return {
+            \\  cmd = "knot",
+            \\  complete = function(words, idx)
+            \\    if idx <= 2 then
+            \\      local res = lines("knot _complete commands")
+            \\      for _, p in ipairs(lines("knot _complete peers")) do table.insert(res, p) end
+            \\      return res
+            \\    end
+            \\    local sub = words[2]
+            \\    if sub == "ssh" or sub == "sh" or sub == "ping" or sub == "check" or sub == "revoke" or sub == "peer" or sub == "peers" or sub == "ls" or sub == "proxy" or sub == "socks" or sub == "facts" or sub == "run" or sub == "exit" then
+            \\      return lines("knot _complete peers")
+            \\    elseif sub == "cp" or sub == "copy" then
+            \\      return lines("knot _complete peers-colon")
+            \\    elseif sub == "pipe" then
+            \\      if idx == 3 then return lines("knot _complete peers") end
+            \\      return lines("knot _complete tools")
+            \\    elseif sub == "sync" then
+            \\      return lines("knot _complete tools")
+            \\    elseif sub == "tunnel" or sub == "tun" then
+            \\      if idx == 3 then return { "list", "up" } end
+            \\      return lines("knot _complete tunnels")
+            \\    elseif sub == "config" or sub == "cfg" then
+            \\      return { "show", "check", "init", "path" }
+            \\    elseif sub == "acl" then
+            \\      return { "list", "check" }
+            \\    elseif sub == "completions" or sub == "comp" then
+            \\      return { "oslo", "bash", "zsh", "fish" }
+            \\    end
+            \\    return {}
+            \\  end,
+            \\}
+            \\
+        );
+        return;
+    }
     if (std.mem.eql(u8, shell, "bash")) {
         compat.writeStdout(
             \\_knot_complete() {
             \\  local cur="${COMP_WORDS[COMP_CWORD]}"
-            \\  local prev="${COMP_WORDS[1]}"
-            \\  local cmds="status daemon id doctor invite join peers check acl revoke ssh run cp facts up down exit tunnel expose proxy pipe sync tools config lua-api completions help"
+            \\  local sub="${COMP_WORDS[1]}"
             \\  if [[ $COMP_CWORD -eq 1 ]]; then
+            \\    local cmds="$(knot _complete commands 2>/dev/null) $(knot _complete peers 2>/dev/null)"
             \\    COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
             \\    return
             \\  fi
-            \\  case "$prev" in
+            \\  case "$sub" in
+            \\    ssh|sh|ping|check|revoke|kick|peer|peers|ls|proxy|socks|facts|run|exit)
+            \\      COMPREPLY=( $(compgen -W "$(knot _complete peers 2>/dev/null)" -- "$cur") ) ;;
+            \\    cp|copy)
+            \\      COMPREPLY=( $(compgen -W "$(knot _complete peers-colon 2>/dev/null)" -- "$cur") ) ;;
+            \\    pipe)
+            \\      if [[ $COMP_CWORD -eq 2 ]]; then
+            \\        COMPREPLY=( $(compgen -W "$(knot _complete peers 2>/dev/null)" -- "$cur") )
+            \\      else
+            \\        COMPREPLY=( $(compgen -W "$(knot _complete tools 2>/dev/null)" -- "$cur") )
+            \\      fi ;;
+            \\    sync) COMPREPLY=( $(compgen -W "$(knot _complete tools 2>/dev/null)" -- "$cur") ) ;;
             \\    config|cfg) COMPREPLY=( $(compgen -W "show check init path" -- "$cur") ) ;;
             \\    acl) COMPREPLY=( $(compgen -W "list check" -- "$cur") ) ;;
-            \\    tunnel|tun) COMPREPLY=( $(compgen -W "list up" -- "$cur") ) ;;
-            \\    completions|comp) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ) ;;
+            \\    tunnel|tun)
+            \\      if [[ $COMP_CWORD -eq 2 ]]; then
+            \\        COMPREPLY=( $(compgen -W "list up" -- "$cur") )
+            \\      else
+            \\        COMPREPLY=( $(compgen -W "$(knot _complete tunnels 2>/dev/null)" -- "$cur") )
+            \\      fi ;;
+            \\    completions|comp) COMPREPLY=( $(compgen -W "oslo bash zsh fish" -- "$cur") ) ;;
             \\  esac
             \\}
             \\complete -F _knot_complete knot
@@ -697,36 +825,31 @@ pub fn handleCompletions(allocator: std.mem.Allocator, args: []const []const u8)
         compat.writeStdout(
             \\#compdef knot
             \\_knot() {
-            \\  local -a cmds
-            \\  cmds=(
-            \\    'status:live node status and peers'
-            \\    'daemon:run pure-QUIC mesh daemon'
-            \\    'id:show local did:key and overlay IP'
-            \\    'doctor:diagnose node health'
-            \\    'invite:mint signed invite URI'
-            \\    'join:join mesh with invite URI'
-            \\    'peers:list mesh peers'
-            \\    'check:probe peer QUIC latency'
-            \\    'acl:inspect or test ACL rules'
-            \\    'revoke:revoke a peer immediately'
-            \\    'ssh:interactive PTY shell over QUIC'
-            \\    'run:execute command across peers'
-            \\    'cp:copy files over QUIC streams'
-            \\    'facts:gather remote host facts'
-            \\    'up:bring L3 TUN overlay up'
-            \\    'down:bring L3 TUN overlay down'
-            \\    'exit:configure exit node routing'
-            \\    'tunnel:L4 port forwards over QUIC'
-            \\    'expose:expose a local port to peers'
-            \\    'proxy:local SOCKS5 proxy over QUIC'
-            \\    'pipe:open authenticated Landlock pipe'
-            \\    'sync:sync tools across peers'
-            \\    'tools:list registered QUIC pipe tools'
-            \\    'config:manage init.lua configuration'
-            \\    'lua-api:print knot.live Lua client stub'
-            \\    'completions:generate shell completions'
-            \\  )
-            \\  _describe 'command' cmds
+            \\  if (( CURRENT == 2 )); then
+            \\    local -a cmds peers
+            \\    cmds=(${(f)"$(knot _complete commands 2>/dev/null)"})
+            \\    peers=(${(f)"$(knot _complete peers 2>/dev/null)"})
+            \\    _describe 'command' cmds
+            \\    _describe 'peer' peers
+            \\    return
+            \\  fi
+            \\  case "${words[2]}" in
+            \\    ssh|sh|ping|check|revoke|peer|peers|ls|proxy|facts|run|exit)
+            \\      local -a peers=(${(f)"$(knot _complete peers 2>/dev/null)"})
+            \\      _describe 'peer' peers ;;
+            \\    pipe)
+            \\      if (( CURRENT == 3 )); then
+            \\        local -a peers=(${(f)"$(knot _complete peers 2>/dev/null)"})
+            \\        _describe 'peer' peers
+            \\      else
+            \\        local -a tools=(${(f)"$(knot _complete tools 2>/dev/null)"})
+            \\        _describe 'tool' tools
+            \\      fi ;;
+            \\    tunnel|tun)
+            \\      local -a tuns=(list up ${(f)"$(knot _complete tunnels 2>/dev/null)"})
+            \\      _describe 'tunnel' tuns ;;
+            \\    completions|comp) _values 'shell' oslo bash zsh fish ;;
+            \\  esac
             \\}
             \\compdef _knot knot
             \\
@@ -736,38 +859,21 @@ pub fn handleCompletions(allocator: std.mem.Allocator, args: []const []const u8)
     if (std.mem.eql(u8, shell, "fish")) {
         compat.writeStdout(
             \\complete -c knot -f
-            \\complete -c knot -n "__fish_use_subcommand" -a "status" -d "Live node status and peers"
-            \\complete -c knot -n "__fish_use_subcommand" -a "daemon" -d "Run pure-QUIC mesh daemon"
-            \\complete -c knot -n "__fish_use_subcommand" -a "id" -d "Show local did:key and overlay IP"
-            \\complete -c knot -n "__fish_use_subcommand" -a "doctor" -d "Diagnose node health"
-            \\complete -c knot -n "__fish_use_subcommand" -a "invite" -d "Mint signed invite URI"
-            \\complete -c knot -n "__fish_use_subcommand" -a "join" -d "Join mesh with invite URI"
-            \\complete -c knot -n "__fish_use_subcommand" -a "peers" -d "List mesh peers"
-            \\complete -c knot -n "__fish_use_subcommand" -a "check" -d "Probe peer QUIC latency"
-            \\complete -c knot -n "__fish_use_subcommand" -a "acl" -d "Inspect or test ACL rules"
-            \\complete -c knot -n "__fish_use_subcommand" -a "revoke" -d "Revoke a peer immediately"
-            \\complete -c knot -n "__fish_use_subcommand" -a "ssh" -d "Interactive PTY shell over QUIC"
-            \\complete -c knot -n "__fish_use_subcommand" -a "run" -d "Execute command across peers"
-            \\complete -c knot -n "__fish_use_subcommand" -a "cp" -d "Copy files over QUIC streams"
-            \\complete -c knot -n "__fish_use_subcommand" -a "facts" -d "Gather remote host facts"
-            \\complete -c knot -n "__fish_use_subcommand" -a "up" -d "Bring L3 TUN overlay up"
-            \\complete -c knot -n "__fish_use_subcommand" -a "down" -d "Bring L3 TUN overlay down"
-            \\complete -c knot -n "__fish_use_subcommand" -a "exit" -d "Configure exit node routing"
-            \\complete -c knot -n "__fish_use_subcommand" -a "tunnel" -d "L4 port forwards over QUIC"
-            \\complete -c knot -n "__fish_use_subcommand" -a "expose" -d "Expose local service to peers"
-            \\complete -c knot -n "__fish_use_subcommand" -a "proxy" -d "Local SOCKS5 proxy over QUIC"
-            \\complete -c knot -n "__fish_use_subcommand" -a "pipe" -d "Open authenticated Landlock pipe"
-            \\complete -c knot -n "__fish_use_subcommand" -a "sync" -d "Sync tools across peers"
-            \\complete -c knot -n "__fish_use_subcommand" -a "tools" -d "List registered tools"
-            \\complete -c knot -n "__fish_use_subcommand" -a "config" -d "Manage init.lua"
-            \\complete -c knot -n "__fish_use_subcommand" -a "lua-api" -d "Print knot.live Lua client stub"
-            \\complete -c knot -n "__fish_use_subcommand" -a "completions" -d "Generate shell completions"
+            \\complete -c knot -n "__fish_use_subcommand" -a "(knot _complete commands 2>/dev/null)"
+            \\complete -c knot -n "__fish_use_subcommand" -a "(knot _complete peers 2>/dev/null)" -d "Direct PQ SSH peer"
+            \\complete -c knot -n "__fish_seen_subcommand_from ssh sh ping check revoke peer peers ls proxy facts run exit" -a "(knot _complete peers 2>/dev/null)"
+            \\complete -c knot -n "__fish_seen_subcommand_from cp copy" -a "(knot _complete peers-colon 2>/dev/null)"
+            \\complete -c knot -n "__fish_seen_subcommand_from pipe sync" -a "(knot _complete tools 2>/dev/null)"
+            \\complete -c knot -n "__fish_seen_subcommand_from tunnel tun" -a "list up (knot _complete tunnels 2>/dev/null)"
+            \\complete -c knot -n "__fish_seen_subcommand_from config cfg" -a "show check init path"
+            \\complete -c knot -n "__fish_seen_subcommand_from acl" -a "list check"
+            \\complete -c knot -n "__fish_seen_subcommand_from completions comp" -a "oslo bash zsh fish"
             \\
         );
         return;
     }
     ui.printErr(allocator, "unsupported shell: {s}", .{shell});
-    ui.printHintStderr(allocator, "supported shells: bash, zsh, fish", .{});
+    ui.printHintStderr(allocator, "supported shells: oslo, bash, zsh, fish", .{});
     std.process.exit(2);
 }
 
@@ -775,7 +881,9 @@ test "help_cmd resolves aliases and suggests typos" {
     try std.testing.expectEqualStrings("status", resolveAlias("st"));
     try std.testing.expectEqualStrings("peers", resolveAlias("ls"));
     try std.testing.expectEqualStrings("ssh", resolveAlias("sh"));
-    try std.testing.expectEqualStrings("check", resolveAlias("ping"));
+    try std.testing.expectEqualStrings("ping", resolveAlias("ping"));
+    try std.testing.expectEqualStrings("events", resolveAlias("logs"));
+    try std.testing.expectEqualStrings("top", resolveAlias("watch"));
     try std.testing.expectEqualStrings("peers", suggestCommand("pears").?);
     try std.testing.expectEqualStrings("status", suggestCommand("stat").?);
     try std.testing.expectEqualStrings("doctor", suggestCommand("doctr").?);

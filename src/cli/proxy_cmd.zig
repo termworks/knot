@@ -87,13 +87,35 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
             std.process.exit(2);
         }
 
-        // Parse local_port:target_host:target_port
-        const first_colon = std.mem.indexOfScalar(u8, spec, ':') orelse {
-            ui.printErr(allocator, "invalid tunnel spec: {s} (expected local_port:host:port)", .{spec});
+        // Expand shorthands: "5432" -> "5432:127.0.0.1:5432", "8080:3000" -> "8080:127.0.0.1:3000".
+        var expanded_spec: ?[]u8 = null;
+        defer if (expanded_spec) |s| allocator.free(s);
+        const eff_spec = blk: {
+            var colons: usize = 0;
+            for (spec) |ch| if (ch == ':') {
+                colons += 1;
+            };
+            if (colons == 0) {
+                const port = try std.fmt.parseInt(u16, spec, 10);
+                expanded_spec = try std.fmt.allocPrint(allocator, "{d}:127.0.0.1:{d}", .{ port, port });
+                break :blk expanded_spec.?;
+            }
+            if (colons == 1) {
+                const c = std.mem.indexOfScalar(u8, spec, ':').?;
+                const lp = try std.fmt.parseInt(u16, spec[0..c], 10);
+                const rp = try std.fmt.parseInt(u16, spec[c + 1 ..], 10);
+                expanded_spec = try std.fmt.allocPrint(allocator, "{d}:127.0.0.1:{d}", .{ lp, rp });
+                break :blk expanded_spec.?;
+            }
+            break :blk spec;
+        };
+
+        const first_colon = std.mem.indexOfScalar(u8, eff_spec, ':') orelse {
+            ui.printErr(allocator, "invalid tunnel spec: {s} (expected port, local:remote, or local:host:remote)", .{spec});
             std.process.exit(2);
         };
-        const local_port = try std.fmt.parseInt(u16, spec[0..first_colon], 10);
-        const target = spec[first_colon + 1 ..];
+        const local_port = try std.fmt.parseInt(u16, eff_spec[0..first_colon], 10);
+        const target = eff_spec[first_colon + 1 ..];
 
         const listener = try forward.bindTcpListener("127.0.0.1", local_port);
         defer compat.closeFd(listener.fd);
@@ -230,11 +252,26 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     var parsed = try cli.parse(allocator, args, &.{ "config", "socks5", "via" });
     defer parsed.deinit();
 
-    const listen = parsed.getValue("socks5") orelse "127.0.0.1:1080";
-    const peer_q = parsed.getValue("via") orelse {
-        ui.printErr(allocator, "usage: knot proxy --socks5 127.0.0.1:1080 --via <peer>", .{});
-        ui.printHintStderr(allocator, "run `knot proxy -h` for examples", .{});
+    const peer_q = parsed.getValue("via") orelse blk: {
+        if (parsed.positionals.items.len > 0) break :blk parsed.positionals.items[0];
+        ui.printErr(allocator, "usage: knot proxy <peer> [port|addr]  |  knot proxy --via <peer> [--socks5 127.0.0.1:1080]", .{});
+        ui.printHintStderr(allocator, "example: knot proxy nova 1080", .{});
         std.process.exit(2);
+    };
+    var listen_owned: ?[]u8 = null;
+    defer if (listen_owned) |lo| allocator.free(lo);
+    const listen = parsed.getValue("socks5") orelse blk: {
+        const pos_listen_idx: usize = if (parsed.getValue("via") == null) 1 else 0;
+        if (parsed.positionals.items.len > pos_listen_idx) {
+            const raw_l = parsed.positionals.items[pos_listen_idx];
+            if (std.mem.indexOfScalar(u8, raw_l, ':') == null) {
+                const port = try std.fmt.parseInt(u16, raw_l, 10);
+                listen_owned = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{port});
+                break :blk listen_owned.?;
+            }
+            break :blk raw_l;
+        }
+        break :blk "127.0.0.1:1080";
     };
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));

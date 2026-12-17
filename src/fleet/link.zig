@@ -2,6 +2,7 @@ const std = @import("std");
 const posix = std.posix;
 const linux = std.os.linux;
 const liblink = @import("liblink");
+const ui = @import("../core/ui.zig");
 const compat = @import("../core/compat.zig");
 const config_mod = @import("../core/lua/config.zig");
 const wire = @import("../mesh/wire.zig");
@@ -637,16 +638,62 @@ pub fn clientPtyOverFd(
     }
 }
 
+fn renderProgressBar(allocator: std.mem.Allocator, label: []const u8, done: usize, total: usize, start_ms: i64) void {
+    const st = ui.Style.initStderr();
+    const width: usize = 16;
+    const elapsed_ms: f64 = @floatFromInt(@max(1, compat.nowMs() - start_ms));
+    const bps: u64 = @intFromFloat(@as(f64, @floatFromInt(done)) * 1000.0 / elapsed_ms);
+    var d_buf: [32]u8 = undefined;
+    var t_buf: [32]u8 = undefined;
+    var r_buf: [32]u8 = undefined;
+
+    if (total > 0) {
+        const pct: usize = @min(100, (done * 100) / total);
+        const filled: usize = (pct * width) / 100;
+        var bar: std.ArrayList(u8) = .empty;
+        defer bar.deinit(allocator);
+        bar.appendSlice(allocator, st.ok()) catch return;
+        for (0..filled) |_| bar.appendSlice(allocator, "█") catch return;
+        bar.appendSlice(allocator, st.mute()) catch return;
+        for (filled..width) |_| bar.appendSlice(allocator, "░") catch return;
+        bar.appendSlice(allocator, st.reset()) catch return;
+        compat.printStderr(allocator, "\r\x1b[2K  {s}{s}{s} [{s}] {s}{d:>3}%{s} · {s}/{s} · {s}/s", .{
+            st.accent(),                 label,                        st.reset(),
+            bar.items,                   st.bold(),                    pct,
+            st.reset(),                  ui.formatBytes(&d_buf, done), ui.formatBytes(&t_buf, total),
+            ui.formatBytes(&r_buf, bps),
+        });
+    } else {
+        compat.printStderr(allocator, "\r\x1b[2K  {s}{s}{s} {s} · {s}/s", .{
+            st.accent(), label, st.reset(), ui.formatBytes(&d_buf, done), ui.formatBytes(&r_buf, bps),
+        });
+    }
+}
+
 pub fn clientCpPushOverFd(
     allocator: std.mem.Allocator,
     stream_fd: posix.socket_t,
     local_path: []const u8,
     remote_path: []const u8,
 ) !usize {
-    const data = try compat.readFileAlloc(allocator, local_path, 128 * 1024 * 1024);
+    return clientCpPushOverFdLabeled(allocator, stream_fd, local_path, remote_path, "push");
+}
+
+pub fn clientCpPushOverFdLabeled(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    local_path: []const u8,
+    remote_path: []const u8,
+    label: []const u8,
+) !usize {
+    const is_stdin = std.mem.eql(u8, local_path, "-");
+    const data = if (is_stdin)
+        try compat.readAllFd(allocator, posix.STDIN_FILENO, 128 * 1024 * 1024)
+    else
+        try compat.readFileAlloc(allocator, local_path, 128 * 1024 * 1024);
     defer allocator.free(data);
 
-    const mode: u32 = blk: {
+    const mode: u32 = if (is_stdin) 0o644 else blk: {
         const st = std.Io.Dir.cwd().statFile(compat.io(), local_path, .{}) catch break :blk 0o644;
         const perms = @as(u32, @backingInt(st.permissions)) & 0o777;
         break :blk if (perms != 0) perms else 0o644;
@@ -655,15 +702,20 @@ pub fn clientCpPushOverFd(
     defer allocator.free(req);
     try writeAttachedFrameFd(stream_fd, .req_cp_put, req);
 
-    const show_prog = data.len >= 256 * 1024 and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
+    const show_prog = data.len >= 64 * 1024 and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
+    const start_ms = compat.nowMs();
+    var last_draw: i64 = 0;
     var off: usize = 0;
     while (off < data.len) {
         const chunk = @min(data.len - off, 32 * 1024);
         try writeAttachedFrameFd(stream_fd, .data, data[off .. off + chunk]);
         off += chunk;
         if (show_prog) {
-            const pct: usize = (off * 100) / data.len;
-            compat.printStderr(allocator, "\r  uploading {d}% ({d}/{d} KB)...", .{ pct, off / 1024, data.len / 1024 });
+            const now = compat.nowMs();
+            if (off == data.len or now - last_draw >= 60) {
+                last_draw = now;
+                renderProgressBar(allocator, label, off, data.len, start_ms);
+            }
         }
     }
     if (show_prog) compat.writeStderr("\r\x1b[2K");
@@ -691,7 +743,22 @@ pub fn clientCpPullOverFd(
     remote_path: []const u8,
     local_path: []const u8,
 ) !usize {
+    return clientCpPullOverFdLabeled(allocator, stream_fd, remote_path, local_path, "pull");
+}
+
+pub fn clientCpPullOverFdLabeled(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    remote_path: []const u8,
+    local_path: []const u8,
+    label: []const u8,
+) !usize {
+    const is_stdout = std.mem.eql(u8, local_path, "-");
     try writeAttachedFrameFd(stream_fd, .req_cp_get, remote_path);
+
+    const show_prog = !is_stdout and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
+    const start_ms = compat.nowMs();
+    var last_draw: i64 = 0;
 
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
@@ -706,10 +773,27 @@ pub fn clientCpPullOverFd(
             var frame = fv;
             defer frame.deinit(allocator);
             switch (frame.msg_type) {
-                .data => try file_buf.appendSlice(allocator, frame.payload),
-                .err => return error.RemoteCpFailed,
+                .data => {
+                    try file_buf.appendSlice(allocator, frame.payload);
+                    if (show_prog and file_buf.items.len >= 64 * 1024) {
+                        const now = compat.nowMs();
+                        if (now - last_draw >= 60) {
+                            last_draw = now;
+                            renderProgressBar(allocator, label, file_buf.items.len, 0, start_ms);
+                        }
+                    }
+                },
+                .err => {
+                    if (show_prog) compat.writeStderr("\r\x1b[2K");
+                    return error.RemoteCpFailed;
+                },
                 .exit => {
-                    try compat.writeFileAtomic(allocator, local_path, file_buf.items, 0o644);
+                    if (show_prog) compat.writeStderr("\r\x1b[2K");
+                    if (is_stdout) {
+                        compat.writeStdout(file_buf.items);
+                    } else {
+                        try compat.writeFileAtomic(allocator, local_path, file_buf.items, 0o644);
+                    }
                     return file_buf.items.len;
                 },
                 else => {},

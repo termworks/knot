@@ -304,6 +304,7 @@ pub const PeerSession = struct {
     connected_at_ms: i64,
     last_rx_ms: i64,
     last_ping_sent_ms: i64 = 0,
+    last_pong_ms: i64 = 0,
     rtt_ms: u32 = 0,
     roster_synced: bool = false,
     transport: libfast.quic_transport.QuicTransport,
