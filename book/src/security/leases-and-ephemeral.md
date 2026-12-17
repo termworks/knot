@@ -1,0 +1,71 @@
+# Expiring Trust Leases & Ephemeral Mode
+
+Need to connect a borrowed laptop, CI runner, or temporary workstation to your mesh for a couple of days without leaving keys behind or remembering to revoke it later? Combine **Expiring Peer Trust Leases** (`--for`) with **Zero-Trace Ephemeral Mode** (`--ephemeral`).
+
+## Compact PQ Invites (`knot invite`)
+
+`knot invite` mints a signed, one-time v2 post-quantum `knot://...` token (~665 characters):
+
+```sh
+knot invite --name guest-laptop --for 3d --tags guest --allow ssh --copy --qr
+```
+
+| Flag | Purpose |
+|---|---|
+| `--name NAME` | Suggested peer name in the roster |
+| `--for DUR` / `--expires DUR` / `--lease DUR` | Auto-expiring peer trust lease (`s`, `m`, `h`, `d`, `w` — e.g. `30m`, `12h`, `3d`, `2w`). Default: permanent. |
+| `--ttl DUR` | How long the invite token itself stays redeemable (default `15m`) |
+| `--role ROLE` | `peer`, `relay`, or `admin` (default `peer`) |
+| `--tags CSV` | Comma-separated tags assigned in the peer's signed attestation |
+| `--allow CSV` | Explicit capability allowlist (e.g. `ssh,pipe:desk` or `*`) |
+| `--addr HOST:PORT` | Reachable UDP address of this node (**auto-detected** from the running daemon's public STUN/relay address when omitted) |
+| `-c, --copy` | Copy the raw `knot://` URI to clipboard (`wl-copy`, `xclip`, `xsel`, or `pbcopy`) |
+| `--qr` | Render a scannable ISO/IEC 18004 Unicode half-block QR code right in the terminal |
+| `--raw` | Print only the raw URI (automatic when stdout is piped) |
+| `--json` | Emit JSON (`{"id":..., "uri":..., "peer_ttl":...}`) |
+
+### Why Invites Stay Compact (~665 chars) Yet 100% Post-Quantum
+
+Instead of embedding a 5.2 KB raw ML-DSA-65 key + signature directly in the URL, v2 invites carry:
+
+1. A 256-bit random `secret` authenticated with **HMAC-SHA3-256**.
+2. `pq_pin`: the 32-byte **SHA3-256** commitment to the inviter's exact `(Ed25519 || ML-DSA-65)` public key.
+
+During `knot join`, the joiner verifies the inviter's full `ML-DSA-65 + Ed25519` public key and signature in `ServerHello` against `pq_pin`—giving full post-quantum authentication in a single copy-pasteable line.
+
+## How Expiring Trust Leases Work
+
+When a peer joins with an invite carrying `--for 3d`:
+
+1. The inviter signs a `tw-roster/2` trust attestation with `expires_at = now + peer_ttl_sec` (protected by both Ed25519 and ML-DSA-65 signatures—tampering invalidates the attestation).
+2. The attestation gossips to every node in the mesh.
+3. **Every node enforces expiry independently**, even if the inviter is offline when the clock expires:
+   - `knot ls` and `knot top` show a yellow live countdown (`◐ 2d 14h`).
+   - The moment `now >= expires_at`, active QUIC sessions receive `CONNECTION_CLOSE` and disconnect immediately.
+   - Reconnect attempts are rejected (`PeerRevoked`).
+   - VPN routes are pruned, relay auto-punching stops, and MagicDNS returns `NXDOMAIN`.
+   - `knot ls` hides the expired peer automatically; `knot ls --all` displays `✗ expired`.
+4. Unlike permanent revocation, an expired peer can be **renewed** at any time by minting a fresh invite.
+
+## Zero-Trace Ephemeral Mode (`--ephemeral`)
+
+On a temporary or borrowed machine, join in one command without installing a service or writing a single file to `~/.local/state/knot`:
+
+```sh
+# Reads the invite URI directly from clipboard or stdin if omitted!
+knot join --ephemeral
+
+# Or pass the URI explicitly (optionally enabling L3 TUN too)
+knot join 'knot://...' --ephemeral --tun
+
+# Equivalent daemon invocation
+knot daemon --ephemeral --join 'knot://...'
+```
+
+What `--ephemeral` guarantees:
+
+- Generates a throwaway in-memory hybrid `Ed25519 + ML-DSA-65` keypair (`node.key` is never read or created).
+- Keeps `roster` and `invites` strictly in RAM (`~/.local/state/knot` is never touched or even created).
+- Opens a temporary Unix socket in `$XDG_RUNTIME_DIR/knot/knot.sock` (tmpfs) so `knot ls`, `knot ssh`, `knot cp`, `knot tunnel`, and `knot top` work normally from other terminals while the session is alive.
+- Displays an `[ephemeral]` badge in `knot st` and `knot top`.
+- **Auto-exits cleanly** when its own signed lease expires or when you press `Ctrl+C`, deleting `knot.sock` and leaving zero trace on disk.

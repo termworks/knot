@@ -1,0 +1,28 @@
+[book]
+title = "knot Documentation"
+authors = ["termworks"]
+description = "Comprehensive guide and reference for knot — the post-quantum pure-QUIC zero-trust mesh, SSH-over-QUIC fleet runner, split-tunnel L3 VPN, and universal pipe broker."
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "coal"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/termworks/knot"
+edit-url-template = "https://github.com/termworks/knot/edit/main/book/{path}"
+fold.enable = true
+fold.level = 1
+
+[output.html.search]
+enable = true
+limit-results = 40
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 2
+boost-paragraph = 1
+expand = true
+heading-split-level = 3
