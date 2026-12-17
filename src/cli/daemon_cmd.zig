@@ -121,6 +121,40 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
     }
 }
 
+fn ensurePeerSession(
+    mgr: *peer_mgr.PeerManager,
+    disp: *dispatcher.StreamDispatcher,
+    peer_q: []const u8,
+) !*qs.PeerSession {
+    if (mgr.findSessionByNameOrDid(peer_q)) |s| return s;
+    if (mgr.roster.findPeer(peer_q)) |peer| {
+        if (peer.endpoints.items.len > 0) {
+            if (mgr.dial(peer.endpoints.items[0], null, 2500)) |s| return s else |_| {}
+        }
+        if (disp.relay_client.triggerPunch(mgr, &disp.ice_mgr, peer.did)) |_| {
+            const deadline = compat.nowMs() + 3500;
+            while (compat.nowMs() < deadline) {
+                try mgr.tick(15);
+                disp.tick(mgr);
+                if (mgr.findSessionByDid(peer.did)) |s| return s;
+            }
+        } else |_| {}
+        // Direct ICE failed or timed out: fall back to blind E2E relay tunnel through gate.
+        if (disp.relay_client.initiateBridge(mgr, peer.did)) |_| {
+            const rdl = compat.nowMs() + 4000;
+            while (compat.nowMs() < rdl) {
+                try mgr.tick(15);
+                disp.tick(mgr);
+                if (mgr.findSessionByDid(peer.did)) |s| return s;
+            }
+        } else |_| {}
+    }
+    if (std.mem.indexOfScalar(u8, peer_q, ':') != null) {
+        return try mgr.dial(peer_q, null, 3000);
+    }
+    return error.PeerOffline;
+}
+
 fn tryHandleStreamOpen(
     allocator: std.mem.Allocator,
     mgr: *peer_mgr.PeerManager,
@@ -144,25 +178,7 @@ fn tryHandleStreamOpen(
     };
     const kind = wire.StreamKind.fromByte(kind_int) orelse return error.InvalidKind;
 
-    const sess = mgr.findSessionByNameOrDid(peer_q) orelse blk: {
-        if (mgr.roster.findPeer(peer_q)) |peer| {
-            if (peer.endpoints.items.len > 0) {
-                if (mgr.dial(peer.endpoints.items[0], null, 3000)) |s| break :blk s else |_| {}
-            }
-            if (disp.relay_client.triggerPunch(mgr, &disp.ice_mgr, peer.did)) |_| {
-                const deadline = compat.nowMs() + 4000;
-                while (compat.nowMs() < deadline) {
-                    try mgr.tick(15);
-                    disp.tick(mgr);
-                    if (mgr.findSessionByDid(peer.did)) |s| break :blk s;
-                }
-            } else |_| {}
-        }
-        if (std.mem.indexOfScalar(u8, peer_q, ':') != null) {
-            break :blk try mgr.dial(peer_q, null, 3000);
-        }
-        return error.PeerOffline;
-    };
+    const sess = try ensurePeerSession(mgr, disp, peer_q);
 
     const sess_key = findSessionKey(mgr, sess) orelse return error.SessionNotFound;
     const sid = try sess.transport.openStream();
@@ -217,8 +233,59 @@ fn installSignalHandlers() void {
     _ = linux.sigaction(linux.SIG.PIPE, &ign, null);
 }
 
+fn dialConfiguredRelays(mgr: *peer_mgr.PeerManager, rt: *const lua_runtime.LuaRuntime, roster: *const roster_mod.Roster, self_did: []const u8) void {
+    if (rt.config.node_role == .relay) return;
+    for (rt.config.relays.items) |rel| {
+        _ = mgr.dial(rel, null, 800) catch {};
+    }
+    for (roster.peers.items) |peer| {
+        if (peer.status != .trusted or peer.role != .relay) continue;
+        if (std.mem.eql(u8, peer.did, self_did)) continue;
+        if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
+            _ = mgr.dial(peer.endpoints.items[0], null, 1500) catch {};
+        }
+    }
+}
+
+const LuaHookCtx = struct {
+    rt: *lua_runtime.LuaRuntime,
+    vpn: *?vpn_tun.VpnEngine,
+    roster: *roster_mod.Roster,
+    self_did: []const u8,
+
+    fn onPeerUp(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
+        if (self.vpn.*) |*ve| ve.syncRoutes(self.roster, self.self_did) catch {};
+        const fields = .{
+            .{ "name", sess.peer_name },
+            .{ "did", sess.peer_did },
+            .{ "path", sess.path.asStr() },
+        };
+        self.rt.fireHook("_peer_up", &fields);
+        self.rt.fireHook("_peer_connect", &fields);
+    }
+
+    fn onPeerDown(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
+        self.rt.fireHook("_peer_down", &.{
+            .{ "name", sess.peer_name },
+            .{ "did", sess.peer_did },
+            .{ "path", sess.path.asStr() },
+        });
+    }
+
+    fn onPeerJoin(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
+        if (self.vpn.*) |*ve| ve.syncRoutes(self.roster, self.self_did) catch {};
+        self.rt.fireHook("_peer_join", &.{
+            .{ "name", sess.peer_name },
+            .{ "did", sess.peer_did },
+        });
+    }
+};
+
 pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "listen" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "listen", "dns-port" });
     defer parsed.deinit();
 
     const userspace = parsed.hasFlag("userspace") or !parsed.hasFlag("system");
@@ -231,6 +298,17 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     if (parsed.hasFlag("relay")) {
         rt.config.node_role = .relay;
+    }
+    if (parsed.hasFlag("tun")) {
+        rt.config.vpn.enable = true;
+    }
+    if (parsed.hasFlag("dns")) {
+        rt.config.vpn.dns_enable = true;
+    }
+    if (parsed.getValue("dns-port")) |dp_str| {
+        if (std.fmt.parseInt(u16, dp_str, 10)) |dp| {
+            rt.config.vpn.dns_port = dp;
+        } else |_| {}
     }
 
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
@@ -256,26 +334,38 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer disp.deinit();
     disp.attach(&mgr);
 
-    // Optional libvine L3 TUN overlay VPN + MagicDNS in privileged system mode.
+    // Optional libvine L3 TUN overlay VPN (--system / --tun). MagicDNS is strictly opt-in (--dns).
     var vpn_engine: ?vpn_tun.VpnEngine = null;
     defer if (vpn_engine) |*v| v.deinit();
     var magic_dns: ?vpn_dns.MagicDnsServer = null;
     defer if (magic_dns) |*d| d.deinit();
 
-    if (!userspace and rt.config.vpn.enable) {
+    var hook_ctx = LuaHookCtx{
+        .rt = &rt,
+        .vpn = &vpn_engine,
+        .roster = &roster,
+        .self_did = id.did,
+    };
+    disp.lifecycle_ctx = &hook_ctx;
+    disp.on_peer_up = LuaHookCtx.onPeerUp;
+    disp.on_peer_down = LuaHookCtx.onPeerDown;
+    disp.on_peer_join = LuaHookCtx.onPeerJoin;
+
+    const want_tun = (!userspace and rt.config.vpn.enable) or parsed.hasFlag("tun");
+    if (want_tun) {
         if (vpn_tun.VpnEngine.initLive(allocator, rt.config.vpn.interface, id.overlay_ipv4)) |ve| {
             vpn_engine = ve;
             vpn_engine.?.syncRoutes(&roster, id.did) catch {};
             disp.vpn_engine = &vpn_engine.?;
-            ui.printFact(allocator, "vpn tun", rt.config.vpn.interface);
         } else |err| {
             ui.printErr(allocator, "vpn tun unavailable ({s}); continuing without TUN", .{@errorName(err)});
         }
-        if (rt.config.vpn.dns_enable) {
-            if (vpn_dns.MagicDnsServer.bind(allocator, "127.0.0.1", 5354, rt.config.vpn.dns_domain)) |dns_srv| {
-                magic_dns = dns_srv;
-                ui.printFact(allocator, "magic dns", "127.0.0.1:5354");
-            } else |_| {}
+    }
+    if (rt.config.vpn.dns_enable) {
+        if (vpn_dns.MagicDnsServer.bind(allocator, "127.0.0.1", rt.config.vpn.dns_port, rt.config.vpn.dns_domain)) |dns_srv| {
+            magic_dns = dns_srv;
+        } else |err| {
+            ui.printErr(allocator, "magic dns bind failed ({s}); continuing without DNS", .{@errorName(err)});
         }
     }
 
@@ -304,21 +394,16 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     ui.printFactColored(allocator, "did", .mute, id.did);
     ui.printFactColored(allocator, "overlay", .info, id.overlayIpv4Str());
     ui.printFactColored(allocator, "quic udp", .pink, mgr.listen_addr);
+    if (vpn_engine) |*ve| ui.printFactColored(allocator, "vpn tun", .ok, ve.ifnameSlice());
+    if (magic_dns) |*md| {
+        var dbuf: [48]u8 = undefined;
+        const dstr = std.fmt.bufPrint(&dbuf, "127.0.0.1:{d} (*.{s})", .{ md.port, md.domain }) catch "127.0.0.1";
+        ui.printFactColored(allocator, "magic dns", .warn, dstr);
+    }
     ui.printFact(allocator, "socket", sock_path);
 
     // Dial configured relays and persisted roster relays on startup (non-relay nodes only).
-    if (rt.config.node_role != .relay) {
-        for (rt.config.relays.items) |rel| {
-            _ = mgr.dial(rel, null, 800) catch {};
-        }
-        for (roster.peers.items) |peer| {
-            if (peer.status != .trusted or peer.role != .relay) continue;
-            if (std.mem.eql(u8, peer.did, id.did)) continue;
-            if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
-                _ = mgr.dial(peer.endpoints.items[0], null, 1500) catch {};
-            }
-        }
-    }
+    dialConfiguredRelays(&mgr, &rt, &roster, id.did);
 
     var ipc_clients: std.ArrayList(posix.socket_t) = .empty;
     defer {
@@ -331,7 +416,34 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         bridged_streams.deinit(allocator);
     }
 
+    var last_loop_ms = compat.nowMs();
+    var last_relay_retry_ms = last_loop_ms;
+    var last_iface_refresh_ms = last_loop_ms;
+
     while (!g_stop_requested.load(.acquire)) {
+        const now = compat.nowMs();
+        // Detect system sleep/wake jumps (>5s stall) and re-probe network immediately.
+        if (now - last_loop_ms > 5_000) {
+            disp.ice_mgr.refreshHostCandidates() catch {};
+            disp.relay_client.forceRefresh();
+            dialConfiguredRelays(&mgr, &rt, &roster, id.did);
+            last_relay_retry_ms = now;
+            last_iface_refresh_ms = now;
+        }
+        last_loop_ms = now;
+
+        // Periodically refresh local interfaces for Wi-Fi / LAN roaming without restart.
+        if (now - last_iface_refresh_ms >= 30_000) {
+            last_iface_refresh_ms = now;
+            disp.ice_mgr.refreshHostCandidates() catch {};
+        }
+
+        // Auto-reconnect relays if disconnected.
+        if (rt.config.node_role != .relay and mgr.findRelaySession() == null and now - last_relay_retry_ms >= 15_000) {
+            last_relay_retry_ms = now;
+            dialConfiguredRelays(&mgr, &rt, &roster, id.did);
+        }
+
         try mgr.tick(if (bridged_streams.items.len > 0) 4 else 20);
         disp.tick(&mgr);
         pumpBridgedStreams(allocator, &mgr, &bridged_streams);
@@ -486,6 +598,10 @@ pub fn dispatchIpcRequest(
         try wire.jsonEscapeAppend(allocator, &out, disp.ice_mgr.srflx_str orelse "");
         try out.appendSlice(allocator, ",\"nat_type\":");
         try wire.jsonEscapeAppend(allocator, &out, disp.ice_mgr.nat_type.asStr());
+        try out.appendSlice(allocator, ",\"vpn_active\":");
+        try out.appendSlice(allocator, if (vpn_engine != null and vpn_engine.?.active) "true" else "false");
+        try out.appendSlice(allocator, ",\"dns_enabled\":");
+        try out.appendSlice(allocator, if (rt.config.vpn.dns_enable) "true" else "false");
         try out.appendSlice(allocator, "}]}");
         return out.toOwnedSlice(allocator);
     }
@@ -653,25 +769,7 @@ pub fn dispatchIpcRequest(
             break :blk 15_000;
         };
 
-        const sess = mgr.findSessionByNameOrDid(peer_q) orelse blk: {
-            if (mgr.roster.findPeer(peer_q)) |peer| {
-                if (peer.endpoints.items.len > 0) {
-                    if (mgr.dial(peer.endpoints.items[0], null, 3000)) |s| break :blk s else |_| {}
-                }
-                if (disp.relay_client.triggerPunch(mgr, &disp.ice_mgr, peer.did)) |_| {
-                    const deadline = compat.nowMs() + 4000;
-                    while (compat.nowMs() < deadline) {
-                        try mgr.tick(15);
-                        disp.tick(mgr);
-                        if (mgr.findSessionByDid(peer.did)) |s| break :blk s;
-                    }
-                } else |_| {}
-            }
-            if (std.mem.indexOfScalar(u8, peer_q, ':') != null) {
-                break :blk try mgr.dial(peer_q, null, 3000);
-            }
-            return error.PeerOffline;
-        };
+        const sess = try ensurePeerSession(mgr, disp, peer_q);
 
         var res = try link.clientExec(allocator, mgr, sess, cd, cmd, timeout_ms);
         defer res.deinit(allocator);
