@@ -17,7 +17,7 @@ jobs:
       - name: Verify
         run: |
           zig fmt --check build.zig src
-          zig build test
+          zig build test -Doptimize=ReleaseSafe
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dstrip=true
 
