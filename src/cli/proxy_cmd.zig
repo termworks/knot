@@ -12,6 +12,7 @@ const wire = @import("../mesh/wire.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const forward = @import("../proxy/forward.zig");
 const socks5 = @import("../proxy/socks5.zig");
+const client = @import("client.zig");
 
 pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const sub = if (args.len > 0) args[0] else "list";
@@ -94,6 +95,67 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         const local_port = try std.fmt.parseInt(u16, spec[0..first_colon], 10);
         const target = spec[first_colon + 1 ..];
 
+        const listener = try forward.bindTcpListener("127.0.0.1", local_port);
+        defer compat.closeFd(listener.fd);
+        const sock = try p.socketFile();
+        defer allocator.free(sock);
+        const use_daemon = blk: {
+            if (client.callDaemon(allocator, sock, "{\"call\":\"status\"}")) |r| {
+                allocator.free(r);
+                break :blk true;
+            } else |_| break :blk false;
+        };
+
+        const st = ui.Style.init();
+        ui.printHeadingBadge(allocator, "knot tunnel", if (use_daemon) "QUIC daemon" else "QUIC L4", .warn, "port forward active");
+        var lbuf: [32]u8 = undefined;
+        ui.printFactColored(allocator, "listen", .ok, std.fmt.bufPrint(&lbuf, "127.0.0.1:{d}", .{listener.port}) catch "127.0.0.1");
+        compat.printStdout(allocator, "  {s}route{s}          {s}127.0.0.1:{d}{s} {s}→{s} {s}{s}{s} ({s}{s}{s})\n", .{
+            st.mute(), st.reset(), st.ok(),     listener.port, st.reset(),
+            st.warn(), st.reset(), st.accent(), peer_q,        st.reset(),
+            st.info(), target,     st.reset(),
+        });
+
+        if (use_daemon) {
+            const ActiveBridge = struct { tcp_fd: posix.socket_t, stream_fd: posix.socket_t };
+            var active: std.ArrayList(ActiveBridge) = .empty;
+            defer {
+                for (active.items) |c| {
+                    compat.closeFd(c.tcp_fd);
+                    compat.closeFd(c.stream_fd);
+                }
+                active.deinit(allocator);
+            }
+            while (true) {
+                while (forward.acceptTcpNonblock(listener.fd)) |cfd| {
+                    var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
+                        compat.closeFd(cfd);
+                        continue;
+                    };
+                    forward.openProxyOverFd(allocator, ds.fd, "tcp", target) catch {
+                        ds.deinit(allocator);
+                        compat.closeFd(cfd);
+                        continue;
+                    };
+                    const sfd = ds.fd;
+                    allocator.free(ds.endpoint);
+                    try active.append(allocator, .{ .tcp_fd = cfd, .stream_fd = sfd });
+                }
+                var i: usize = 0;
+                while (i < active.items.len) {
+                    const c = active.items[i];
+                    if (!forward.pumpFdPairOnce(c.tcp_fd, c.stream_fd)) {
+                        compat.closeFd(c.tcp_fd);
+                        compat.closeFd(c.stream_fd);
+                        _ = active.orderedRemove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                compat.sleepMs(if (active.items.len > 0) 2 else 10);
+            }
+        }
+
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
         const rp = try p.rosterLockFile();
@@ -110,18 +172,6 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
         defer mgr.deinit();
         const sess = try mgr.dial(ep, null, 5000);
-
-        const listener = try forward.bindTcpListener("127.0.0.1", local_port);
-        defer compat.closeFd(listener.fd);
-        const st = ui.Style.init();
-        ui.printHeadingBadge(allocator, "knot tunnel", "QUIC L4", .warn, "port forward active");
-        var lbuf: [32]u8 = undefined;
-        ui.printFactColored(allocator, "listen", .ok, std.fmt.bufPrint(&lbuf, "127.0.0.1:{d}", .{listener.port}) catch "127.0.0.1");
-        compat.printStdout(allocator, "  {s}route{s}          {s}127.0.0.1:{d}{s} {s}→{s} {s}{s}{s} ({s}{s}{s})\n", .{
-            st.mute(), st.reset(), st.ok(),     listener.port, st.reset(),
-            st.warn(), st.reset(), st.accent(), peer_q,        st.reset(),
-            st.info(), target,     st.reset(),
-        });
 
         const ActiveFwd = struct { fd: posix.socket_t, sid: u64 };
         var active: std.ArrayList(ActiveFwd) = .empty;
@@ -189,6 +239,85 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
+    const hp = try wire.parseHostPort(listen, 1080);
+    var srv = try socks5.Socks5Server.bind(allocator, hp.host, hp.port);
+    defer srv.deinit();
+
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    const use_daemon = blk: {
+        if (client.callDaemon(allocator, sock, "{\"call\":\"status\"}")) |r| {
+            allocator.free(r);
+            break :blk true;
+        } else |_| break :blk false;
+    };
+
+    const st = ui.Style.init();
+    ui.printHeadingBadge(allocator, "knot proxy", "SOCKS5", .warn, if (use_daemon) "tunneled over daemon QUIC" else "tunneled over QUIC");
+    ui.printRule(allocator, 64);
+    compat.printStdout(allocator, "  {s}listen{s}         {s}{s}:{d}{s}\n", .{ st.mute(), st.reset(), st.ok(), hp.host, srv.port, st.reset() });
+    ui.printFactColored(allocator, "via peer", .accent, peer_q);
+    compat.writeStdout("\n");
+    ui.printHint(allocator, "use with: ALL_PROXY=socks5h://{s}:{d} curl https://ifconfig.me", .{ hp.host, srv.port });
+
+    if (use_daemon) {
+        const ActiveSocks = struct { tcp_fd: posix.socket_t, stream_fd: posix.socket_t };
+        var active: std.ArrayList(ActiveSocks) = .empty;
+        defer {
+            for (active.items) |c| {
+                compat.closeFd(c.tcp_fd);
+                compat.closeFd(c.stream_fd);
+            }
+            active.deinit(allocator);
+        }
+        while (true) {
+            while (forward.acceptTcpNonblock(srv.listen_fd)) |cfd| {
+                var target = socks5.handshakeServer(allocator, cfd) catch {
+                    compat.closeFd(cfd);
+                    continue;
+                };
+                defer target.deinit(allocator);
+                const target_str = target.formatHostPort(allocator) catch {
+                    compat.closeFd(cfd);
+                    continue;
+                };
+                defer allocator.free(target_str);
+
+                var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
+                    socks5.sendReply(cfd, 0x05) catch {};
+                    compat.closeFd(cfd);
+                    continue;
+                };
+                forward.openProxyOverFd(allocator, ds.fd, "tcp", target_str) catch {
+                    ds.deinit(allocator);
+                    socks5.sendReply(cfd, 0x05) catch {};
+                    compat.closeFd(cfd);
+                    continue;
+                };
+                socks5.sendReply(cfd, 0x00) catch {
+                    ds.deinit(allocator);
+                    compat.closeFd(cfd);
+                    continue;
+                };
+                const sfd = ds.fd;
+                allocator.free(ds.endpoint);
+                try active.append(allocator, .{ .tcp_fd = cfd, .stream_fd = sfd });
+            }
+            var i: usize = 0;
+            while (i < active.items.len) {
+                const c = active.items[i];
+                if (!forward.pumpFdPairOnce(c.tcp_fd, c.stream_fd)) {
+                    compat.closeFd(c.tcp_fd);
+                    compat.closeFd(c.stream_fd);
+                    _ = active.orderedRemove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            compat.sleepMs(if (active.items.len > 0) 2 else 10);
+        }
+    }
+
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
@@ -207,17 +336,6 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
     const sess = try mgr.dial(ep, null, 5000);
-
-    const hp = try wire.parseHostPort(listen, 1080);
-    var srv = try socks5.Socks5Server.bind(allocator, hp.host, hp.port);
-    defer srv.deinit();
-    const st = ui.Style.init();
-    ui.printHeadingBadge(allocator, "knot proxy", "SOCKS5", .warn, "tunneled over QUIC");
-    ui.printRule(allocator, 64);
-    compat.printStdout(allocator, "  {s}listen{s}         {s}{s}:{d}{s}\n", .{ st.mute(), st.reset(), st.ok(), hp.host, srv.port, st.reset() });
-    ui.printFactColored(allocator, "via peer", .accent, peer_q);
-    compat.writeStdout("\n");
-    ui.printHint(allocator, "use with: ALL_PROXY=socks5h://{s}:{d} curl https://ifconfig.me", .{ hp.host, srv.port });
 
     while (true) {
         try mgr.tick(10);

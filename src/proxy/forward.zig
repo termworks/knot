@@ -274,6 +274,63 @@ pub fn sendUdpProxyDatagram(allocator: std.mem.Allocator, sess: *qs.PeerSession,
     try sess.transport.sendDatagram(buf);
 }
 
+// Perform proxy stream header handshake over a daemon-bridged raw QUIC stream fd.
+pub fn openProxyOverFd(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    kind: []const u8,
+    target_or_service: []const u8,
+) !void {
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(allocator);
+    try hdr.appendSlice(allocator, "{\"kind\":");
+    try wire.jsonEscapeAppend(allocator, &hdr, kind);
+    if (std.mem.eql(u8, kind, "expose")) {
+        try hdr.appendSlice(allocator, ",\"service\":");
+    } else {
+        try hdr.appendSlice(allocator, ",\"target\":");
+    }
+    try wire.jsonEscapeAppend(allocator, &hdr, target_or_service);
+    try hdr.append(allocator, '}');
+    try wire.writeFrameFd(stream_fd, hdr.items);
+
+    const resp = try wire.readFrameFd(allocator, stream_fd, 64 * 1024);
+    defer allocator.free(resp);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+    defer parsed.deinit();
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("ok")) |ok| {
+            if (ok == .bool and ok.bool) {
+                setNonBlock(stream_fd);
+                return;
+            }
+        }
+    }
+    return error.ProxyRejected;
+}
+
+// Bridge a local TCP fd and a daemon-bridged QUIC stream fd full-duplex (non-blocking).
+pub fn pumpFdPairOnce(tcp_fd: posix.socket_t, stream_fd: posix.socket_t) bool {
+    var tmp: [16384]u8 = undefined;
+    var rounds: usize = 0;
+    while (rounds < 8) : (rounds += 1) {
+        const rc = linux.read(tcp_fd, &tmp, tmp.len);
+        const e = linux.errno(rc);
+        if (e == .AGAIN or e == .INTR) break;
+        if (e != .SUCCESS or rc == 0) return false;
+        compat.writeAllFd(stream_fd, tmp[0..rc]) catch return false;
+    }
+    rounds = 0;
+    while (rounds < 8) : (rounds += 1) {
+        const rc = linux.read(stream_fd, &tmp, tmp.len);
+        const e = linux.errno(rc);
+        if (e == .AGAIN or e == .INTR) break;
+        if (e != .SUCCESS or rc == 0) return false;
+        compat.writeAllFd(tcp_fd, tmp[0..rc]) catch return false;
+    }
+    return true;
+}
+
 fn setNonBlock(fd: posix.fd_t) void {
     const cur = linux.fcntl(fd, posix.F.GETFL, @as(usize, 0));
     if (linux.errno(cur) == .SUCCESS) {

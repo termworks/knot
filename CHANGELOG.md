@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.0] - 2026-12-17
+
+### <!-- 0 -->⛰️  Features
+
+- Daemon proxy, cp -r, SIGWINCH, CI fix
+- Blind data-plane fallback and roam
+- Opt-in --dns, named TUN, Nix package
+
+## [0.1.3] - 2026-12-15
+
 ## [0.1.3] - 2026-12-15
 
 ### <!-- 7 -->⚙️ Miscellaneous Tasks

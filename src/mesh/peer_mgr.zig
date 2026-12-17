@@ -28,7 +28,10 @@ pub const PendingDial = struct {
 pub const StreamHandlerFn = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession, stream_id: u64, kind: wire.StreamKind) void;
 pub const DatagramHandlerFn = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession, kind: wire.DatagramKind, payload: []const u8) void;
 pub const RawPacketHandlerFn = *const fn (ctx: ?*anyopaque, fd: posix.socket_t, data: []const u8, src: posix.sockaddr.storage) void;
-pub const SessionClosedFn = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession) void;
+pub const SessionEventFn = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession) void;
+pub const PumpRelaysFn = *const fn (ctx: ?*anyopaque, mgr: *PeerManager) void;
+
+pub const SESSION_IDLE_TIMEOUT_MS: i64 = 25_000;
 
 pub const PeerManager = struct {
     allocator: std.mem.Allocator,
@@ -47,12 +50,16 @@ pub const PeerManager = struct {
     pending_dials: std.AutoHashMap(u64, *PendingDial),
     last_keepalive_ms: i64 = 0,
 
-    // Extension hooks for Slices 2..5 (SSH, pipes, RBSR, L4 proxy, VPN datagrams, STUN/libmesh).
+    // Extension hooks for streams, datagrams, STUN/relay, and lifecycle events.
     hook_ctx: ?*anyopaque = null,
     on_stream: ?StreamHandlerFn = null,
     on_datagram: ?DatagramHandlerFn = null,
     on_raw_packet: ?RawPacketHandlerFn = null,
-    on_session_closed: ?SessionClosedFn = null,
+    on_session_closed: ?SessionEventFn = null,
+    on_session_opened: ?SessionEventFn = null,
+    on_peer_joined: ?SessionEventFn = null,
+    on_pump_relays: ?PumpRelaysFn = null,
+    is_relay_local_port: ?*const fn (ctx: ?*anyopaque, port: u16) bool = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -274,6 +281,7 @@ pub const PeerManager = struct {
 
     /// Process incoming UDP packets, Stream 0 roster gossip, pings, and remote closures.
     pub fn tick(self: *PeerManager, poll_ms: i32) !void {
+        if (self.on_pump_relays) |cb| cb(self.hook_ctx, self);
         if (wire.pollFdReadable(self.udp_fd, poll_ms)) {
             var buf: [2048]u8 = undefined;
             var count: usize = 0;
@@ -305,7 +313,7 @@ pub const PeerManager = struct {
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
             const sess = entry.value_ptr.*;
-            if (sess.transport.isRemoteClosed()) {
+            if (sess.transport.isRemoteClosed() or (now - sess.last_rx_ms) > SESSION_IDLE_TIMEOUT_MS) {
                 try closed_keys.append(self.allocator, entry.key_ptr.*);
                 continue;
             }
@@ -553,10 +561,13 @@ pub const PeerManager = struct {
         self.disconnectDid(ch.client_did);
 
         const resolved_name = if (self.roster.findPeerByDid(ch.client_did)) |p| p.name else ch.client_name;
-        if (wire.formatStorage(self.allocator, src)) |src_ep| {
-            defer self.allocator.free(src_ep);
-            self.updatePeerEndpoint(ch.client_did, src_ep);
-        } else |_| {}
+        const is_relayed = self.isRelayedStorage(src);
+        if (!is_relayed) {
+            if (wire.formatStorage(self.allocator, src)) |src_ep| {
+                defer self.allocator.free(src_ep);
+                self.updatePeerEndpoint(ch.client_did, src_ep);
+            } else |_| {}
+        }
         const sess = qs.PeerSession.init(
             self.allocator,
             self.udp_fd,
@@ -568,11 +579,17 @@ pub const PeerManager = struct {
             ch.client_did,
             resolved_name,
         ) catch return;
+        if (is_relayed) sess.path = .relay;
 
         self.sessions.put(qs.cidToU64(srv_cid), sess) catch {
             sess.deinit();
             return;
         };
+
+        if (redeemed_invite != null) {
+            if (self.on_peer_joined) |cb| cb(self.hook_ctx, sess);
+        }
+        if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
 
         // Push current signed roster immediately over encrypted Stream 0.
         self.sendRosterSync(sess) catch {};
@@ -620,12 +637,23 @@ pub const PeerManager = struct {
             sh.server_did,
             sh.server_name,
         ) catch return;
+        if (self.isRelayedStorage(src)) sess.path = .relay;
 
         self.sessions.put(key, sess) catch {
             sess.deinit();
             return;
         };
+        if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
         pd.completed_session = sess;
+    }
+
+    fn isRelayedStorage(self: *const PeerManager, src: posix.sockaddr.storage) bool {
+        const cb = self.is_relay_local_port orelse return false;
+        if (src.family != posix.AF.INET) return false;
+        const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&src));
+        const ip = std.mem.bigToNative(u32, sin.addr);
+        if (ip != 0x7f000001) return false;
+        return cb(self.hook_ctx, std.mem.bigToNative(u16, sin.port));
     }
 
     fn handleCtrlFrame(

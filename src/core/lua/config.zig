@@ -135,8 +135,9 @@ pub const ExposeSpec = struct {
 pub const VpnConfig = struct {
     enable: bool = false,
     interface: []u8,
-    dns_enable: bool = true,
+    dns_enable: bool = false,
     dns_domain: []u8,
+    dns_port: u16 = 5354,
     exit_node: bool = false,
     subnets: std.ArrayList([]u8) = .empty,
 

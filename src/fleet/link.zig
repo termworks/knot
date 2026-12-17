@@ -554,6 +554,12 @@ pub fn queryTerminalSize() struct { rows: u16, cols: u16 } {
     return .{ .rows = 24, .cols = 80 };
 }
 
+var g_winch_pending = std.atomic.Value(bool).init(false);
+
+fn handleWinchSignal(_: linux.SIG) callconv(.c) void {
+    g_winch_pending.store(true, .release);
+}
+
 // Interactive PTY session streamed through the daemon's live NAT-punched QUIC socket.
 pub fn clientPtyOverFd(
     allocator: std.mem.Allocator,
@@ -561,9 +567,19 @@ pub fn clientPtyOverFd(
     cd: []const u8,
     cmd: []const u8,
 ) !u8 {
-    const sz = queryTerminalSize();
+    g_winch_pending.store(false, .release);
+    var prev_sa: linux.Sigaction = undefined;
+    var sa: linux.Sigaction = .{
+        .handler = .{ .handler = handleWinchSignal },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    _ = linux.sigaction(linux.SIG.WINCH, &sa, &prev_sa);
+    defer _ = linux.sigaction(linux.SIG.WINCH, &prev_sa, null);
+
+    var cur_sz = queryTerminalSize();
     const term = compat.getenv("TERM") orelse "xterm-256color";
-    const req = try attached.encodePtyReq(allocator, sz.rows, sz.cols, term, cd, cmd);
+    const req = try attached.encodePtyReq(allocator, cur_sz.rows, cur_sz.cols, term, cd, cmd);
     defer allocator.free(req);
     try writeAttachedFrameFd(stream_fd, .req_pty, req);
 
@@ -573,6 +589,17 @@ pub fn clientPtyOverFd(
     var in_tmp: [1024]u8 = undefined;
 
     while (true) {
+        if (g_winch_pending.swap(false, .acq_rel)) {
+            const new_sz = queryTerminalSize();
+            if (new_sz.rows != cur_sz.rows or new_sz.cols != cur_sz.cols) {
+                cur_sz = new_sz;
+                var wbuf: [4]u8 = undefined;
+                std.mem.writeInt(u16, wbuf[0..2], cur_sz.rows, .big);
+                std.mem.writeInt(u16, wbuf[2..4], cur_sz.cols, .big);
+                writeAttachedFrameFd(stream_fd, .winch, &wbuf) catch {};
+            }
+        }
+
         var fds = [_]posix.pollfd{
             .{ .fd = posix.STDIN_FILENO, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = stream_fd, .events = posix.POLL.IN, .revents = 0 },
@@ -619,16 +646,27 @@ pub fn clientCpPushOverFd(
     const data = try compat.readFileAlloc(allocator, local_path, 128 * 1024 * 1024);
     defer allocator.free(data);
 
-    const req = try attached.encodeCpPutReq(allocator, 0o644, remote_path);
+    const mode: u32 = blk: {
+        const st = std.Io.Dir.cwd().statFile(compat.io(), local_path, .{}) catch break :blk 0o644;
+        const perms = @as(u32, @backingInt(st.permissions)) & 0o777;
+        break :blk if (perms != 0) perms else 0o644;
+    };
+    const req = try attached.encodeCpPutReq(allocator, mode, remote_path);
     defer allocator.free(req);
     try writeAttachedFrameFd(stream_fd, .req_cp_put, req);
 
+    const show_prog = data.len >= 256 * 1024 and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
     var off: usize = 0;
     while (off < data.len) {
         const chunk = @min(data.len - off, 32 * 1024);
         try writeAttachedFrameFd(stream_fd, .data, data[off .. off + chunk]);
         off += chunk;
+        if (show_prog) {
+            const pct: usize = (off * 100) / data.len;
+            compat.printStderr(allocator, "\r  uploading {d}% ({d}/{d} KB)...", .{ pct, off / 1024, data.len / 1024 });
+        }
     }
+    if (show_prog) compat.writeStderr("\r\x1b[2K");
     try writeAttachedFrameFd(stream_fd, .eof, "");
 
     var rx_buf: std.ArrayList(u8) = .empty;

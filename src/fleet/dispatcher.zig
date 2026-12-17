@@ -29,6 +29,10 @@ pub const StreamDispatcher = struct {
     mgr_ref: ?*peer_mgr.PeerManager = null,
     extra_ctx: ?*anyopaque = null,
     on_extra_stream: ?ExtraStreamHandler = null,
+    lifecycle_ctx: ?*anyopaque = null,
+    on_peer_up: ?peer_mgr.SessionEventFn = null,
+    on_peer_down: ?peer_mgr.SessionEventFn = null,
+    on_peer_join: ?peer_mgr.SessionEventFn = null,
 
     pub fn init(allocator: std.mem.Allocator) StreamDispatcher {
         return .{
@@ -46,6 +50,10 @@ pub const StreamDispatcher = struct {
             m.on_datagram = null;
             m.on_raw_packet = null;
             m.on_session_closed = null;
+            m.on_session_opened = null;
+            m.on_peer_joined = null;
+            m.on_pump_relays = null;
+            m.is_relay_local_port = null;
         }
         for (self.ssh_streams.items) |s| s.deinit();
         self.ssh_streams.deinit(self.allocator);
@@ -67,11 +75,37 @@ pub const StreamDispatcher = struct {
         mgr.on_datagram = onDatagramCallback;
         mgr.on_raw_packet = onRawUdpCallback;
         mgr.on_session_closed = onSessionClosedCallback;
+        mgr.on_session_opened = onSessionOpenedCallback;
+        mgr.on_peer_joined = onPeerJoinedCallback;
+        mgr.on_pump_relays = onPumpRelaysCallback;
+        mgr.is_relay_local_port = isRelayLocalPortCallback;
+    }
+
+    fn onPumpRelaysCallback(ctx: ?*anyopaque, mgr: *peer_mgr.PeerManager) void {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        self.relay_client.pumpTunnels(mgr);
+    }
+
+    fn isRelayLocalPortCallback(ctx: ?*anyopaque, port: u16) bool {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return false));
+        return self.relay_client.isTunnelLocalPort(port);
+    }
+
+    fn onSessionOpenedCallback(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        if (self.on_peer_up) |cb| cb(self.lifecycle_ctx, sess);
+    }
+
+    fn onPeerJoinedCallback(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        if (self.on_peer_join) |cb| cb(self.lifecycle_ctx, sess);
     }
 
     fn onSessionClosedCallback(ctx: ?*anyopaque, dead: *qs.PeerSession) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        if (self.on_peer_down) |cb| cb(self.lifecycle_ctx, dead);
         self.relay_service.dropSession(dead);
+        self.relay_client.dropSession(dead);
         var i: usize = 0;
         while (i < self.ssh_streams.items.len) {
             if (self.ssh_streams.items[i].session == dead) {
@@ -140,7 +174,12 @@ pub const StreamDispatcher = struct {
                 self.proxy_streams.append(self.allocator, px) catch px.deinit();
             },
             .relay => {
-                self.relay_service.acceptStream(session, stream_id);
+                const is_relay_node = if (self.mgr_ref) |m| m.config.node_role == .relay else true;
+                if (is_relay_node) {
+                    self.relay_service.acceptStream(session, stream_id);
+                } else {
+                    self.relay_client.acceptIncomingBridge(session, stream_id);
+                }
             },
             else => {
                 if (self.on_extra_stream) |cb| cb(self.extra_ctx, session, stream_id, kind);
@@ -181,6 +220,32 @@ pub const StreamDispatcher = struct {
         }
         self.relay_service.tick(mgr);
         self.relay_client.tick(mgr, &self.ice_mgr);
+        self.relay_client.pumpTunnels(mgr);
+
+        // Dial any newly established blind relay tunnels.
+        var dial_tunnels: std.ArrayList(struct { did: []u8, port: u16 }) = .empty;
+        defer {
+            for (dial_tunnels.items) |dt| self.allocator.free(dt.did);
+            dial_tunnels.deinit(self.allocator);
+        }
+        for (self.relay_client.tunnels.items) |t| {
+            if (t.state == .bridging and t.dial_pending) {
+                t.dial_pending = false;
+                if (mgr.findSessionByDid(t.peer_did) == null) {
+                    const dup = self.allocator.dupe(u8, t.peer_did) catch continue;
+                    dial_tunnels.append(self.allocator, .{ .did = dup, .port = t.local_port }) catch self.allocator.free(dup);
+                }
+            }
+        }
+        for (dial_tunnels.items) |dt| {
+            var ep_buf: [32]u8 = undefined;
+            const ep = std.fmt.bufPrint(&ep_buf, "127.0.0.1:{d}", .{dt.port}) catch continue;
+            if (mgr.dial(ep, null, 2500)) |sess| {
+                sess.path = .relay;
+            } else |_| {
+                self.relay_client.dropPeerTunnel(dt.did);
+            }
+        }
 
         var ready_punches: std.ArrayList(ice_mod.PunchResult) = .empty;
         defer {
@@ -190,11 +255,23 @@ pub const StreamDispatcher = struct {
         self.ice_mgr.tick(mgr.udp_fd, &ready_punches);
         for (ready_punches.items) |p| {
             mgr.updatePeerEndpoint(p.target_did, p.endpoint);
-            if (p.controlling and mgr.findSessionByDid(p.target_did) == null) {
+            const existing = mgr.findSessionByDid(p.target_did);
+            const want_direct = existing == null or existing.?.path == .relay;
+            if (p.controlling and want_direct) {
                 if (mgr.dial(p.endpoint, null, 2000)) |sess| {
                     sess.rtt_ms = p.rtt_ms;
                     sess.path = .direct;
+                    self.relay_client.dropPeerTunnel(p.target_did);
                 } else |_| {}
+            }
+        }
+
+        // Immediately trigger blind relay fallback when a direct ICE hole-punch fails.
+        for (self.ice_mgr.punches.items) |p| {
+            if (p.state == .failed and p.controlling and mgr.findSessionByDid(p.target_did) == null) {
+                if (!self.relay_client.hasTunnelForDid(p.target_did)) {
+                    self.relay_client.initiateBridge(mgr, p.target_did) catch {};
+                }
             }
         }
     }
@@ -382,6 +459,7 @@ test "Slice 3 gate: L4 TCP port forward, expose, SOCKS5 CONNECT, and relay signa
         fn run(ctx: *@This()) void {
             var buf: [2048]u8 = undefined;
             while (!ctx.stop.load(.acquire)) {
+                if (!wire.pollFdReadable(ctx.fd, 10)) continue;
                 if (forward.acceptTcpNonblock(ctx.fd)) |cfd| {
                     defer compat.closeFd(cfd);
                     const dl = compat.nowMs() + 2000;
@@ -393,8 +471,6 @@ test "Slice 3 gate: L4 TCP port forward, expose, SOCKS5 CONNECT, and relay signa
                             break;
                         }
                     }
-                } else {
-                    compat.sleepMs(5);
                 }
             }
         }
@@ -474,7 +550,8 @@ test "Slice 3 gate: L4 TCP port forward, expose, SOCKS5 CONNECT, and relay signa
     try sess.transport.sendOnStream(exp_sid, "hello-expose");
     var exp_buf: [64]u8 = undefined;
     var exp_n: usize = 0;
-    for (0..100) |_| {
+    const exp_dl = compat.nowMs() + 2000;
+    while (compat.nowMs() < exp_dl) {
         try mgr_cli.tick(10);
         exp_n = sess.transport.receiveFromStream(exp_sid, &exp_buf) catch 0;
         if (exp_n > 0) break;
@@ -502,7 +579,8 @@ test "Slice 3 gate: L4 TCP port forward, expose, SOCKS5 CONNECT, and relay signa
     defer rx_total.deinit(allocator);
     var rtmp: [256]u8 = undefined;
 
-    for (0..150) |_| {
+    const s5_dl = compat.nowMs() + 3000;
+    while (compat.nowMs() < s5_dl) {
         try mgr_cli.tick(5);
         s5.tick(&mgr_cli, sess);
         if (wire.pollFdReadable(s5_cli, 5)) {
@@ -659,4 +737,126 @@ test "3-node relay-signaled libdice STUN + ICE hole-punch establishes direct P2P
     const gate_sess = mgr_tron.findSessionByDid(id_gate.did).?;
     const relay_exec_res = link.clientExec(allocator, &mgr_tron, gate_sess, "", "echo should-not-run", 1500);
     try std.testing.expect(relay_exec_res == error.RemoteExecFailed or relay_exec_res == error.ConnectionClosed);
+}
+
+test "3-node blind relay data-plane fallback bridges E2E encrypted QUIC exec when direct UDP is blocked" {
+    const allocator = std.testing.allocator;
+
+    var id_gate = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x74));
+    defer id_gate.deinit();
+    var id_a = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x75));
+    defer id_a.deinit();
+    var id_b = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x76));
+    defer id_b.deinit();
+
+    var cfg_gate = try makeSlice2Config(allocator, "gate");
+    defer cfg_gate.deinit();
+    cfg_gate.node_role = .relay;
+    var cfg_a = try makeSlice2Config(allocator, "sym-a");
+    defer cfg_a.deinit();
+    var cfg_b = try makeSlice2Config(allocator, "sym-b");
+    defer cfg_b.deinit();
+
+    var r_gate = try roster_mod.Roster.init(allocator, id_gate.did);
+    defer r_gate.deinit();
+    var r_a = try roster_mod.Roster.init(allocator, id_a.did);
+    defer r_a.deinit();
+    var r_b = try roster_mod.Roster.init(allocator, id_b.did);
+    defer r_b.deinit();
+
+    var inv_gate = invite_mod.InviteStore.init(allocator);
+    defer inv_gate.deinit();
+    var inv_a = invite_mod.InviteStore.init(allocator);
+    defer inv_a.deinit();
+    var inv_b = invite_mod.InviteStore.init(allocator);
+    defer inv_b.deinit();
+
+    var mgr_gate = try peer_mgr.PeerManager.init(allocator, &id_gate, &cfg_gate, &r_gate, &inv_gate, "127.0.0.1:0");
+    defer mgr_gate.deinit();
+    var disp_gate = StreamDispatcher.init(allocator);
+    defer disp_gate.deinit();
+    disp_gate.attach(&mgr_gate);
+
+    var mgr_a = try peer_mgr.PeerManager.init(allocator, &id_a, &cfg_a, &r_a, &inv_a, "127.0.0.1:0");
+    defer mgr_a.deinit();
+    var disp_a = StreamDispatcher.init(allocator);
+    defer disp_a.deinit();
+    disp_a.attach(&mgr_a);
+
+    var mgr_b = try peer_mgr.PeerManager.init(allocator, &id_b, &cfg_b, &r_b, &inv_b, "127.0.0.1:0");
+    defer mgr_b.deinit();
+    var disp_b = StreamDispatcher.init(allocator);
+    defer disp_b.deinit();
+    disp_b.attach(&mgr_b);
+
+    var tok_a = try invite_mod.mintInvite(allocator, &id_gate, .{
+        .inviter_addr = mgr_gate.listen_addr,
+        .name = "sym-a",
+        .allow = &.{"*"},
+    });
+    defer tok_a.deinit(allocator);
+    try inv_gate.add(try tok_a.clone(allocator));
+
+    var tok_b = try invite_mod.mintInvite(allocator, &id_gate, .{
+        .inviter_addr = mgr_gate.listen_addr,
+        .name = "sym-b",
+        .allow = &.{"*"},
+    });
+    defer tok_b.deinit(allocator);
+    try inv_gate.add(try tok_b.clone(allocator));
+
+    var stop = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+    var gate_ctx = LoopCtx{ .mgr = &mgr_gate, .disp = &disp_gate, .stop = &stop };
+    const th_gate = try std.Thread.spawn(.{}, LoopCtx.run, .{&gate_ctx});
+    defer {
+        stop.store(true, .release);
+        th_gate.join();
+    }
+
+    _ = try mgr_a.dial(mgr_gate.listen_addr, &tok_a, 2000);
+    _ = try mgr_b.dial(mgr_gate.listen_addr, &tok_b, 2000);
+
+    // Prevent auto direct ICE punching in this test so we isolate pure blind relay data-plane tunneling.
+    disp_a.relay_client.last_auto_punch_ms = compat.nowMs() + 60_000;
+    disp_b.relay_client.last_auto_punch_ms = compat.nowMs() + 60_000;
+
+    var b_ctx = LoopCtx{ .mgr = &mgr_b, .disp = &disp_b, .stop = &stop };
+    const th_b = try std.Thread.spawn(.{}, LoopCtx.run, .{&b_ctx});
+    defer {
+        stop.store(true, .release);
+        th_b.join();
+    }
+
+    // Explicitly initiate a blind relay bridge through gate from sym-a to sym-b.
+    try disp_a.relay_client.initiateBridge(&mgr_a, id_b.did);
+
+    const deadline = compat.nowMs() + 4000;
+    var relayed_sess: ?*qs.PeerSession = null;
+    while (compat.nowMs() < deadline) {
+        try mgr_a.tick(5);
+        disp_a.tick(&mgr_a);
+        if (mgr_a.findSessionByDid(id_b.did)) |s| {
+            relayed_sess = s;
+            break;
+        }
+    }
+
+    try std.testing.expect(relayed_sess != null);
+    try std.testing.expectEqualStrings("relay", relayed_sess.?.path.asStr());
+
+    var res = try link.clientExec(allocator, &mgr_a, relayed_sess.?, "", "echo blind-relay-ok", 3000);
+    defer res.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expectEqualStrings("blind-relay-ok\n", res.stdout);
 }

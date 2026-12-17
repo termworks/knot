@@ -336,43 +336,83 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (failed > 0) std.process.exit(1);
 }
 
+fn collectLocalFiles(allocator: std.mem.Allocator, base_dir: []const u8, rel_prefix: []const u8, out: *std.ArrayList([]u8)) !void {
+    const open_path = if (rel_prefix.len == 0)
+        try allocator.dupe(u8, base_dir)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, rel_prefix });
+    defer allocator.free(open_path);
+
+    var dir = try std.Io.Dir.cwd().openDir(compat.io(), open_path, .{ .iterate = true });
+    defer dir.close(compat.io());
+    var it = dir.iterate();
+    while (try it.next(compat.io())) |entry| {
+        const child_rel = if (rel_prefix.len == 0)
+            try allocator.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, entry.name });
+        if (entry.kind == .directory) {
+            defer allocator.free(child_rel);
+            try collectLocalFiles(allocator, base_dir, child_rel, out);
+        } else if (entry.kind == .file) {
+            try out.append(allocator, child_rel);
+        } else {
+            allocator.free(child_rel);
+        }
+    }
+}
+
 pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var parsed = try cli.parse(allocator, args, &.{ "config", "timeout" });
     defer parsed.deinit();
 
     if (parsed.positionals.items.len < 2) {
-        ui.printErr(allocator, "usage: knot cp <local> <peer:remote> | <peer:remote> <local>", .{});
+        ui.printErr(allocator, "usage: knot cp [-r] <local> <peer:remote> | <peer:remote> <local>", .{});
         ui.printHintStderr(allocator, "run `knot cp -h` for examples", .{});
         std.process.exit(2);
     }
+    const recursive = parsed.hasFlag("r") or parsed.hasFlag("recursive");
     const src = parsed.positionals.items[0];
     const dst = parsed.positionals.items[1];
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 30_000;
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
-    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
-    defer rt.deinit();
-    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
-    defer id.deinit();
-    const rp = try p.rosterLockFile();
-    defer allocator.free(rp);
-    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
-    defer roster.deinit();
-    var invites = invite_mod.InviteStore.init(allocator);
-    defer invites.deinit();
-
-    var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
-    defer mgr.deinit();
-
     const st = ui.Style.init();
     var sz_buf: [32]u8 = undefined;
     const sock = try p.socketFile();
     defer allocator.free(sock);
+
     if (std.mem.indexOfScalar(u8, dst, ':')) |colon| {
         const peer_q = dst[0..colon];
         const remote_path = dst[colon + 1 ..];
         const start = compat.nowMs();
+        if (recursive and compat.dirExists(src)) {
+            var rels: std.ArrayList([]u8) = .empty;
+            defer {
+                for (rels.items) |r| allocator.free(r);
+                rels.deinit(allocator);
+            }
+            try collectLocalFiles(allocator, src, "", &rels);
+            var total_bytes: usize = 0;
+            for (rels.items) |rel| {
+                const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src, rel });
+                defer allocator.free(lpath);
+                const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
+                defer allocator.free(rpath);
+                var ds = try client.openDaemonStream(allocator, sock, peer_q, .ssh);
+                defer ds.deinit(allocator);
+                total_bytes += try link.clientCpPushOverFd(allocator, ds.fd, lpath, rpath);
+            }
+            const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+            ui.printOk(allocator, "pushed {d} files ({s}{s}{s}) {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                rels.items.len, st.ok(),     ui.formatBytes(&sz_buf, total_bytes), st.reset(),
+                st.info(),      st.reset(),  st.bold(),                            peer_q,
+                st.reset(),     remote_path, st.mute(),                            elapsed,
+                st.reset(),
+            });
+            return;
+        }
         if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
@@ -386,6 +426,20 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             });
             return;
         } else |_| {}
+
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        const rp = try p.rosterLockFile();
+        defer allocator.free(rp);
+        var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
+        defer roster.deinit();
+        var invites = invite_mod.InviteStore.init(allocator);
+        defer invites.deinit();
+        var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
+        defer mgr.deinit();
+
         var target = try resolvePeerEndpoint(allocator, &roster, peer_q);
         defer target.deinit(allocator);
         const sess = try mgr.dial(target.endpoint, null, 5000);
@@ -401,6 +455,38 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const peer_q = src[0..colon];
         const remote_path = src[colon + 1 ..];
         const start = compat.nowMs();
+        if (recursive) {
+            const list_cmd = try std.fmt.allocPrint(allocator, "cd '{s}' && find . -type f | sed 's|^\\./||'", .{remote_path});
+            defer allocator.free(list_cmd);
+            if (tryDaemonExec(allocator, sock, peer_q, "", list_cmd, timeout_ms)) |list_val| {
+                var list_res = list_val;
+                defer list_res.deinit(allocator);
+                if (list_res.exit_code != 0) return error.RemoteCpFailed;
+                var total_bytes: usize = 0;
+                var file_count: usize = 0;
+                var it = std.mem.splitScalar(u8, list_res.stdout, '\n');
+                while (it.next()) |raw_rel| {
+                    const rel = std.mem.trim(u8, raw_rel, " \t\r");
+                    if (rel.len == 0 or std.mem.indexOf(u8, rel, "..") != null) continue;
+                    const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
+                    defer allocator.free(rpath);
+                    const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, rel });
+                    defer allocator.free(lpath);
+                    var ds = try client.openDaemonStream(allocator, sock, peer_q, .ssh);
+                    defer ds.deinit(allocator);
+                    total_bytes += try link.clientCpPullOverFd(allocator, ds.fd, rpath, lpath);
+                    file_count += 1;
+                }
+                const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+                ui.printOk(allocator, "pulled {d} files ({s}{s}{s}) {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                    file_count, st.ok(),     ui.formatBytes(&sz_buf, total_bytes), st.reset(),
+                    st.ok(),    st.reset(),  st.bold(),                            peer_q,
+                    st.reset(), remote_path, st.mute(),                            elapsed,
+                    st.reset(),
+                });
+                return;
+            }
+        }
         if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
@@ -414,6 +500,20 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             });
             return;
         } else |_| {}
+
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        const rp = try p.rosterLockFile();
+        defer allocator.free(rp);
+        var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
+        defer roster.deinit();
+        var invites = invite_mod.InviteStore.init(allocator);
+        defer invites.deinit();
+        var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
+        defer mgr.deinit();
+
         var target = try resolvePeerEndpoint(allocator, &roster, peer_q);
         defer target.deinit(allocator);
         const sess = try mgr.dial(target.endpoint, null, 5000);

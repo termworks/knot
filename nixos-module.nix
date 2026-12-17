@@ -18,7 +18,7 @@ let
 
     knot.vpn.enable = ${if cfg.vpn.enable then "true" else "false"}
     knot.vpn.interface = ${luaStr cfg.vpn.interface}
-    knot.vpn.dns = { enable = ${if cfg.vpn.dns.enable then "true" else "false"}, domain = ${luaStr cfg.vpn.dns.domain} }
+    knot.vpn.dns = { enable = ${if cfg.vpn.dns.enable then "true" else "false"}, domain = ${luaStr cfg.vpn.dns.domain}, port = ${toString cfg.vpn.dns.port} }
     knot.vpn.exit_node = ${if cfg.vpn.exitNode then "true" else "false"}
     knot.vpn.subnets = ${luaList cfg.vpn.subnets}
 
@@ -92,8 +92,8 @@ in
       dns = {
         enable = lib.mkOption {
           type = lib.types.bool;
-          default = true;
-          description = "Enable local MagicDNS responder for *.knot.";
+          default = false;
+          description = "Opt-in local MagicDNS responder for *.knot (disabled by default so knot never touches system DNS).";
         };
 
         domain = lib.mkOption {
@@ -134,7 +134,7 @@ in
 
     networking.firewall.allowedUDPPorts = lib.mkIf cfg.openFirewall [ cfg.port ];
 
-    services.resolved = lib.mkIf (cfg.vpn.enable && cfg.vpn.dns.enable) {
+    services.resolved = lib.mkIf cfg.vpn.dns.enable {
       enable = true;
       extraConfig = ''
         [Resolve]
@@ -151,7 +151,8 @@ in
 
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/knot daemon --system --config /etc/knot/init.lua"
-          + lib.optionalString (cfg.role == "relay") " --relay";
+          + lib.optionalString (cfg.role == "relay") " --relay"
+          + lib.optionalString cfg.vpn.dns.enable " --dns --dns-port ${toString cfg.vpn.dns.port}";
         Restart = "on-failure";
         RestartSec = "2s";
         StateDirectory = "knot";

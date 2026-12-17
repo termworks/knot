@@ -23,7 +23,7 @@ pub const KnotPrelude: [:0]const u8 =
     \\knot.vpn = {
     \\  enable = false,
     \\  interface = "knot0",
-    \\  dns = { enable = true, domain = "knot" },
+    \\  dns = { enable = false, domain = "knot", port = 5354 },
     \\  exit_node = false,
     \\  subnets = {},
     \\}
@@ -81,7 +81,7 @@ pub const KnotPrelude: [:0]const u8 =
     \\  },
     \\}
     \\
-    \\knot.on = { _peer_join = {}, _peer_connect = {}, _sync = {} }
+    \\knot.on = { _peer_join = {}, _peer_connect = {}, _peer_up = {}, _peer_down = {} }
     \\local function add_hook(bucket, fn, name)
     \\  if type(fn) ~= "function" then
     \\    error("knot.on." .. name .. " requires a function", 3)
@@ -90,7 +90,8 @@ pub const KnotPrelude: [:0]const u8 =
     \\end
     \\function knot.on.peer_join(fn) add_hook(knot.on._peer_join, fn, "peer_join") end
     \\function knot.on.peer_connect(fn) add_hook(knot.on._peer_connect, fn, "peer_connect") end
-    \\function knot.on.sync(fn) add_hook(knot.on._sync, fn, "sync") end
+    \\function knot.on.peer_up(fn) add_hook(knot.on._peer_up, fn, "peer_up") end
+    \\function knot.on.peer_down(fn) add_hook(knot.on._peer_down, fn, "peer_down") end
     \\
     \\_G.knot = knot
     \\package.loaded["knot"] = knot
@@ -108,10 +109,10 @@ pub const StarterInitLua =
     \\-- knot.relays = { "hive.bresilla.com:7443" }
     \\-- knot.fallback.http3 = true
     \\
-    \\-- Overlay VPN (libvine — active in system mode, ignored in --userspace)
+    \\-- Overlay VPN (libvine — active in --system / --tun mode; DNS is opt-in only)
     \\-- knot.vpn.enable = true
     \\-- knot.vpn.interface = "knot0"
-    \\-- knot.vpn.dns = { enable = true, domain = "knot" }
+    \\-- knot.vpn.dns = { enable = false, domain = "knot", port = 5354 }
     \\-- knot.vpn.exit_node = false
     \\-- knot.vpn.subnets = {}
     \\
@@ -122,8 +123,9 @@ pub const StarterInitLua =
     \\-- }
     \\
     \\-- Lifecycle hooks
+    \\-- knot.on.peer_up(function(peer) end)
+    \\-- knot.on.peer_down(function(peer) end)
     \\-- knot.on.peer_join(function(peer) end)
-    \\-- knot.on.sync(function(report) end)
     \\
 ;
 
@@ -392,8 +394,9 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     var vpn = cfg.VpnConfig{
         .enable = false,
         .interface = try allocator.dupe(u8, "knot0"),
-        .dns_enable = true,
+        .dns_enable = false,
         .dns_domain = try allocator.dupe(u8, "knot"),
+        .dns_port = 5354,
         .exit_node = false,
     };
     _ = lua.getField(root_idx, "vpn");
@@ -407,9 +410,11 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         _ = lua.getField(vidx, "dns");
         if (lua.typeOf(-1) == .table) {
             const didx = lua.getTop();
-            vpn.dns_enable = getBoolField(lua, didx, "enable", true);
+            vpn.dns_enable = getBoolField(lua, didx, "enable", false);
             allocator.free(vpn.dns_domain);
             vpn.dns_domain = try getStrField(allocator, lua, didx, "domain", "knot");
+            const dp = getIntField(lua, didx, "port", 5354);
+            if (dp > 0 and dp <= 65535) vpn.dns_port = @intCast(dp);
         }
         lua.pop(1);
     }
@@ -557,7 +562,11 @@ test "lua runtime loads registration-style init.lua and hooks" {
         \\knot.acl["dev"] = { match = { tag = "dev" }, allow = { "ssh", "pipe:*" } }
         \\knot.tunnel["pg"] = { peer = "core", kind = "local", spec = "5432:127.0.0.1:5432" }
         \\__hook_peer = ""
+        \\__hook_up = ""
+        \\__hook_down = ""
         \\knot.on.peer_join(function(p) __hook_peer = p.name end)
+        \\knot.on.peer_up(function(p) __hook_up = p.name .. ":" .. p.path end)
+        \\knot.on.peer_down(function(p) __hook_down = p.name end)
     ;
     var rt = try LuaRuntime.initFromSource(allocator, script);
     defer rt.deinit();
@@ -566,6 +575,7 @@ test "lua runtime loads registration-style init.lua and hooks" {
     try std.testing.expectEqual(cfg.NodeRole.admin, rt.config.node_role);
     try std.testing.expectEqualStrings("0.0.0.0:7444", rt.config.listen);
     try std.testing.expect(rt.config.vpn.enable);
+    try std.testing.expect(!rt.config.vpn.dns_enable);
     try std.testing.expect(rt.config.findTool("desk") != null);
     try std.testing.expect(rt.config.findTool("hexe") != null);
     try std.testing.expect(rt.config.findTunnel("pg") != null);
@@ -578,4 +588,14 @@ test "lua runtime loads registration-style init.lua and hooks" {
     _ = rt.lua.getGlobal("__hook_peer");
     defer rt.lua.pop(1);
     try std.testing.expectEqualStrings("laptop", try rt.lua.toString(-1));
+
+    rt.fireHook("_peer_up", &.{ .{ "name", "nova" }, .{ "path", "direct" } });
+    _ = rt.lua.getGlobal("__hook_up");
+    defer rt.lua.pop(1);
+    try std.testing.expectEqualStrings("nova:direct", try rt.lua.toString(-1));
+
+    rt.fireHook("_peer_down", &.{.{ "name", "nova" }});
+    _ = rt.lua.getGlobal("__hook_down");
+    defer rt.lua.pop(1);
+    try std.testing.expectEqualStrings("nova", try rt.lua.toString(-1));
 }
