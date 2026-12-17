@@ -15,6 +15,7 @@ pub const InviteToken = struct {
     tags: std.ArrayList([]u8) = .empty,
     allow: std.ArrayList([]u8) = .empty,
     expires_at: i64,
+    peer_ttl_sec: i64 = 0,
     sig_b64: []u8,
 
     pub fn deinit(self: *InviteToken, allocator: std.mem.Allocator) void {
@@ -39,6 +40,7 @@ pub const InviteToken = struct {
             .name = try allocator.dupe(u8, self.name),
             .role = self.role,
             .expires_at = self.expires_at,
+            .peer_ttl_sec = self.peer_ttl_sec,
             .sig_b64 = try allocator.dupe(u8, self.sig_b64),
         };
         errdefer out.deinit(allocator);
@@ -54,6 +56,24 @@ pub const InviteToken = struct {
         defer allocator.free(tags_j);
         const allow_j = try std.mem.join(allocator, ",", self.allow.items);
         defer allocator.free(allow_j);
+        if (self.peer_ttl_sec > 0) {
+            return std.fmt.allocPrint(
+                allocator,
+                "knot-invite/1\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}\npeer_ttl={d}",
+                .{
+                    self.id,
+                    self.inviter_did,
+                    self.inviter_addr,
+                    sec_b64,
+                    self.name,
+                    self.role.asStr(),
+                    tags_j,
+                    allow_j,
+                    self.expires_at,
+                    self.peer_ttl_sec,
+                },
+            );
+        }
         return std.fmt.allocPrint(
             allocator,
             "knot-invite/1\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}",
@@ -114,6 +134,10 @@ pub const InviteToken = struct {
         }
         try out.appendSlice(allocator, "],\"expires_at\":");
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.expires_at}));
+        if (self.peer_ttl_sec > 0) {
+            try out.appendSlice(allocator, ",\"peer_ttl\":");
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.peer_ttl_sec}));
+        }
         try out.appendSlice(allocator, ",\"sig\":");
         try wire.jsonEscapeAppend(allocator, &out, self.sig_b64);
         try out.append(allocator, '}');
@@ -167,6 +191,11 @@ pub const InviteToken = struct {
         if (sec_len != 32) return error.InvalidInvite;
         try std.base64.standard.Decoder.decode(&secret, sec_b64);
 
+        const peer_ttl: i64 = blk: {
+            if (obj.get("peer_ttl")) |pv| if (pv == .integer and pv.integer > 0) break :blk pv.integer;
+            break :blk 0;
+        };
+
         var tok = InviteToken{
             .version = 1,
             .id = try allocator.dupe(u8, id_s),
@@ -176,6 +205,7 @@ pub const InviteToken = struct {
             .name = try allocator.dupe(u8, name_s),
             .role = config_mod.NodeRole.parse(role_s),
             .expires_at = exp_v.integer,
+            .peer_ttl_sec = peer_ttl,
             .sig_b64 = try allocator.dupe(u8, sig_s),
         };
         errdefer tok.deinit(allocator);
@@ -196,6 +226,7 @@ pub const MintParams = struct {
     tags: []const []const u8 = &.{},
     allow: []const []const u8 = &.{},
     ttl_sec: i64 = 15 * 60,
+    peer_ttl_sec: i64 = 0,
 };
 
 pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIdentity, params: MintParams) !InviteToken {
@@ -220,6 +251,7 @@ pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIden
         .name = try allocator.dupe(u8, params.name),
         .role = params.role,
         .expires_at = compat.nowSec() + params.ttl_sec,
+        .peer_ttl_sec = params.peer_ttl_sec,
         .sig_b64 = try allocator.dupe(u8, ""),
     };
     errdefer tok.deinit(allocator);
@@ -259,6 +291,7 @@ pub fn parseTtlSec(spec: []const u8) !i64 {
         'm' => n * 60,
         'h' => n * 3600,
         'd' => n * 86400,
+        'w' => n * 7 * 86400,
         else => error.InvalidTtl,
     };
 }
@@ -386,4 +419,34 @@ test "invite mint, uri encode/decode, verify, and one-time redeem" {
     defer redeemed.deinit(allocator);
     // One-time use: second redemption must fail.
     try std.testing.expect(store.redeem(decoded.id, joiner.did, xpub, nonce, proof) == null);
+}
+
+test "invite peer_ttl_sec is signed, round-trips in URI, and rejects tampering" {
+    const allocator = std.testing.allocator;
+    var inviter = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x33));
+    defer inviter.deinit();
+
+    try std.testing.expectEqual(@as(i64, 14 * 86400), try parseTtlSec("2w"));
+    try std.testing.expectEqual(@as(i64, 3 * 86400), try parseTtlSec("3d"));
+
+    var tok = try mintInvite(allocator, &inviter, .{
+        .inviter_addr = "127.0.0.1:7443",
+        .name = "guest",
+        .ttl_sec = 300,
+        .peer_ttl_sec = 3 * 86400,
+    });
+    defer tok.deinit(allocator);
+    try std.testing.expect(tok.verify(allocator));
+
+    const uri = try tok.toUri(allocator);
+    defer allocator.free(uri);
+
+    var decoded = try InviteToken.fromUri(allocator, uri);
+    defer decoded.deinit(allocator);
+    try std.testing.expect(decoded.verify(allocator));
+    try std.testing.expectEqual(@as(i64, 3 * 86400), decoded.peer_ttl_sec);
+
+    // Tampering with peer_ttl_sec must invalidate the Ed25519 signature.
+    decoded.peer_ttl_sec = 0;
+    try std.testing.expect(!decoded.verify(allocator));
 }

@@ -11,9 +11,10 @@ const invite_mod = @import("../mesh/invite.zig");
 const wire = @import("../mesh/wire.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const client = @import("client.zig");
+const daemon_cmd = @import("daemon_cmd.zig");
 
 pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "name", "tags", "allow", "role", "ttl", "addr" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "name", "tags", "allow", "role", "ttl", "addr", "for", "expires", "lease" });
     defer parsed.deinit();
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
@@ -28,6 +29,8 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     const ttl_label = parsed.getValue("ttl") orelse "15m";
     const ttl_sec = try invite_mod.parseTtlSec(ttl_label);
+    const lease_label = parsed.getValue("for") orelse parsed.getValue("expires") orelse parsed.getValue("lease");
+    const peer_ttl_sec: i64 = if (lease_label) |ll| try invite_mod.parseTtlSec(ll) else 0;
     const addr = parsed.getValue("addr") orelse blk: {
         if (rt.config.relays.items.len > 0) break :blk rt.config.relays.items[0];
         const hp = try wire.parseHostPort(rt.config.listen, 7443);
@@ -52,6 +55,7 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         .tags = tags.items,
         .allow = allow.items,
         .ttl_sec = ttl_sec,
+        .peer_ttl_sec = peer_ttl_sec,
     });
     defer tok.deinit(allocator);
 
@@ -72,6 +76,11 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         try wire.jsonEscapeAppend(allocator, &out, tok.id);
         try out.appendSlice(allocator, ",\"uri\":");
         try wire.jsonEscapeAppend(allocator, &out, uri);
+        if (peer_ttl_sec > 0) {
+            var nbuf: [32]u8 = undefined;
+            try out.appendSlice(allocator, ",\"peer_ttl\":");
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{peer_ttl_sec}));
+        }
         try out.append(allocator, '}');
         compat.printStdout(allocator, "{s}\n", .{out.items});
         return;
@@ -87,7 +96,12 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
     ui.printRule(allocator, 68);
     if (invite_name.len > 0) ui.printFactColored(allocator, "name", .accent, invite_name);
     ui.printFactColored(allocator, "address", .info, addr);
-    ui.printFactColored(allocator, "expires in", .warn, ttl_label);
+    ui.printFactColored(allocator, "invite ttl", .warn, ttl_label);
+    if (lease_label) |ll| {
+        var lbuf: [64]u8 = undefined;
+        const ldesc = std.fmt.bufPrint(&lbuf, "{s} (auto-expires & disconnects)", .{ll}) catch ll;
+        ui.printFactColored(allocator, "peer lease", .pink, ldesc);
+    }
     if (tags.items.len > 0) {
         const joined = try std.mem.join(allocator, ", ", tags.items);
         defer allocator.free(joined);
@@ -99,16 +113,22 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         ui.printFactColored(allocator, "allow", .ok, joined);
     }
     compat.printStdout(allocator, "\n  {s}{s}{s}{s}\n\n", .{ st.ok(), st.bold(), uri, st.reset() });
-    ui.printHint(allocator, "run on the new machine: knot join '{s}'", .{uri});
+    if (peer_ttl_sec > 0) {
+        ui.printHint(allocator, "zero-trace guest join: knot join '{s}' --ephemeral", .{uri});
+        ui.printHint(allocator, "standard join:         knot join '{s}'", .{uri});
+    } else {
+        ui.printHint(allocator, "run on the new machine: knot join '{s}'", .{uri});
+        ui.printHint(allocator, "zero-trace guest join:  knot join '{s}' --ephemeral", .{uri});
+    }
     ui.printHint(allocator, "tip: pipe directly or pass --raw for just the URI", .{});
 }
 
 pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "timeout" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "timeout", "listen", "cidr", "dns-port" });
     defer parsed.deinit();
 
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot join <knot://...>", .{});
+        ui.printErr(allocator, "usage: knot join <knot://...> [--ephemeral]", .{});
         ui.printHintStderr(allocator, "run `knot join -h` for options and examples", .{});
         std.process.exit(2);
     }
@@ -119,6 +139,38 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
         ui.printErr(allocator, "invite token signature invalid or expired", .{});
         ui.printHintStderr(allocator, "ask the inviter to mint a fresh token with `knot invite`", .{});
         std.process.exit(1);
+    }
+
+    // Zero-trace guest mode: launch an in-memory ephemeral daemon that joins immediately and writes nothing to disk.
+    if (parsed.hasFlag("ephemeral")) {
+        var fwd: std.ArrayList([]const u8) = .empty;
+        defer fwd.deinit(allocator);
+        try fwd.append(allocator, "--ephemeral");
+        try fwd.append(allocator, "--join");
+        try fwd.append(allocator, uri);
+        if (parsed.hasFlag("system")) try fwd.append(allocator, "--system") else try fwd.append(allocator, "--userspace");
+        if (parsed.hasFlag("tun")) try fwd.append(allocator, "--tun");
+        if (parsed.hasFlag("dns")) try fwd.append(allocator, "--dns");
+        if (parsed.getValue("config")) |v| {
+            try fwd.append(allocator, "--config");
+            try fwd.append(allocator, v);
+        }
+        if (parsed.getValue("listen")) |v| {
+            try fwd.append(allocator, "--listen");
+            try fwd.append(allocator, v);
+        } else {
+            try fwd.append(allocator, "--listen");
+            try fwd.append(allocator, "0.0.0.0:0");
+        }
+        if (parsed.getValue("cidr")) |v| {
+            try fwd.append(allocator, "--cidr");
+            try fwd.append(allocator, v);
+        }
+        if (parsed.getValue("dns-port")) |v| {
+            try fwd.append(allocator, "--dns-port");
+            try fwd.append(allocator, v);
+        }
+        return daemon_cmd.handleDaemon(allocator, fwd.items);
     }
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
@@ -201,7 +253,8 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                     for (items) |item| {
                         if (item != .object) continue;
                         const status = getStr(item.object, "status") orelse "trusted";
-                        if (!show_all and !std.mem.eql(u8, status, "trusted")) continue;
+                        const expired = if (item.object.get("expired")) |ev| (ev == .bool and ev.bool) else false;
+                        if (!show_all and (!std.mem.eql(u8, status, "trusted") or expired)) continue;
                         visible_count += 1;
                     }
 
@@ -230,10 +283,13 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                     defer row_slices.deinit(allocator);
 
                     var idx: usize = 0;
+                    const now_sec = compat.nowSec();
                     for (items) |item| {
                         if (item != .object) continue;
                         const status = getStr(item.object, "status") orelse "trusted";
-                        if (!show_all and !std.mem.eql(u8, status, "trusted")) continue;
+                        const expired = if (item.object.get("expired")) |ev| (ev == .bool and ev.bool) else false;
+                        const expires_at: i64 = if (item.object.get("expires_at")) |xv| (if (xv == .integer) xv.integer else 0) else 0;
+                        if (!show_all and (!std.mem.eql(u8, status, "trusted") or expired)) continue;
                         const name = getStr(item.object, "name") orelse "?";
                         const role = getStr(item.object, "role") orelse "peer";
                         const ip4 = getStr(item.object, "overlay_ipv4") orelse "-";
@@ -247,10 +303,7 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                         try owned.append(allocator, name_c);
                         const role_c = try ui.badge(allocator, st, role, ui.Style.roleKind(role));
                         try owned.append(allocator, role_c);
-                        const state_c = if (std.mem.eql(u8, status, "trusted"))
-                            try ui.paint(allocator, st, st.ok(), "● trusted")
-                        else
-                            try ui.paint(allocator, st, st.bad(), "✗ revoked");
+                        const state_c = try formatPeerState(allocator, st, status, expires_at, expired, now_sec);
                         try owned.append(allocator, state_c);
                         const ip_c = try ui.paint(allocator, st, st.info(), ip4);
                         try owned.append(allocator, ip_c);
@@ -297,9 +350,10 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
         return;
     }
 
+    const now_sec = compat.nowSec();
     var visible: usize = 0;
     for (roster.peers.items) |peer| {
-        if (!show_all and peer.status != .trusted) continue;
+        if (!show_all and !peer.isActive(now_sec)) continue;
         visible += 1;
     }
 
@@ -331,16 +385,13 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
 
     var idx: usize = 0;
     for (roster.peers.items) |peer| {
-        if (!show_all and peer.status != .trusted) continue;
+        if (!show_all and !peer.isActive(now_sec)) continue;
         const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), peer.name, st.reset() });
         try owned.append(allocator, name_c);
         const role_s = peer.role.asStr();
         const role_c = try ui.badge(allocator, st, role_s, ui.Style.roleKind(role_s));
         try owned.append(allocator, role_c);
-        const state_c = if (peer.status == .trusted)
-            try ui.paint(allocator, st, st.ok(), "● trusted")
-        else
-            try ui.paint(allocator, st, st.bad(), "✗ revoked");
+        const state_c = try formatPeerState(allocator, st, peer.status.asStr(), peer.expires_at, peer.isExpired(now_sec), now_sec);
         try owned.append(allocator, state_c);
         const ip_c = try ui.paint(allocator, st, st.info(), peer.overlay_ipv4);
         try owned.append(allocator, ip_c);
@@ -541,8 +592,9 @@ pub fn handleCheck(allocator: std.mem.Allocator, args: []const []const u8) !void
     var checked: usize = 0;
     var failures: usize = 0;
 
+    const now_sec = compat.nowSec();
     for (roster.peers.items) |peer| {
-        if (peer.status != .trusted) continue;
+        if (!peer.isActive(now_sec)) continue;
         if (std.mem.eql(u8, peer.did, id.did)) continue;
         if (target_q) |q| {
             if (!std.mem.eql(u8, peer.name, q) and !std.mem.eql(u8, peer.did, q)) continue;
@@ -577,6 +629,29 @@ pub fn handleCheck(allocator: std.mem.Allocator, args: []const []const u8) !void
         ui.printErr(allocator, "{d}/{d} peers reachable ({d} failed)", .{ checked - failures, checked, failures });
         std.process.exit(1);
     }
+}
+
+fn formatPeerState(
+    allocator: std.mem.Allocator,
+    st: ui.Style,
+    status: []const u8,
+    expires_at: i64,
+    expired: bool,
+    now_sec: i64,
+) ![]u8 {
+    if (std.mem.eql(u8, status, "revoked")) {
+        return ui.paint(allocator, st, st.bad(), "✗ revoked");
+    }
+    if (expired or std.mem.eql(u8, status, "expired")) {
+        return ui.paint(allocator, st, st.bad(), "✗ expired");
+    }
+    if (expires_at > 0) {
+        var dbuf: [32]u8 = undefined;
+        const lbl = try std.fmt.allocPrint(allocator, "◐ {s}", .{ui.formatDuration(&dbuf, expires_at - now_sec)});
+        defer allocator.free(lbl);
+        return ui.paint(allocator, st, st.warn(), lbl);
+    }
+    return ui.paint(allocator, st, st.ok(), "● trusted");
 }
 
 fn splitCsv(allocator: std.mem.Allocator, raw: ?[]const u8) !std.ArrayList([]u8) {

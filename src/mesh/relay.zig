@@ -325,6 +325,7 @@ pub const RelayService = struct {
         if (std.mem.eql(u8, op, "bridge")) {
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const target_sess = mgr.findSessionByNameOrDid(target) orelse return error.TargetOffline;
+            if (!mgr.roster.isTrustedDid(target_sess.peer_did)) return error.TargetOffline;
 
             // Open a paired 0x50 relay stream to the target peer and splice full-duplex bytes.
             const b_sid = try target_sess.transport.openStream();
@@ -734,8 +735,9 @@ pub const RelayClient = struct {
         // Proactively initiate ICE hole-punching to offline peers, or fall back to blind relay when punch failed.
         if (self.last_auto_punch_ms == 0 or now - self.last_auto_punch_ms >= 10_000) {
             self.last_auto_punch_ms = now;
+            const now_sec = compat.nowSec();
             for (mgr.roster.peers.items) |peer| {
-                if (peer.status != .trusted) continue;
+                if (!peer.isActive(now_sec)) continue;
                 if (std.mem.eql(u8, peer.did, mgr.identity.did)) continue;
                 if (peer.role == .relay) continue;
                 if (mgr.findSessionByDid(peer.did) != null) continue;
@@ -753,8 +755,9 @@ pub const RelayClient = struct {
         // Periodically attempt direct ICE upgrade for any peer currently on a relayed path.
         if (now - self.last_direct_upgrade_ms >= 30_000) {
             self.last_direct_upgrade_ms = now;
+            const now_sec = compat.nowSec();
             for (mgr.roster.peers.items) |peer| {
-                if (peer.status != .trusted or peer.role == .relay) continue;
+                if (!peer.isActive(now_sec) or peer.role == .relay) continue;
                 if (std.mem.eql(u8, peer.did, mgr.identity.did)) continue;
                 if (mgr.findSessionByDid(peer.did)) |sess| {
                     if (sess.path == .relay and !ice.hasActivePunch(peer.did) and std.mem.order(u8, mgr.identity.did, peer.did) == .lt) {

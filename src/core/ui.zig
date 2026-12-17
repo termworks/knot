@@ -206,6 +206,35 @@ pub fn formatBytes(buf: []u8, bytes: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d:.2} GB", .{f / (1024.0 * 1024.0 * 1024.0)}) catch "0 GB";
 }
 
+pub fn formatDuration(buf: []u8, secs_in: i64) []const u8 {
+    const secs: u64 = if (secs_in <= 0) 0 else @intCast(secs_in);
+    if (secs >= 86400) {
+        const d = secs / 86400;
+        const h = (secs % 86400) / 3600;
+        return if (h > 0)
+            std.fmt.bufPrint(buf, "{d}d {d}h", .{ d, h }) catch "0s"
+        else
+            std.fmt.bufPrint(buf, "{d}d", .{d}) catch "0s";
+    }
+    if (secs >= 3600) {
+        const h = secs / 3600;
+        const m = (secs % 3600) / 60;
+        return if (m > 0)
+            std.fmt.bufPrint(buf, "{d}h {d}m", .{ h, m }) catch "0s"
+        else
+            std.fmt.bufPrint(buf, "{d}h", .{h}) catch "0s";
+    }
+    if (secs >= 60) {
+        const m = secs / 60;
+        const s = secs % 60;
+        return if (s > 0 and m < 10)
+            std.fmt.bufPrint(buf, "{d}m {d}s", .{ m, s }) catch "0s"
+        else
+            std.fmt.bufPrint(buf, "{d}m", .{m}) catch "0s";
+    }
+    return std.fmt.bufPrint(buf, "{d}s", .{secs}) catch "0s";
+}
+
 pub fn shortenDid(buf: []u8, did: []const u8) []const u8 {
     if (did.len <= 28) return did;
     return std.fmt.bufPrint(buf, "{s}…{s}", .{ did[0..18], did[did.len - 6 ..] }) catch did;
