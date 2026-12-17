@@ -135,14 +135,20 @@ pub const ExposeSpec = struct {
 pub const VpnConfig = struct {
     enable: bool = false,
     interface: []u8,
+    cidr: ?[]u8 = null,
     dns_enable: bool = false,
     dns_domain: []u8,
     dns_port: u16 = 5354,
     exit_node: bool = false,
     subnets: std.ArrayList([]u8) = .empty,
 
+    pub fn cidrStr(self: *const VpnConfig) []const u8 {
+        return self.cidr orelse "100.100.0.0/16";
+    }
+
     pub fn deinit(self: *VpnConfig, allocator: std.mem.Allocator) void {
         allocator.free(self.interface);
+        if (self.cidr) |c| allocator.free(c);
         allocator.free(self.dns_domain);
         for (self.subnets.items) |s| allocator.free(s);
         self.subnets.deinit(allocator);

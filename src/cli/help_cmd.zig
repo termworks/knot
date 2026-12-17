@@ -48,11 +48,12 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .group = "Node",
         .kind = .info,
         .summary = "Run the knot pure-QUIC mesh daemon",
-        .usage = "knot daemon [--userspace|--system] [--tun] [--dns] [--relay] [--listen ADDR]",
+        .usage = "knot daemon [--userspace|--system] [--tun] [--cidr CIDR] [--dns] [--relay] [--listen ADDR]",
         .options = &.{
             .{ .flag = "--userspace", .desc = "Run unprivileged without TUN (default)" },
             .{ .flag = "--system", .desc = "Run as system daemon with L3 TUN overlay" },
             .{ .flag = "--tun", .desc = "Enable libvine L3 TUN overlay (requires CAP_NET_ADMIN)" },
+            .{ .flag = "--cidr CIDR", .desc = "Overlay CIDR for knot0 (default 100.100.0.0/16)" },
             .{ .flag = "--dns", .desc = "Opt-in local *.knot MagicDNS stub (off by default)" },
             .{ .flag = "--dns-port PORT", .desc = "Local MagicDNS UDP port (default 5354)" },
             .{ .flag = "--relay", .desc = "Act as a blind QUIC relay node" },
@@ -61,7 +62,7 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         },
         .examples = &.{
             .{ .cmd = "knot daemon --userspace", .note = "start local unprivileged daemon" },
-            .{ .cmd = "knot daemon --system", .note = "start L3 TUN overlay (no DNS changes)" },
+            .{ .cmd = "knot daemon --system --cidr 100.100.0.0/16", .note = "start split-tunnel L3 TUN (no DNS changes)" },
             .{ .cmd = "knot daemon --system --dns", .note = "start L3 TUN + opt-in MagicDNS" },
             .{ .cmd = "knot daemon --relay --listen 0.0.0.0:7443", .note = "start relay node" },
         },

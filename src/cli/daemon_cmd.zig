@@ -285,7 +285,7 @@ const LuaHookCtx = struct {
 };
 
 pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "listen", "dns-port" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "listen", "dns-port", "cidr" });
     defer parsed.deinit();
 
     const userspace = parsed.hasFlag("userspace") or !parsed.hasFlag("system");
@@ -302,6 +302,10 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     if (parsed.hasFlag("tun")) {
         rt.config.vpn.enable = true;
     }
+    if (parsed.getValue("cidr")) |c_val| {
+        if (rt.config.vpn.cidr) |old| allocator.free(old);
+        rt.config.vpn.cidr = try allocator.dupe(u8, c_val);
+    }
     if (parsed.hasFlag("dns")) {
         rt.config.vpn.dns_enable = true;
     }
@@ -313,6 +317,7 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
+    id.applyCidr(rt.config.vpn.cidrStr());
 
     const roster_path = try p.rosterLockFile();
     defer allocator.free(roster_path);
@@ -353,7 +358,8 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     const want_tun = (!userspace and rt.config.vpn.enable) or parsed.hasFlag("tun");
     if (want_tun) {
-        if (vpn_tun.VpnEngine.initLive(allocator, rt.config.vpn.interface, id.overlay_ipv4)) |ve| {
+        const cidr_base = identity_mod.parseCidrBase(rt.config.vpn.cidrStr());
+        if (vpn_tun.VpnEngine.initLive(allocator, rt.config.vpn.interface, id.overlay_ipv4, cidr_base.prefix)) |ve| {
             vpn_engine = ve;
             vpn_engine.?.syncRoutes(&roster, id.did) catch {};
             disp.vpn_engine = &vpn_engine.?;

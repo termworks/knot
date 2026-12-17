@@ -131,7 +131,7 @@ test "RouteTable longest-prefix-match for overlay, subnet, and exit node" {
         .action = .trust,
         .subject_did = id_lan.did,
         .subject_name = "core",
-        .overlay_ipv4 = "100.96.1.10",
+        .overlay_ipv4 = "100.100.1.10",
         .subnets = &.{"192.168.10.0/24"},
     });
     a1.deinit(allocator);
@@ -139,7 +139,7 @@ test "RouteTable longest-prefix-match for overlay, subnet, and exit node" {
         .action = .trust,
         .subject_did = id_exit.did,
         .subject_name = "hive",
-        .overlay_ipv4 = "100.96.1.20",
+        .overlay_ipv4 = "100.100.1.20",
         .exit_node = true,
     });
     a2.deinit(allocator);
@@ -150,7 +150,7 @@ test "RouteTable longest-prefix-match for overlay, subnet, and exit node" {
     try rt.rebuildFromRoster(&roster, id_self.did);
 
     // /32 overlay IP routes to core.
-    try std.testing.expectEqualStrings(id_lan.did, rt.lookupIpv4(.{ 100, 96, 1, 10 }).?);
+    try std.testing.expectEqualStrings(id_lan.did, rt.lookupIpv4(.{ 100, 100, 1, 10 }).?);
     // /24 subnet routes to core.
     try std.testing.expectEqualStrings(id_lan.did, rt.lookupIpv4(.{ 192, 168, 10, 42 }).?);
     // Internet destination routes through exit node hive.

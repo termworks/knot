@@ -23,6 +23,7 @@ pub const KnotPrelude: [:0]const u8 =
     \\knot.vpn = {
     \\  enable = false,
     \\  interface = "knot0",
+    \\  cidr = "100.100.0.0/16",
     \\  dns = { enable = false, domain = "knot", port = 5354 },
     \\  exit_node = false,
     \\  subnets = {},
@@ -112,6 +113,7 @@ pub const StarterInitLua =
     \\-- Overlay VPN (libvine — active in --system / --tun mode; DNS is opt-in only)
     \\-- knot.vpn.enable = true
     \\-- knot.vpn.interface = "knot0"
+    \\-- knot.vpn.cidr = "100.100.0.0/16"
     \\-- knot.vpn.dns = { enable = false, domain = "knot", port = 5354 }
     \\-- knot.vpn.exit_node = false
     \\-- knot.vpn.subnets = {}
@@ -394,6 +396,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     var vpn = cfg.VpnConfig{
         .enable = false,
         .interface = try allocator.dupe(u8, "knot0"),
+        .cidr = try allocator.dupe(u8, "100.100.0.0/16"),
         .dns_enable = false,
         .dns_domain = try allocator.dupe(u8, "knot"),
         .dns_port = 5354,
@@ -405,6 +408,8 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         vpn.enable = getBoolField(lua, vidx, "enable", false);
         allocator.free(vpn.interface);
         vpn.interface = try getStrField(allocator, lua, vidx, "interface", "knot0");
+        if (vpn.cidr) |old_c| allocator.free(old_c);
+        vpn.cidr = try getStrField(allocator, lua, vidx, "cidr", "100.100.0.0/16");
         vpn.exit_node = getBoolField(lua, vidx, "exit_node", false);
         try readStringListField(allocator, lua, vidx, "subnets", &vpn.subnets);
         _ = lua.getField(vidx, "dns");
