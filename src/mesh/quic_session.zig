@@ -19,6 +19,7 @@ const HkdfSha3 = identity_mod.HkdfSha3;
 pub const HandshakeMode = enum(u8) {
     connect = 0,
     join = 1,
+    share = 2,
 };
 
 pub const HandshakeStatus = enum(u8) {

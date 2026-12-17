@@ -40,14 +40,16 @@ Global options supported before or alongside commands: `-h` / `--help`, `-V` / `
 |---|---|---|
 | `knot up` / `knot down` | — | `knot up [--system]` · `knot down [--system]` — Toggle `knot0` L3 overlay |
 | `knot exit` | `exit-node` | `knot exit <peer \| off>` — Route default traffic via an exit node or restore split-tunnel |
-| `knot tunnel` | `tun` | `knot tun list` · `knot tun up <name>` · `knot tun up <peer> <port\|local:remote\|local:host:remote>` |
-| `knot expose` | `ex` | `knot expose <port> --as <name> [--allow TAG]` — Print Lua expose snippet |
+| `knot tunnel` | `tun` | `knot tun list` · `knot tun up <name>` · `knot tun up <peer> <port\|local:remote\|unix:/a:unix:/b\|port:unix:/b>` |
+| `knot expose` | `ex` | `knot expose <port\|unix:/path.sock> --as <name> [--allow TAG]` — Print Lua expose snippet |
 | `knot proxy` | `socks` | `knot proxy <peer> [port\|addr]` · `knot proxy --via <peer> [--socks5 127.0.0.1:1080]` |
 
-## Pipes, Config & Completions
+## Pipes, Sharing, Config & Completions
 
 | Command | Aliases | Usage & Key Flags |
 |---|---|---|
+| `knot nc` | `netcat` | `knot nc <peer> <port\|host:port\|unix:/path\|expose:name>` · `knot nc -l [--bind ADDR] [--addr HOST:PORT] [--for 15m] [--qr] [-c]` · `knot nc <knot-share://...>` |
+| `knot share` | `connect` | `knot share <port\|host:port\|unix:/path\|--sh> [--for 1h] [--once] [--cd DIR] [--qr] [-c]` · `knot share <knot-share://...> [local_bind] [--stdio]` |
 | `knot pipe` | — | `knot pipe <peer> <tool> [--stdio] [--scopes CSV] [--direction both\|pull\|push] [--dry-run] [-- ARGS...]` |
 | `knot sync` | — | `knot sync [TOOL...] [PEER] [--only SCOPE] [--pull\|--push] [--dry-run]` |
 | `knot tools` | — | `knot tools` — List registered QUIC pipe tools, transports, and Landlock policies |

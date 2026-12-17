@@ -122,11 +122,13 @@ pub const TunnelSpec = struct {
 
 pub const ExposeSpec = struct {
     name: []u8,
-    local_port: u16,
+    local_port: u16 = 0,
+    local_socket: ?[]u8 = null,
     allow_tags: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *ExposeSpec, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
+        if (self.local_socket) |s| allocator.free(s);
         for (self.allow_tags.items) |s| allocator.free(s);
         self.allow_tags.deinit(allocator);
     }

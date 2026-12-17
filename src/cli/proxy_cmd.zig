@@ -1,5 +1,6 @@
 const std = @import("std");
 const posix = std.posix;
+const linux = std.os.linux;
 const compat = @import("../core/compat.zig");
 const paths_mod = @import("../core/paths.zig");
 const cli = @import("../core/cli.zig");
@@ -13,6 +14,29 @@ const peer_mgr = @import("../mesh/peer_mgr.zig");
 const forward = @import("../proxy/forward.zig");
 const socks5 = @import("../proxy/socks5.zig");
 const client = @import("client.zig");
+
+var g_tunnel_stop = std.atomic.Value(bool).init(false);
+
+fn handleTunnelSignal(_: posix.SIG) callconv(.c) void {
+    g_tunnel_stop.store(true, .release);
+}
+
+fn installTunnelSignals() void {
+    g_tunnel_stop.store(false, .release);
+    const sa = posix.Sigaction{
+        .handler = .{ .handler = handleTunnelSignal },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(posix.SIG.INT, &sa, null);
+    posix.sigaction(posix.SIG.TERM, &sa, null);
+    const ign = posix.Sigaction{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(posix.SIG.PIPE, &ign, null);
+}
 
 pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const sub = if (args.len > 0) args[0] else "list";
@@ -87,38 +111,42 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
             std.process.exit(2);
         }
 
-        // Expand shorthands: "5432" -> "5432:127.0.0.1:5432", "8080:3000" -> "8080:127.0.0.1:3000".
-        var expanded_spec: ?[]u8 = null;
-        defer if (expanded_spec) |s| allocator.free(s);
-        const eff_spec = blk: {
-            var colons: usize = 0;
-            for (spec) |ch| if (ch == ':') {
-                colons += 1;
-            };
-            if (colons == 0) {
-                const port = try std.fmt.parseInt(u16, spec, 10);
-                expanded_spec = try std.fmt.allocPrint(allocator, "{d}:127.0.0.1:{d}", .{ port, port });
-                break :blk expanded_spec.?;
-            }
-            if (colons == 1) {
-                const c = std.mem.indexOfScalar(u8, spec, ':').?;
-                const lp = try std.fmt.parseInt(u16, spec[0..c], 10);
-                const rp = try std.fmt.parseInt(u16, spec[c + 1 ..], 10);
-                expanded_spec = try std.fmt.allocPrint(allocator, "{d}:127.0.0.1:{d}", .{ lp, rp });
-                break :blk expanded_spec.?;
-            }
-            break :blk spec;
-        };
-
-        const first_colon = std.mem.indexOfScalar(u8, eff_spec, ':') orelse {
-            ui.printErr(allocator, "invalid tunnel spec: {s} (expected port, local:remote, or local:host:remote)", .{spec});
+        var mapping = forward.parseTunnelSpec(allocator, spec) catch {
+            ui.printErr(allocator, "invalid tunnel spec: {s}", .{spec});
+            ui.printHintStderr(allocator, "examples: 5432, 8080:3000, unix:/tmp/a.sock:unix:/run/b.sock, 2375:unix:/var/run/docker.sock", .{});
             std.process.exit(2);
         };
-        const local_port = try std.fmt.parseInt(u16, eff_spec[0..first_colon], 10);
-        const target = eff_spec[first_colon + 1 ..];
+        defer mapping.deinit(allocator);
 
-        const listener = try forward.bindTcpListener("127.0.0.1", local_port);
-        defer compat.closeFd(listener.fd);
+        var listen_fd: posix.socket_t = -1;
+        var listen_display: []u8 = undefined;
+        var unix_cleanup_path: ?[]u8 = null;
+        switch (mapping.local) {
+            .tcp => |t| {
+                const l = try forward.bindTcpListener(t.host, t.port);
+                listen_fd = l.fd;
+                listen_display = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ t.host, l.port });
+            },
+            .unix => |u| {
+                const l = try forward.bindUnixListener(allocator, u);
+                listen_fd = l.fd;
+                unix_cleanup_path = l.path;
+                listen_display = try std.fmt.allocPrint(allocator, "unix:{s}", .{l.path});
+            },
+        }
+        defer {
+            compat.closeFd(listen_fd);
+            allocator.free(listen_display);
+            if (unix_cleanup_path) |up| {
+                compat.deleteFile(up);
+                allocator.free(up);
+            }
+        }
+        installTunnelSignals();
+
+        const remote_display = try mapping.remote.formatDisplay(allocator);
+        defer allocator.free(remote_display);
+
         const sock = try p.socketFile();
         defer allocator.free(sock);
         const use_daemon = blk: {
@@ -129,46 +157,43 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         };
 
         const st = ui.Style.init();
-        ui.printHeadingBadge(allocator, "knot tunnel", if (use_daemon) "QUIC daemon" else "QUIC L4", .warn, "port forward active");
-        var lbuf: [32]u8 = undefined;
-        ui.printFactColored(allocator, "listen", .ok, std.fmt.bufPrint(&lbuf, "127.0.0.1:{d}", .{listener.port}) catch "127.0.0.1");
-        compat.printStdout(allocator, "  {s}route{s}          {s}127.0.0.1:{d}{s} {s}→{s} {s}{s}{s} ({s}{s}{s})\n", .{
-            st.mute(), st.reset(), st.ok(),     listener.port, st.reset(),
-            st.warn(), st.reset(), st.accent(), peer_q,        st.reset(),
-            st.info(), target,     st.reset(),
+        ui.printHeadingBadge(allocator, "knot tunnel", if (use_daemon) "QUIC daemon" else "QUIC L4", .warn, "forward active");
+        ui.printFactColored(allocator, "listen", .ok, listen_display);
+        compat.printStdout(allocator, "  {s}route{s}          {s}{s}{s} {s}→{s} {s}{s}{s} ({s}{s}{s})\n", .{
+            st.mute(), st.reset(),     st.ok(),     listen_display, st.reset(),
+            st.warn(), st.reset(),     st.accent(), peer_q,         st.reset(),
+            st.info(), remote_display, st.reset(),
         });
 
         if (use_daemon) {
-            const ActiveBridge = struct { tcp_fd: posix.socket_t, stream_fd: posix.socket_t };
-            var active: std.ArrayList(ActiveBridge) = .empty;
+            var active: std.ArrayList(forward.FdBridge) = .empty;
             defer {
                 for (active.items) |c| {
-                    compat.closeFd(c.tcp_fd);
+                    compat.closeFd(c.local_fd);
                     compat.closeFd(c.stream_fd);
                 }
                 active.deinit(allocator);
             }
-            while (true) {
-                while (forward.acceptTcpNonblock(listener.fd)) |cfd| {
+            while (!g_tunnel_stop.load(.acquire)) {
+                while (forward.acceptNonblock(listen_fd)) |cfd| {
                     var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
                         compat.closeFd(cfd);
                         continue;
                     };
-                    forward.openProxyOverFd(allocator, ds.fd, "tcp", target) catch {
+                    forward.openProxyOverFd(allocator, ds.fd, mapping.remote.kind, mapping.remote.target) catch {
                         ds.deinit(allocator);
                         compat.closeFd(cfd);
                         continue;
                     };
                     const sfd = ds.fd;
                     allocator.free(ds.endpoint);
-                    try active.append(allocator, .{ .tcp_fd = cfd, .stream_fd = sfd });
+                    try active.append(allocator, .{ .local_fd = cfd, .stream_fd = sfd });
                 }
                 var i: usize = 0;
                 while (i < active.items.len) {
-                    const c = active.items[i];
-                    if (!forward.pumpFdPairOnce(c.tcp_fd, c.stream_fd)) {
-                        compat.closeFd(c.tcp_fd);
-                        compat.closeFd(c.stream_fd);
+                    if (!active.items[i].pumpOnce()) {
+                        compat.closeFd(active.items[i].local_fd);
+                        compat.closeFd(active.items[i].stream_fd);
                         _ = active.orderedRemove(i);
                     } else {
                         i += 1;
@@ -176,6 +201,7 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 }
                 compat.sleepMs(if (active.items.len > 0) 2 else 10);
             }
+            return;
         }
 
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
@@ -195,33 +221,32 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         defer mgr.deinit();
         const sess = try mgr.dial(ep, null, 5000);
 
-        const ActiveFwd = struct { fd: posix.socket_t, sid: u64 };
-        var active: std.ArrayList(ActiveFwd) = .empty;
+        var active: std.ArrayList(forward.QuicBridge) = .empty;
         defer {
-            for (active.items) |c| compat.closeFd(c.fd);
+            for (active.items) |c| compat.closeFd(c.local_fd);
             active.deinit(allocator);
         }
 
-        while (true) {
+        while (!g_tunnel_stop.load(.acquire)) {
             try mgr.tick(10);
-            while (forward.acceptTcpNonblock(listener.fd)) |cfd| {
-                const sid = forward.openProxyStream(allocator, &mgr, sess, "tcp", target, 5000) catch {
+            while (forward.acceptNonblock(listen_fd)) |cfd| {
+                const sid = forward.openProxyStream(allocator, &mgr, sess, mapping.remote.kind, mapping.remote.target, 5000) catch {
                     compat.closeFd(cfd);
                     continue;
                 };
-                try active.append(allocator, .{ .fd = cfd, .sid = sid });
+                try active.append(allocator, .{ .local_fd = cfd, .sid = sid });
             }
             var i: usize = 0;
             while (i < active.items.len) {
-                const c = active.items[i];
-                if (!forward.pumpTcpAndQuicOnce(c.fd, sess, c.sid)) {
-                    compat.closeFd(c.fd);
+                if (!active.items[i].pumpOnce(sess)) {
+                    compat.closeFd(active.items[i].local_fd);
                     _ = active.orderedRemove(i);
                 } else {
                     i += 1;
                 }
             }
         }
+        return;
     }
 
     ui.printErr(allocator, "unknown tunnel subcommand: {s}", .{sub});
@@ -232,19 +257,27 @@ pub fn handleExpose(allocator: std.mem.Allocator, args: []const []const u8) !voi
     var parsed = try cli.parse(allocator, args, &.{ "config", "as", "allow" });
     defer parsed.deinit();
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot expose <local_port> --as <name> [--allow TAG]", .{});
-        ui.printHintStderr(allocator, "example: knot expose 8080 --as api --allow dev", .{});
+        ui.printErr(allocator, "usage: knot expose <local_port|unix:/path.sock> --as <name> [--allow TAG]", .{});
+        ui.printHintStderr(allocator, "examples: knot expose 8080 --as api  |  knot expose unix:/run/app.sock --as app", .{});
         std.process.exit(2);
     }
-    const port = try std.fmt.parseInt(u16, parsed.positionals.items[0], 10);
+    const raw_target = parsed.positionals.items[0];
     const name = parsed.getValue("as") orelse "svc";
     const allow = parsed.getValue("allow") orelse "*";
     const st = ui.Style.init();
     ui.printHeadingBadge(allocator, "knot expose", name, .warn, "Lua configuration snippet");
     ui.printRule(allocator, 64);
-    compat.printStdout(allocator, "  {s}knot.expose{s}[{s}\"{s}\"{s}] = {{ port = {s}{d}{s}, allow = {{ {s}\"{s}\"{s} }} }}\n\n", .{
-        st.accent(), st.reset(), st.ok(), name, st.reset(), st.info(), port, st.reset(), st.pink(), allow, st.reset(),
-    });
+    if (forward.isUnixSpec(raw_target)) {
+        const sock_path = forward.stripUnixPrefix(raw_target);
+        compat.printStdout(allocator, "  {s}knot.expose{s}[{s}\"{s}\"{s}] = {{ socket = {s}\"{s}\"{s}, allow = {{ {s}\"{s}\"{s} }} }}\n\n", .{
+            st.accent(), st.reset(), st.ok(), name, st.reset(), st.info(), sock_path, st.reset(), st.pink(), allow, st.reset(),
+        });
+    } else {
+        const port = try std.fmt.parseInt(u16, raw_target, 10);
+        compat.printStdout(allocator, "  {s}knot.expose{s}[{s}\"{s}\"{s}] = {{ port = {s}{d}{s}, allow = {{ {s}\"{s}\"{s} }} }}\n\n", .{
+            st.accent(), st.reset(), st.ok(), name, st.reset(), st.info(), port, st.reset(), st.pink(), allow, st.reset(),
+        });
+    }
     ui.printHint(allocator, "add this line to ~/.config/knot/init.lua and verify with `knot config check`", .{});
 }
 

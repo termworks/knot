@@ -53,9 +53,9 @@ knot exit core
 knot exit off
 ```
 
-## L4 Port Forwarding (`knot tunnel`)
+## L4 TCP & Unix Domain Socket Forwarding (`knot tunnel`)
 
-Forward TCP ports over QUIC Stream `0x40` completely in userspace (no `CAP_NET_ADMIN` or `knot0` required). Connections reuse the daemon's live NAT-punched QUIC session automatically:
+Forward TCP ports and **Unix domain sockets (`unix:/path.sock`)** over QUIC Stream `0x40` completely in userspace (no `CAP_NET_ADMIN` or `knot0` required). Connections reuse the daemon's live NAT-punched QUIC session automatically, and local `.sock` files created by `knot tun up` are unlinked cleanly on Ctrl+C:
 
 ```sh
 # Single-port shorthand: 127.0.0.1:5432 -> nova:127.0.0.1:5432
@@ -67,6 +67,18 @@ knot tun up nova 8080:3000
 # Full explicit target: local_port:remote_host:remote_port
 knot tun up nova 5432:10.0.0.12:5432
 
+# Unix-to-Unix socket tunnel (e.g. hexe, oslo, Postgres, Wayland/IPC)
+knot tun up nova unix:/tmp/nova-hexe.sock:unix:/run/user/1000/hexe/daemon.sock
+
+# Local TCP port -> remote Unix domain socket
+knot tun up nova 2375:unix:/var/run/docker.sock
+
+# Local Unix domain socket -> remote TCP port
+knot tun up nova unix:/tmp/nova-pg.sock:5432
+
+# Forward to a named `knot.expose[...]` service
+knot tun up nova 8080:expose:api
+
 # Named tunnels configured in ~/.config/knot/init.lua
 knot tunnel list
 knot tunnel up postgres
@@ -74,10 +86,18 @@ knot tunnel up postgres
 
 ### Exposing Services (`knot expose`)
 
-Generate a ready-to-paste Lua snippet to advertise a local service with tag-based access control:
+Generate a ready-to-paste Lua snippet to advertise a local TCP port or Unix domain socket with tag-based access control:
 
 ```sh
 knot expose 8080 --as api --allow dev
+knot expose unix:/run/user/1000/hexe/daemon.sock --as hexe --allow dev
+```
+
+In `~/.config/knot/init.lua`:
+
+```lua
+knot.expose["api"]  = { port = 8080, allow = { "dev" } }
+knot.expose["hexe"] = { socket = "/run/user/1000/hexe/daemon.sock", allow = { "dev" } }
 ```
 
 ## Userspace SOCKS5 Proxy (`knot proxy`)
