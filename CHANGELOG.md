@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.1] - 2026-12-17
+
+### <!-- 0 -->⛰️  Features
+
+- Add unix tunnels, knot nc, and share
+
+### <!-- 3 -->📚 Documentation
+
+- Add concise overview and book links
+- Add full mdbook documentation
+
+## [0.5.0] - 2026-12-17
+
 ## [0.5.0] - 2026-12-17
 
 ### <!-- 0 -->⛰️  Features
