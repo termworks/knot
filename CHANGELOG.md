@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0] - 2026-12-17
+
+### <!-- 0 -->⛰️  Features
+
+- Add TUI, shortcuts, QR, and polish
+
+## [0.4.0] - 2026-12-17
+
 ## [0.4.0] - 2026-12-17
 
 ### <!-- 0 -->⛰️  Features

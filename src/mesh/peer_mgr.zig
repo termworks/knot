@@ -731,8 +731,10 @@ pub const PeerManager = struct {
         if (std.mem.eql(u8, t_val.string, "pong")) {
             if (parsed.value.object.get("ts")) |ts| {
                 if (ts == .integer) {
-                    const diff = compat.nowMs() - ts.integer;
+                    const now_ms = compat.nowMs();
+                    const diff = now_ms - ts.integer;
                     sess.rtt_ms = if (diff >= 0 and diff < 60_000) @intCast(diff) else 0;
+                    sess.last_pong_ms = now_ms;
                 }
             }
             return false;
@@ -902,7 +904,7 @@ test "ephemeral peer with 1s lease auto-disconnects on expiry and rejects reconn
         .inviter_addr = addr_a,
         .name = "temp-pc",
         .ttl_sec = 60,
-        .peer_ttl_sec = 1,
+        .peer_ttl_sec = 2,
     });
     defer tok.deinit(allocator);
     try inv_a.add(try tok.clone(allocator));
@@ -929,8 +931,8 @@ test "ephemeral peer with 1s lease auto-disconnects on expiry and rejects reconn
     try std.testing.expect(roster_g.findPeer("temp-pc").?.expires_at > 0);
     try std.testing.expect(!roster_g.isExpiredDid(id_guest.did));
 
-    // Wait for the 1s lease to elapse and verify automatic disconnect + reconnect rejection.
-    compat.sleepMs(2100);
+    // Wait for the 2s lease to elapse and verify automatic disconnect + reconnect rejection.
+    compat.sleepMs(2500);
     for (0..30) |_| {
         try mgr_g.tick(15);
         if (mgr_g.findSessionByDid(id_a.did) == null) break;

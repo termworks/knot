@@ -18,11 +18,13 @@ const DaemonExecReply = struct {
     stdout: []u8,
     stderr: []u8,
     endpoint: []u8,
+    path: []u8,
 
     fn deinit(self: *DaemonExecReply, allocator: std.mem.Allocator) void {
         allocator.free(self.stdout);
         allocator.free(self.stderr);
         allocator.free(self.endpoint);
+        allocator.free(self.path);
     }
 };
 
@@ -67,12 +69,14 @@ fn tryDaemonExec(
     const out_s = if (obj.get("stdout")) |v| (if (v == .string) v.string else "") else "";
     const err_s = if (obj.get("stderr")) |v| (if (v == .string) v.string else "") else "";
     const ep_s = if (obj.get("endpoint")) |v| (if (v == .string) v.string else peer_q) else peer_q;
+    const path_s = if (obj.get("path")) |v| (if (v == .string) v.string else "direct") else "direct";
 
     return .{
         .exit_code = ec,
         .stdout = allocator.dupe(u8, out_s) catch return null,
         .stderr = allocator.dupe(u8, err_s) catch return null,
         .endpoint = allocator.dupe(u8, ep_s) catch return null,
+        .path = allocator.dupe(u8, path_s) catch return null,
     };
 }
 
@@ -261,71 +265,172 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 15_000;
     const cd = parsed.getValue("cd") orelse "";
+    const compact = parsed.hasFlag("compact") or parsed.hasFlag("1");
     const sock = try p.socketFile();
     defer allocator.free(sock);
-    var failed: usize = 0;
 
-    for (targets.items) |t| {
-        if (tryDaemonExec(allocator, sock, t.name, cd, cmd, timeout_ms)) |dres_val| {
-            var dres = dres_val;
-            defer dres.deinit(allocator);
-            var exit_buf: [24]u8 = undefined;
-            const exit_label = if (dres.exit_code == 0)
-                "ok"
-            else
-                std.fmt.bufPrint(&exit_buf, "exit {d}", .{dres.exit_code}) catch "failed";
-            ui.printHeadingBadge(
-                allocator,
-                t.name,
-                exit_label,
-                if (dres.exit_code == 0) .ok else .bad,
-                dres.endpoint,
-            );
-            compat.writeStdout(dres.stdout);
-            compat.writeStderr(dres.stderr);
-            if (dres.exit_code != 0) failed += 1;
-            continue;
+    const RunOutcome = struct {
+        ok: bool = false,
+        exit_code: u8 = 1,
+        stdout: []u8 = &.{},
+        stderr: []u8 = &.{},
+        endpoint: []u8 = &.{},
+        err_msg: []u8 = &.{},
+        owned: bool = false,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            if (!self.owned) return;
+            if (self.stdout.len > 0) alloc.free(self.stdout);
+            if (self.stderr.len > 0) alloc.free(self.stderr);
+            if (self.endpoint.len > 0) alloc.free(self.endpoint);
+            if (self.err_msg.len > 0) alloc.free(self.err_msg);
         }
+    };
 
-        if (t.endpoint.len == 0) {
-            ui.printErr(allocator, "[{s}] no direct endpoint and daemon offline", .{t.name});
-            failed += 1;
-            continue;
+    const outcomes = try allocator.alloc(RunOutcome, targets.items.len);
+    defer {
+        for (outcomes) |*o| o.deinit(allocator);
+        allocator.free(outcomes);
+    }
+    @memset(outcomes, .{});
+
+    const WorkerCtx = struct {
+        target: PeerTarget,
+        sock_path: []const u8,
+        cd: []const u8,
+        cmd: []const u8,
+        timeout_ms: u32,
+        out: *RunOutcome,
+
+        fn run(ctx: *@This()) void {
+            const alloc = std.heap.page_allocator;
+            if (tryDaemonExec(alloc, ctx.sock_path, ctx.target.name, ctx.cd, ctx.cmd, ctx.timeout_ms)) |dres| {
+                ctx.out.* = .{
+                    .ok = true,
+                    .exit_code = dres.exit_code,
+                    .stdout = dres.stdout,
+                    .stderr = dres.stderr,
+                    .endpoint = dres.endpoint,
+                    .owned = false,
+                };
+                alloc.free(dres.path);
+                return;
+            }
+            ctx.out.* = .{
+                .ok = false,
+                .err_msg = alloc.dupe(u8, if (ctx.target.endpoint.len == 0) "offline" else "daemon_miss") catch "",
+                .owned = false,
+            };
         }
-        var invites = invite_mod.InviteStore.init(allocator);
-        defer invites.deinit();
-        var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
-        defer mgr.deinit();
+    };
 
-        const sess = mgr.dial(t.endpoint, null, 4000) catch |err| {
-            ui.printErr(allocator, "[{s}] dial failed: {s}", .{ t.name, @errorName(err) });
-            failed += 1;
-            continue;
-        };
-        var res = link.clientExec(allocator, &mgr, sess, cd, cmd, timeout_ms) catch |err| {
-            ui.printErr(allocator, "[{s}] exec failed: {s}", .{ t.name, @errorName(err) });
-            failed += 1;
-            continue;
-        };
-        defer res.deinit(allocator);
-        var exit_buf: [24]u8 = undefined;
-        const exit_label = if (res.exit_code == 0)
-            "ok"
-        else
-            std.fmt.bufPrint(&exit_buf, "exit {d}", .{res.exit_code}) catch "failed";
-        ui.printHeadingBadge(
-            allocator,
-            t.name,
-            exit_label,
-            if (res.exit_code == 0) .ok else .bad,
-            t.endpoint,
-        );
-        compat.writeStdout(res.stdout);
-        compat.writeStderr(res.stderr);
-        if (res.exit_code != 0) failed += 1;
+    // Execute across multiple peers in parallel via daemon socket when available.
+    if (targets.items.len > 1 and !parsed.hasFlag("serial")) {
+        const ctxs = try allocator.alloc(WorkerCtx, targets.items.len);
+        defer allocator.free(ctxs);
+        var threads: std.ArrayList(std.Thread) = .empty;
+        defer threads.deinit(allocator);
+        for (targets.items, 0..) |t, i| {
+            ctxs[i] = .{
+                .target = t,
+                .sock_path = sock,
+                .cd = cd,
+                .cmd = cmd,
+                .timeout_ms = timeout_ms,
+                .out = &outcomes[i],
+            };
+            if (std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[i]})) |th| {
+                try threads.append(allocator, th);
+            } else |_| {
+                WorkerCtx.run(&ctxs[i]);
+            }
+        }
+        for (threads.items) |th| th.join();
+    } else {
+        for (targets.items, 0..) |t, i| {
+            if (tryDaemonExec(allocator, sock, t.name, cd, cmd, timeout_ms)) |dres| {
+                outcomes[i] = .{
+                    .ok = true,
+                    .exit_code = dres.exit_code,
+                    .stdout = dres.stdout,
+                    .stderr = dres.stderr,
+                    .endpoint = dres.endpoint,
+                    .owned = true,
+                };
+                allocator.free(dres.path);
+            }
+        }
     }
 
-    if (targets.items.len > 1) {
+    const st = ui.Style.init();
+    var failed: usize = 0;
+    for (targets.items, 0..) |t, i| {
+        if (!outcomes[i].ok) {
+            // Direct-dial fallback when daemon is stopped.
+            if (t.endpoint.len > 0) {
+                var invites = invite_mod.InviteStore.init(allocator);
+                defer invites.deinit();
+                if (peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0")) |mgr_v| {
+                    var mgr = mgr_v;
+                    defer mgr.deinit();
+                    if (mgr.dial(t.endpoint, null, 4000)) |sess| {
+                        if (link.clientExec(allocator, &mgr, sess, cd, cmd, timeout_ms)) |res| {
+                            outcomes[i] = .{
+                                .ok = true,
+                                .exit_code = res.exit_code,
+                                .stdout = res.stdout,
+                                .stderr = res.stderr,
+                                .endpoint = try allocator.dupe(u8, t.endpoint),
+                                .owned = true,
+                            };
+                        } else |err| {
+                            outcomes[i].err_msg = try allocator.dupe(u8, @errorName(err));
+                            outcomes[i].owned = true;
+                        }
+                    } else |err| {
+                        outcomes[i].err_msg = try allocator.dupe(u8, @errorName(err));
+                        outcomes[i].owned = true;
+                    }
+                } else |_| {}
+            }
+        }
+
+        if (!outcomes[i].ok) {
+            const reason = if (outcomes[i].err_msg.len > 0) outcomes[i].err_msg else "offline / unreachable";
+            if (compact) {
+                compat.printStderr(allocator, "  {s}✗{s} {s}{s:<12}{s} {s}{s}{s}\n", .{
+                    st.bad(), st.reset(), st.bold(), t.name, st.reset(), st.bad(), reason, st.reset(),
+                });
+            } else {
+                ui.printErr(allocator, "[{s}] {s}", .{ t.name, reason });
+            }
+            failed += 1;
+            continue;
+        }
+
+        const ec = outcomes[i].exit_code;
+        if (ec != 0) failed += 1;
+        if (compact) {
+            const trimmed = std.mem.trim(u8, outcomes[i].stdout, " \t\r\n");
+            const first_line = if (std.mem.indexOfScalar(u8, trimmed, '\n')) |nl| trimmed[0..nl] else trimmed;
+            const icon = if (ec == 0) "✓" else "✗";
+            const col = if (ec == 0) st.ok() else st.bad();
+            compat.printStdout(allocator, "  {s}{s}{s} {s}{s:<12}{s} {s}\n", .{
+                col, icon, st.reset(), st.bold(), t.name, st.reset(), first_line,
+            });
+        } else {
+            var exit_buf: [24]u8 = undefined;
+            const exit_label = if (ec == 0)
+                "ok"
+            else
+                std.fmt.bufPrint(&exit_buf, "exit {d}", .{ec}) catch "failed";
+            ui.printHeadingBadge(allocator, t.name, exit_label, if (ec == 0) .ok else .bad, outcomes[i].endpoint);
+            compat.writeStdout(outcomes[i].stdout);
+            compat.writeStderr(outcomes[i].stderr);
+        }
+    }
+
+    if (targets.items.len > 1 and !compact) {
         compat.writeStdout("\n");
         if (failed == 0) {
             ui.printOk(allocator, "{d}/{d} peers succeeded", .{ targets.items.len, targets.items.len });
@@ -396,14 +501,16 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             }
             try collectLocalFiles(allocator, src, "", &rels);
             var total_bytes: usize = 0;
-            for (rels.items) |rel| {
+            for (rels.items, 0..) |rel, fi| {
                 const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src, rel });
                 defer allocator.free(lpath);
                 const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
                 defer allocator.free(rpath);
+                var lbuf: [64]u8 = undefined;
+                const lbl = std.fmt.bufPrint(&lbuf, "[{d}/{d}]", .{ fi + 1, rels.items.len }) catch "push";
                 var ds = try client.openDaemonStream(allocator, sock, peer_q, .ssh);
                 defer ds.deinit(allocator);
-                total_bytes += try link.clientCpPushOverFd(allocator, ds.fd, lpath, rpath);
+                total_bytes += try link.clientCpPushOverFdLabeled(allocator, ds.fd, lpath, rpath, lbl);
             }
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
             ui.printOk(allocator, "pushed {d} files ({s}{s}{s}) {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
@@ -493,12 +600,14 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             defer ds.deinit(allocator);
             const bytes = try link.clientCpPullOverFd(allocator, ds.fd, remote_path, dst);
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
-            ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-                st.ok(),   ui.formatBytes(&sz_buf, bytes), st.reset(),
-                st.ok(),   st.reset(),                     st.bold(),
-                peer_q,    st.reset(),                     remote_path,
-                st.mute(), elapsed,                        st.reset(),
-            });
+            if (!std.mem.eql(u8, dst, "-")) {
+                ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                    st.ok(),   ui.formatBytes(&sz_buf, bytes), st.reset(),
+                    st.ok(),   st.reset(),                     st.bold(),
+                    peer_q,    st.reset(),                     remote_path,
+                    st.mute(), elapsed,                        st.reset(),
+                });
+            }
             return;
         } else |_| {}
 
@@ -534,11 +643,163 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
 }
 
 pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    const facts_cmd = "uname -srm; nproc; free -h 2>/dev/null | awk 'NR==2{print $2,$3}'";
-    var forward_args: std.ArrayList([]const u8) = .empty;
-    defer forward_args.deinit(allocator);
-    for (args) |a| try forward_args.append(allocator, a);
-    try forward_args.append(allocator, "--");
-    try forward_args.append(allocator, facts_cmd);
-    try handleRun(allocator, forward_args.items);
+    var parsed = try cli.parse(allocator, args, &.{ "config", "tag", "timeout" });
+    defer parsed.deinit();
+
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+    defer rt.deinit();
+    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+    defer id.deinit();
+    const rp = try p.rosterLockFile();
+    defer allocator.free(rp);
+    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
+    defer roster.deinit();
+
+    var targets: std.ArrayList([]u8) = .empty;
+    defer {
+        for (targets.items) |t| allocator.free(t);
+        targets.deinit(allocator);
+    }
+
+    const filter_tag = parsed.getValue("tag");
+    if (parsed.hasFlag("all") or filter_tag != null or parsed.positionals.items.len == 0) {
+        const now_sec = compat.nowSec();
+        for (roster.peers.items) |peer| {
+            if (!peer.isActive(now_sec) or std.mem.eql(u8, peer.did, id.did) or peer.role == .relay) continue;
+            if (filter_tag) |tag| if (!peer.hasTag(tag)) continue;
+            try targets.append(allocator, try allocator.dupe(u8, peer.name));
+        }
+    } else {
+        for (parsed.positionals.items) |pos| {
+            const name = if (roster.findPeer(pos)) |peer| peer.name else pos;
+            try targets.append(allocator, try allocator.dupe(u8, name));
+        }
+    }
+
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 10_000;
+    const facts_cmd = "printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$(uname -m)\" \"$(uname -r)\" \"$(nproc)\" \"$(free -h 2>/dev/null | awk 'NR==2{print $3\"/\"$2}')\" \"$(awk '{d=int($1/86400);h=int(($1%86400)/3600);m=int(($1%3600)/60);if(d>0)printf \"%dd %dh\",d,h;else if(h>0)printf \"%dh %dm\",h,m;else printf \"%dm\",m}' /proc/uptime 2>/dev/null)\"";
+
+    const FactResult = struct {
+        ok: bool = false,
+        arch: []const u8 = "—",
+        kernel: []const u8 = "—",
+        cores: []const u8 = "—",
+        ram: []const u8 = "—",
+        uptime: []const u8 = "—",
+        path: []const u8 = "offline",
+        raw_out: []u8 = &.{},
+        raw_path: []u8 = &.{},
+    };
+    const results = try allocator.alloc(FactResult, targets.items.len);
+    defer {
+        for (results) |r| {
+            if (r.raw_out.len > 0) std.heap.page_allocator.free(r.raw_out);
+            if (r.raw_path.len > 0) std.heap.page_allocator.free(r.raw_path);
+        }
+        allocator.free(results);
+    }
+    @memset(results, .{});
+
+    const FactWorker = struct {
+        name: []const u8,
+        sock_path: []const u8,
+        cmd: []const u8,
+        timeout_ms: u32,
+        out: *FactResult,
+
+        fn run(ctx: *@This()) void {
+            const alloc = std.heap.page_allocator;
+            if (tryDaemonExec(alloc, ctx.sock_path, ctx.name, "", ctx.cmd, ctx.timeout_ms)) |dres| {
+                alloc.free(dres.stderr);
+                alloc.free(dres.endpoint);
+                const trimmed = std.mem.trim(u8, dres.stdout, " \t\r\n");
+                var it = std.mem.splitScalar(u8, trimmed, '\t');
+                ctx.out.* = .{
+                    .ok = dres.exit_code == 0,
+                    .arch = it.next() orelse "—",
+                    .kernel = it.next() orelse "—",
+                    .cores = it.next() orelse "—",
+                    .ram = it.next() orelse "—",
+                    .uptime = it.next() orelse "—",
+                    .path = dres.path,
+                    .raw_out = dres.stdout,
+                    .raw_path = dres.path,
+                };
+            }
+        }
+    };
+
+    const workers = try allocator.alloc(FactWorker, targets.items.len);
+    defer allocator.free(workers);
+    var threads: std.ArrayList(std.Thread) = .empty;
+    defer threads.deinit(allocator);
+    for (targets.items, 0..) |name, i| {
+        workers[i] = .{
+            .name = name,
+            .sock_path = sock,
+            .cmd = facts_cmd,
+            .timeout_ms = timeout_ms,
+            .out = &results[i],
+        };
+        if (std.Thread.spawn(.{}, FactWorker.run, .{&workers[i]})) |th| {
+            try threads.append(allocator, th);
+        } else |_| {
+            FactWorker.run(&workers[i]);
+        }
+    }
+    for (threads.items) |th| th.join();
+
+    const st = ui.Style.init();
+    var cbuf: [24]u8 = undefined;
+    ui.printHeadingBadge(
+        allocator,
+        "knot facts",
+        std.fmt.bufPrint(&cbuf, "{d} peers", .{targets.items.len}) catch "fleet",
+        .ok,
+        "remote host inventory",
+    );
+    compat.writeStdout("\n");
+    if (targets.items.len == 0) {
+        ui.printHint(allocator, "no active peers found — run `knot ls` to inspect your mesh", .{});
+        return;
+    }
+
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |c| allocator.free(c);
+        owned.deinit(allocator);
+    }
+    var row_buf = try allocator.alloc([7][]const u8, targets.items.len);
+    defer allocator.free(row_buf);
+    var row_slices: std.ArrayList([]const []const u8) = .empty;
+    defer row_slices.deinit(allocator);
+
+    for (targets.items, 0..) |name, i| {
+        const r = results[i];
+        const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), name, st.reset() });
+        try owned.append(allocator, name_c);
+        const arch_c = try ui.paint(allocator, st, st.accent(), r.arch);
+        try owned.append(allocator, arch_c);
+        const kern_c = try ui.paint(allocator, st, st.mute(), r.kernel);
+        try owned.append(allocator, kern_c);
+        const cores_c = try ui.paint(allocator, st, st.info(), r.cores);
+        try owned.append(allocator, cores_c);
+        const ram_c = try ui.paint(allocator, st, st.pink(), r.ram);
+        try owned.append(allocator, ram_c);
+        const up_c = try ui.paint(allocator, st, st.mute(), r.uptime);
+        try owned.append(allocator, up_c);
+        const path_c = if (r.ok)
+            try std.fmt.allocPrint(allocator, "{s}● {s}{s}", .{ st.kindFg(ui.Style.pathKind(r.path)), r.path, st.reset() })
+        else
+            try ui.paint(allocator, st, st.bad(), "✗ offline");
+        try owned.append(allocator, path_c);
+
+        row_buf[i] = .{ name_c, arch_c, kern_c, cores_c, ram_c, up_c, path_c };
+        try row_slices.append(allocator, &row_buf[i]);
+    }
+    ui.printTable(allocator, &.{ "NODE", "ARCH", "KERNEL", "CPU", "RAM", "UPTIME", "PATH" }, row_slices.items);
 }

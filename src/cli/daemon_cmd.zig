@@ -21,6 +21,57 @@ const client = @import("client.zig");
 
 var g_stop_requested = std.atomic.Value(bool).init(false);
 
+pub const EventEntry = struct {
+    id: u64,
+    ts_sec: i64,
+    kind: []u8,
+    peer: []u8,
+    msg: []u8,
+
+    fn deinit(self: *EventEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.kind);
+        allocator.free(self.peer);
+        allocator.free(self.msg);
+    }
+};
+
+pub const EventLog = struct {
+    const MAX_EVENTS = 200;
+
+    allocator: std.mem.Allocator,
+    next_id: u64 = 1,
+    entries: std.ArrayList(EventEntry) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) EventLog {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *EventLog) void {
+        for (self.entries.items) |*e| e.deinit(self.allocator);
+        self.entries.deinit(self.allocator);
+    }
+
+    pub fn push(self: *EventLog, kind: []const u8, peer: []const u8, msg: []const u8) void {
+        if (self.entries.items.len >= MAX_EVENTS) {
+            self.entries.items[0].deinit(self.allocator);
+            _ = self.entries.orderedRemove(0);
+        }
+        const entry = EventEntry{
+            .id = self.next_id,
+            .ts_sec = compat.nowSec(),
+            .kind = self.allocator.dupe(u8, kind) catch return,
+            .peer = self.allocator.dupe(u8, peer) catch {
+                return;
+            },
+            .msg = self.allocator.dupe(u8, msg) catch {
+                return;
+            },
+        };
+        self.next_id += 1;
+        self.entries.append(self.allocator, entry) catch {};
+    }
+};
+
 const BridgedUnixStream = struct {
     cfd: posix.socket_t,
     sess_key: u64,
@@ -252,11 +303,13 @@ const LuaHookCtx = struct {
     rt: *lua_runtime.LuaRuntime,
     vpn: *?vpn_tun.VpnEngine,
     roster: *roster_mod.Roster,
+    events: *EventLog,
     self_did: []const u8,
 
     fn onPeerUp(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
         const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
         if (self.vpn.*) |*ve| ve.syncRoutes(self.roster, self.self_did) catch {};
+        self.events.push("up", sess.peer_name, sess.path.asStr());
         const fields = .{
             .{ "name", sess.peer_name },
             .{ "did", sess.peer_did },
@@ -269,6 +322,13 @@ const LuaHookCtx = struct {
     fn onPeerDown(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
         const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
         if (self.vpn.*) |*ve| ve.syncRoutes(self.roster, self.self_did) catch {};
+        const reason = if (self.roster.isRevokedDid(sess.peer_did))
+            "revoked"
+        else if (self.roster.isExpiredDid(sess.peer_did))
+            "lease expired"
+        else
+            "disconnected";
+        self.events.push("down", sess.peer_name, reason);
         self.rt.fireHook("_peer_down", &.{
             .{ "name", sess.peer_name },
             .{ "did", sess.peer_did },
@@ -279,6 +339,7 @@ const LuaHookCtx = struct {
     fn onPeerJoin(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
         const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
         if (self.vpn.*) |*ve| ve.syncRoutes(self.roster, self.self_did) catch {};
+        self.events.push("join", sess.peer_name, "enrolled via PQ invite");
         self.rt.fireHook("_peer_join", &.{
             .{ "name", sess.peer_name },
             .{ "did", sess.peer_did },
@@ -362,10 +423,15 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     var magic_dns: ?vpn_dns.MagicDnsServer = null;
     defer if (magic_dns) |*d| d.deinit();
 
+    var event_log = EventLog.init(allocator);
+    defer event_log.deinit();
+    event_log.push("start", rt.config.node_name, if (ephemeral) "ephemeral PQ daemon ready" else "PQ daemon ready");
+
     var hook_ctx = LuaHookCtx{
         .rt = &rt,
         .vpn = &vpn_engine,
         .roster = &roster,
+        .events = &event_log,
         .self_did = id.did,
     };
     disp.lifecycle_ctx = &hook_ctx;
@@ -538,7 +604,7 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 continue;
             }
 
-            const resp = dispatchIpcRequest(allocator, &mgr, &disp, &rt, sock_path, userspace, ephemeral, if (vpn_engine != null) &vpn_engine.? else null, req) catch |err|
+            const resp = dispatchIpcRequest(allocator, &mgr, &disp, &rt, &event_log, sock_path, userspace, ephemeral, if (vpn_engine != null) &vpn_engine.? else null, req) catch |err|
                 try std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});
             defer allocator.free(resp);
 
@@ -561,6 +627,7 @@ pub fn dispatchIpcRequest(
     mgr: *peer_mgr.PeerManager,
     disp: *dispatcher.StreamDispatcher,
     rt: *const lua_runtime.LuaRuntime,
+    events: *EventLog,
     sock_path: []const u8,
     userspace: bool,
     ephemeral: bool,
@@ -582,7 +649,7 @@ pub fn dispatchIpcRequest(
 
     // Check existing live daemon session or trigger ICE hole-punch when checking a peer.
     if (std.mem.eql(u8, call_name, "verbs")) {
-        return allocator.dupe(u8, "{\"ok\":true,\"n\":1,\"result\":[[\"verbs\",\"client\",\"session\",\"status\",\"id\",\"peers\",\"peer\",\"routes\",\"tunnels\",\"tools\",\"admin.punch\",\"fleet.exec\"]]}");
+        return allocator.dupe(u8, "{\"ok\":true,\"n\":1,\"result\":[[\"verbs\",\"client\",\"session\",\"status\",\"id\",\"peers\",\"peer\",\"events\",\"ping\",\"routes\",\"tunnels\",\"tools\",\"admin.punch\",\"fleet.exec\"]]}");
     }
     if (std.mem.eql(u8, call_name, "client")) {
         var out: std.ArrayList(u8) = .empty;
@@ -743,10 +810,73 @@ pub fn dispatchIpcRequest(
         try out.appendSlice(allocator, "]]}");
         return out.toOwnedSlice(allocator);
     }
+    if (std.mem.eql(u8, call_name, "events")) {
+        const since_id: u64 = blk: {
+            if (arg_v) |a| if (a == .integer and a.integer >= 0) break :blk @intCast(a.integer);
+            break :blk 0;
+        };
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[[");
+        var first = true;
+        var nbuf: [32]u8 = undefined;
+        for (events.entries.items) |ev| {
+            if (ev.id <= since_id) continue;
+            if (!first) try out.append(allocator, ',');
+            first = false;
+            try out.appendSlice(allocator, "{\"id\":");
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{ev.id}));
+            try out.appendSlice(allocator, ",\"ts\":");
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{ev.ts_sec}));
+            try out.appendSlice(allocator, ",\"kind\":");
+            try wire.jsonEscapeAppend(allocator, &out, ev.kind);
+            try out.appendSlice(allocator, ",\"peer\":");
+            try wire.jsonEscapeAppend(allocator, &out, ev.peer);
+            try out.appendSlice(allocator, ",\"msg\":");
+            try wire.jsonEscapeAppend(allocator, &out, ev.msg);
+            try out.append(allocator, '}');
+        }
+        try out.appendSlice(allocator, "]]}");
+        return out.toOwnedSlice(allocator);
+    }
+    if (std.mem.eql(u8, call_name, "ping")) {
+        const query = if (arg_v) |a| (if (a == .string) a.string else if (a == .object) (getStr(a.object, "peer") orelse "") else "") else "";
+        const sess = try ensurePeerSession(mgr, disp, query);
+        const start_ms = compat.nowMs();
+        var pbuf: [96]u8 = undefined;
+        const ping_msg = try std.fmt.bufPrint(&pbuf, "{{\"type\":\"ping\",\"ts\":{d}}}", .{start_ms});
+        try sess.sendCtrlJson(ping_msg);
+        const deadline = start_ms + 2500;
+        while (compat.nowMs() < deadline) {
+            try mgr.tick(10);
+            disp.tick(mgr);
+            if (sess.last_pong_ms >= start_ms) break;
+        }
+        if (sess.last_pong_ms < start_ms) return error.PingTimeout;
+        const ep_str = if (sess.transport.peer_address) |pa|
+            wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, sess.peer_name)
+        else
+            try allocator.dupe(u8, sess.peer_name);
+        defer allocator.free(ep_str);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var nbuf: [32]u8 = undefined;
+        try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[{\"peer\":");
+        try wire.jsonEscapeAppend(allocator, &out, sess.peer_name);
+        try out.appendSlice(allocator, ",\"path\":");
+        try wire.jsonEscapeAppend(allocator, &out, sess.path.asStr());
+        try out.appendSlice(allocator, ",\"rtt_ms\":");
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{sess.rtt_ms}));
+        try out.appendSlice(allocator, ",\"endpoint\":");
+        try wire.jsonEscapeAppend(allocator, &out, ep_str);
+        try out.appendSlice(allocator, "}]}");
+        return out.toOwnedSlice(allocator);
+    }
     if (std.mem.eql(u8, call_name, "admin.revoke")) {
         const query = if (arg_v) |a| (if (a == .string) a.string else "") else "";
         const did = try mgr.revokePeer(query);
         defer allocator.free(did);
+        events.push("revoke", query, "revoked & gossiped");
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[{\"revoked\":");
@@ -896,10 +1026,17 @@ fn appendPeerJson(
     const live = mgr.findSessionByDid(p.did);
     const expired = p.isExpired(compat.nowSec());
     var nbuf: [32]u8 = undefined;
+    var pin_buf: [64]u8 = undefined;
+    const ep_owned: ?[]u8 = if (live) |s| (if (s.transport.peer_address) |pa| wire.formatStorage(allocator, pa) catch null else null) else null;
+    defer if (ep_owned) |e| allocator.free(e);
+    const ep_str = ep_owned orelse (if (p.endpoints.items.len > 0) p.endpoints.items[0] else "");
+
     try out.appendSlice(allocator, "{\"name\":");
     try wire.jsonEscapeAppend(allocator, out, p.name);
     try out.appendSlice(allocator, ",\"did\":");
     try wire.jsonEscapeAppend(allocator, out, p.did);
+    try out.appendSlice(allocator, ",\"pq_pin\":");
+    try wire.jsonEscapeAppend(allocator, out, if (is_self) mgr.identity.pq_pin_b64 else (p.pqPinB64(allocator, &pin_buf) orelse ""));
     try out.appendSlice(allocator, ",\"role\":");
     try wire.jsonEscapeAppend(allocator, out, p.role.asStr());
     try out.appendSlice(allocator, ",\"status\":");
@@ -910,10 +1047,31 @@ fn appendPeerJson(
     try out.appendSlice(allocator, if (expired) "true" else "false");
     try out.appendSlice(allocator, ",\"overlay_ipv4\":");
     try wire.jsonEscapeAppend(allocator, out, p.overlay_ipv4);
-    try out.appendSlice(allocator, ",\"is_self\":");
+    try out.appendSlice(allocator, ",\"overlay_ipv6\":");
+    try wire.jsonEscapeAppend(allocator, out, p.overlay_ipv6);
+    try out.appendSlice(allocator, ",\"endpoint\":");
+    try wire.jsonEscapeAppend(allocator, out, ep_str);
+    try out.appendSlice(allocator, ",\"tags\":[");
+    for (p.tags.items, 0..) |t, ti| {
+        if (ti > 0) try out.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, out, t);
+    }
+    try out.appendSlice(allocator, "],\"allow\":[");
+    for (p.allow.items, 0..) |a, ai| {
+        if (ai > 0) try out.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, out, a);
+    }
+    try out.appendSlice(allocator, "],\"subnets\":[");
+    for (p.subnets.items, 0..) |sub, si| {
+        if (si > 0) try out.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, out, sub);
+    }
+    try out.appendSlice(allocator, "],\"is_self\":");
     try out.appendSlice(allocator, if (is_self) "true" else "false");
     try out.appendSlice(allocator, ",\"connected\":");
     try out.appendSlice(allocator, if (live != null or is_self) "true" else "false");
+    try out.appendSlice(allocator, ",\"connected_at_ms\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{if (live) |s| s.connected_at_ms else 0}));
     try out.appendSlice(allocator, ",\"path\":");
     try wire.jsonEscapeAppend(allocator, out, if (is_self) "self" else if (live) |s| s.path.asStr() else "offline");
     try out.appendSlice(allocator, ",\"rtt_ms\":");
