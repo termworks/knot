@@ -3,10 +3,30 @@ const libself = @import("libself");
 const compat = @import("../core/compat.zig");
 const paths_mod = @import("../core/paths.zig");
 
+pub const MLDSA = std.crypto.sign.mldsa.MLDSA65;
+pub const Sha3 = std.crypto.hash.sha3.Sha3_256;
+pub const HmacSha3 = std.crypto.auth.hmac.Hmac(Sha3);
+pub const HkdfSha3 = std.crypto.kdf.hkdf.Hkdf(HmacSha3);
+
+pub const PQ_PUB_LEN: usize = MLDSA.PublicKey.encoded_length;
+pub const PQ_SIG_LEN: usize = MLDSA.Signature.encoded_length;
+pub const PQ_PIN_LEN: usize = 32;
+pub const PQ_SUITE_NAME: []const u8 = "X-Wing (ML-KEM-768+X25519) + ML-DSA-65+Ed25519 + AES-256-GCM + SHA3-256";
+
+pub const HybridSignature = struct {
+    ed25519: [64]u8,
+    mldsa65: [PQ_SIG_LEN]u8,
+};
+
 pub const NodeIdentity = struct {
     allocator: std.mem.Allocator,
     seed: [32]u8,
     key_pair: libself.identity.KeyPair,
+    mldsa_kp: *MLDSA.KeyPair,
+    pq_pub_bytes: [PQ_PUB_LEN]u8,
+    pq_pub_b64: []u8,
+    pq_pin: [PQ_PIN_LEN]u8,
+    pq_pin_b64: []u8,
     node_id: libself.NodeId,
     node_id_hex: [16]u8,
     did: []u8,
@@ -44,6 +64,29 @@ pub const NodeIdentity = struct {
 
     pub fn fromSeed(allocator: std.mem.Allocator, seed: [32]u8) !NodeIdentity {
         const kp = try libself.identity.KeyPair.fromSeed(seed);
+
+        var mldsa_seed_h = Sha3.init(.{});
+        mldsa_seed_h.update("knot-mldsa65-seed/1\n");
+        mldsa_seed_h.update(&seed);
+        var mldsa_seed: [32]u8 = undefined;
+        mldsa_seed_h.final(&mldsa_seed);
+
+        const mldsa_kp = try allocator.create(MLDSA.KeyPair);
+        errdefer allocator.destroy(mldsa_kp);
+        mldsa_kp.* = try MLDSA.KeyPair.generateDeterministic(mldsa_seed);
+
+        const pq_pub_bytes = mldsa_kp.public_key.toBytes();
+        const pq_b64_len = std.base64.standard.Encoder.calcSize(PQ_PUB_LEN);
+        const pq_pub_b64 = try allocator.alloc(u8, pq_b64_len);
+        errdefer allocator.free(pq_pub_b64);
+        _ = std.base64.standard.Encoder.encode(pq_pub_b64, &pq_pub_bytes);
+
+        const pq_pin = computePqPin(kp.public_key, &pq_pub_bytes);
+        var pin_b64_buf: [64]u8 = undefined;
+        const pin_b64_slice = std.base64.url_safe_no_pad.Encoder.encode(&pin_b64_buf, &pq_pin);
+        const pq_pin_b64 = try allocator.dupe(u8, pin_b64_slice);
+        errdefer allocator.free(pq_pin_b64);
+
         const node_id = libself.NodeId.fromPublicKey(kp.public_key);
         const did_key = libself.DidKey.fromKeyPair(kp);
         const did = try did_key.encode(allocator);
@@ -70,6 +113,11 @@ pub const NodeIdentity = struct {
             .allocator = allocator,
             .seed = seed,
             .key_pair = kp,
+            .mldsa_kp = mldsa_kp,
+            .pq_pub_bytes = pq_pub_bytes,
+            .pq_pub_b64 = pq_pub_b64,
+            .pq_pin = pq_pin,
+            .pq_pin_b64 = pq_pin_b64,
             .node_id = node_id,
             .node_id_hex = short_hex,
             .did = did,
@@ -83,6 +131,9 @@ pub const NodeIdentity = struct {
     }
 
     pub fn deinit(self: *NodeIdentity) void {
+        self.allocator.destroy(self.mldsa_kp);
+        self.allocator.free(self.pq_pub_b64);
+        self.allocator.free(self.pq_pin_b64);
         self.allocator.free(self.did);
         self.allocator.free(self.pubkey_b64);
     }
@@ -106,7 +157,57 @@ pub const NodeIdentity = struct {
     pub fn sign(self: *const NodeIdentity, message: []const u8) !libself.identity.Signature {
         return self.key_pair.sign(message);
     }
+
+    pub fn signPq(self: *const NodeIdentity, message: []const u8) ![PQ_SIG_LEN]u8 {
+        var noise: [MLDSA.noise_length]u8 = undefined;
+        compat.randomBytes(&noise);
+        var signer = try self.mldsa_kp.signer(noise);
+        signer.update(message);
+        return signer.finalize().toBytes();
+    }
+
+    pub fn signHybrid(self: *const NodeIdentity, message: []const u8) !HybridSignature {
+        return .{
+            .ed25519 = try self.sign(message),
+            .mldsa65 = try self.signPq(message),
+        };
+    }
 };
+
+pub fn computePqPin(ed_pub: [32]u8, pq_pub: *const [PQ_PUB_LEN]u8) [PQ_PIN_LEN]u8 {
+    var h = Sha3.init(.{});
+    h.update("knot-pq-id/1\n");
+    h.update(&ed_pub);
+    h.update(pq_pub);
+    var out: [PQ_PIN_LEN]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+pub fn verifyPqPin(allocator: std.mem.Allocator, did_uri: []const u8, pq_pub: *const [PQ_PUB_LEN]u8, expected_pin: [PQ_PIN_LEN]u8) bool {
+    const parsed = libself.DidKey.parse(allocator, did_uri) catch return false;
+    const actual = computePqPin(parsed.public_key, pq_pub);
+    return std.crypto.timing_safe.eql([PQ_PIN_LEN]u8, actual, expected_pin);
+}
+
+pub fn verifyPqSignature(pq_pub_bytes: [PQ_PUB_LEN]u8, message: []const u8, pq_sig_bytes: [PQ_SIG_LEN]u8) bool {
+    const pk = MLDSA.PublicKey.fromBytes(pq_pub_bytes) catch return false;
+    const sig = MLDSA.Signature.fromBytes(pq_sig_bytes) catch return false;
+    sig.verify(message, pk) catch return false;
+    return true;
+}
+
+pub fn verifyHybridSignature(
+    allocator: std.mem.Allocator,
+    did_uri: []const u8,
+    pq_pub_bytes: [PQ_PUB_LEN]u8,
+    message: []const u8,
+    ed_sig: [64]u8,
+    pq_sig: [PQ_SIG_LEN]u8,
+) bool {
+    if (!verifyDidSignature(allocator, did_uri, message, ed_sig)) return false;
+    return verifyPqSignature(pq_pub_bytes, message, pq_sig);
+}
 
 pub fn shortNodeIdHex(pubkey: [32]u8) [16]u8 {
     var digest: [32]u8 = undefined;
@@ -202,4 +303,9 @@ test "identity deterministic did:key, node_id, overlay IP, and sign/verify" {
     const sig = try id1.sign("knot-auth-test");
     try std.testing.expect(verifyDidSignature(allocator, id1.did, "knot-auth-test", sig));
     try std.testing.expect(!verifyDidSignature(allocator, id1.did, "tampered", sig));
+
+    const hsig = try id1.signHybrid("knot-pq-auth-test");
+    try std.testing.expect(verifyHybridSignature(allocator, id1.did, id1.pq_pub_bytes, "knot-pq-auth-test", hsig.ed25519, hsig.mldsa65));
+    try std.testing.expect(!verifyHybridSignature(allocator, id1.did, id1.pq_pub_bytes, "tampered", hsig.ed25519, hsig.mldsa65));
+    try std.testing.expect(verifyPqPin(allocator, id1.did, &id1.pq_pub_bytes, id1.pq_pin));
 }

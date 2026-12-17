@@ -30,12 +30,16 @@ pub const DatagramKind = enum(u8) {
 // First-byte packet dispatch ranges on the unified UDP port:
 // 0x00..0x3F -> STUN / ICE (libdice, RFC 5389)
 // 0x40..0x7F -> QUIC 1-RTT Short Header (libfast)
-// 0xC1 / 0xC2 -> knot 1-RTT mutual auth handshake
+// 0xC1 / 0xC2 / 0xC3 -> knot PQ 1-RTT mutual auth handshake (+ MTU-safe chunking)
 // 0xD1..0xDF -> libmesh discovery / signaling / relay control
 pub const PACKET_CLIENT_HELLO: u8 = 0xC1;
 pub const PACKET_SERVER_HELLO: u8 = 0xC2;
+pub const PACKET_HANDSHAKE_FRAG: u8 = 0xC3;
 pub const PACKET_MESH_SIGNAL: u8 = 0xD1;
 pub const HANDSHAKE_MAGIC = [3]u8{ 'K', 'N', 'T' };
+pub const HANDSHAKE_FRAG_HDR_LEN: usize = 10;
+pub const HANDSHAKE_FRAG_MAX: usize = 1150;
+pub const HANDSHAKE_MAX_FRAGS: usize = 32;
 pub const CONN_ID_LEN: usize = 8;
 
 pub const PathKind = enum {
@@ -290,7 +294,130 @@ pub fn jsonEscapeAppend(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s
     try out.append(allocator, '"');
 }
 
-test "wire host:port parsing and frame pop" {
+pub fn sendHandshakeChunked(fd: posix.socket_t, payload: []const u8, msg_id: u32, dest: posix.sockaddr.storage) !void {
+    if (payload.len <= HANDSHAKE_FRAG_MAX) {
+        _ = try sendtoStorage(fd, payload, dest);
+        return;
+    }
+    const total = (payload.len + HANDSHAKE_FRAG_MAX - 1) / HANDSHAKE_FRAG_MAX;
+    if (total > HANDSHAKE_MAX_FRAGS) return error.HandshakeTooLarge;
+
+    var pkt: [HANDSHAKE_FRAG_HDR_LEN + HANDSHAKE_FRAG_MAX]u8 = undefined;
+    pkt[0] = PACKET_HANDSHAKE_FRAG;
+    @memcpy(pkt[1..4], &HANDSHAKE_MAGIC);
+    std.mem.writeInt(u32, pkt[4..8], msg_id, .big);
+    pkt[9] = @intCast(total);
+
+    var idx: usize = 0;
+    while (idx < total) : (idx += 1) {
+        const start = idx * HANDSHAKE_FRAG_MAX;
+        const end = @min(start + HANDSHAKE_FRAG_MAX, payload.len);
+        const chunk = payload[start..end];
+        pkt[8] = @intCast(idx);
+        @memcpy(pkt[HANDSHAKE_FRAG_HDR_LEN .. HANDSHAKE_FRAG_HDR_LEN + chunk.len], chunk);
+        _ = try sendtoStorage(fd, pkt[0 .. HANDSHAKE_FRAG_HDR_LEN + chunk.len], dest);
+    }
+}
+
+pub const HandshakeReassembler = struct {
+    const MAX_SLOTS = 16;
+
+    const Slot = struct {
+        msg_id: u32,
+        total: u8,
+        mask: u32 = 0,
+        created_ms: i64,
+        chunks: [HANDSHAKE_MAX_FRAGS]?[]u8 = @splat(null),
+
+        fn deinit(self: *Slot, allocator: std.mem.Allocator) void {
+            for (&self.chunks) |*c| {
+                if (c.*) |buf| {
+                    allocator.free(buf);
+                    c.* = null;
+                }
+            }
+        }
+    };
+
+    allocator: std.mem.Allocator,
+    slots: std.ArrayList(Slot) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) HandshakeReassembler {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *HandshakeReassembler) void {
+        for (self.slots.items) |*s| s.deinit(self.allocator);
+        self.slots.deinit(self.allocator);
+    }
+
+    pub fn feed(self: *HandshakeReassembler, data: []const u8) !?[]u8 {
+        if (data.len <= HANDSHAKE_FRAG_HDR_LEN) return null;
+        if (data[0] != PACKET_HANDSHAKE_FRAG) return null;
+        if (!std.mem.eql(u8, data[1..4], &HANDSHAKE_MAGIC)) return null;
+
+        const msg_id = std.mem.readInt(u32, data[4..8], .big);
+        const idx = data[8];
+        const total = data[9];
+        if (total == 0 or total > HANDSHAKE_MAX_FRAGS or idx >= total) return null;
+
+        const now = compat.nowMs();
+        var i: usize = 0;
+        while (i < self.slots.items.len) {
+            if (now - self.slots.items[i].created_ms > 6000) {
+                self.slots.items[i].deinit(self.allocator);
+                _ = self.slots.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+
+        var slot_idx: ?usize = null;
+        for (self.slots.items, 0..) |s, si| {
+            if (s.msg_id == msg_id and s.total == total) {
+                slot_idx = si;
+                break;
+            }
+        }
+        if (slot_idx == null) {
+            if (self.slots.items.len >= MAX_SLOTS) {
+                self.slots.items[0].deinit(self.allocator);
+                _ = self.slots.orderedRemove(0);
+            }
+            try self.slots.append(self.allocator, .{
+                .msg_id = msg_id,
+                .total = total,
+                .created_ms = now,
+            });
+            slot_idx = self.slots.items.len - 1;
+        }
+
+        const si = slot_idx.?;
+        const s = &self.slots.items[si];
+        if (s.chunks[idx] == null) {
+            s.chunks[idx] = try self.allocator.dupe(u8, data[HANDSHAKE_FRAG_HDR_LEN..]);
+            s.mask |= (@as(u32, 1) << @intCast(idx));
+        }
+
+        const full_mask: u32 = if (total == 32) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(total)) - 1;
+        if (s.mask != full_mask) return null;
+
+        var total_len: usize = 0;
+        for (0..total) |ci| total_len += s.chunks[ci].?.len;
+        const out = try self.allocator.alloc(u8, total_len);
+        var pos: usize = 0;
+        for (0..total) |ci| {
+            const c = s.chunks[ci].?;
+            @memcpy(out[pos .. pos + c.len], c);
+            pos += c.len;
+        }
+        s.deinit(self.allocator);
+        _ = self.slots.orderedRemove(si);
+        return out;
+    }
+};
+
+test "wire host:port parsing, frame pop, and handshake chunk reassembly" {
     const allocator = std.testing.allocator;
     const p = try parseHostPort("127.0.0.1:7443", 7443);
     try std.testing.expectEqualStrings("127.0.0.1", p.host);
@@ -306,4 +433,30 @@ test "wire host:port parsing and frame pop" {
     defer allocator.free(frame);
     try std.testing.expectEqualStrings("hello", frame);
     try std.testing.expectEqual(@as(usize, 0), buf.items.len);
+
+    // Out-of-order reassembly of a 6500-byte PQ handshake payload.
+    const big = try allocator.alloc(u8, 6500);
+    defer allocator.free(big);
+    for (big, 0..) |*b, idx| b.* = @intCast((idx * 37) & 0xff);
+
+    const a = try bindUdpSocket("127.0.0.1", 0);
+    defer compat.closeFd(a.fd);
+    const b = try bindUdpSocket("127.0.0.1", 0);
+    defer compat.closeFd(b.fd);
+    try sendHandshakeChunked(a.fd, big, 0x12345678, b.addr);
+
+    var reasm = HandshakeReassembler.init(allocator);
+    defer reasm.deinit();
+    var rbuf: [2048]u8 = undefined;
+    var assembled: ?[]u8 = null;
+    while (pollFdReadable(b.fd, 50)) {
+        const pkt = try recvfromStorage(b.fd, &rbuf, true);
+        if (try reasm.feed(rbuf[0..pkt.len])) |done| {
+            assembled = done;
+            break;
+        }
+    }
+    try std.testing.expect(assembled != null);
+    defer allocator.free(assembled.?);
+    try std.testing.expectEqualSlices(u8, big, assembled.?);
 }

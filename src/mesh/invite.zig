@@ -5,9 +5,10 @@ const identity_mod = @import("identity.zig");
 const wire = @import("wire.zig");
 
 pub const InviteToken = struct {
-    version: u8 = 1,
+    version: u8 = 2,
     id: []u8,
     inviter_did: []u8,
+    inviter_pq_pin: [identity_mod.PQ_PIN_LEN]u8,
     inviter_addr: []u8,
     secret: [32]u8,
     name: []u8,
@@ -16,6 +17,7 @@ pub const InviteToken = struct {
     allow: std.ArrayList([]u8) = .empty,
     expires_at: i64,
     peer_ttl_sec: i64 = 0,
+    mac_b64: []u8,
     sig_b64: []u8,
 
     pub fn deinit(self: *InviteToken, allocator: std.mem.Allocator) void {
@@ -27,6 +29,7 @@ pub const InviteToken = struct {
         self.tags.deinit(allocator);
         for (self.allow.items) |s| allocator.free(s);
         self.allow.deinit(allocator);
+        allocator.free(self.mac_b64);
         allocator.free(self.sig_b64);
     }
 
@@ -35,12 +38,14 @@ pub const InviteToken = struct {
             .version = self.version,
             .id = try allocator.dupe(u8, self.id),
             .inviter_did = try allocator.dupe(u8, self.inviter_did),
+            .inviter_pq_pin = self.inviter_pq_pin,
             .inviter_addr = try allocator.dupe(u8, self.inviter_addr),
             .secret = self.secret,
             .name = try allocator.dupe(u8, self.name),
             .role = self.role,
             .expires_at = self.expires_at,
             .peer_ttl_sec = self.peer_ttl_sec,
+            .mac_b64 = try allocator.dupe(u8, self.mac_b64),
             .sig_b64 = try allocator.dupe(u8, self.sig_b64),
         };
         errdefer out.deinit(allocator);
@@ -52,6 +57,8 @@ pub const InviteToken = struct {
     pub fn signingBytes(self: *const InviteToken, allocator: std.mem.Allocator) ![]u8 {
         var sec_b64_buf: [64]u8 = undefined;
         const sec_b64 = std.base64.standard.Encoder.encode(&sec_b64_buf, &self.secret);
+        var pin_b64_buf: [64]u8 = undefined;
+        const pin_b64 = std.base64.url_safe_no_pad.Encoder.encode(&pin_b64_buf, &self.inviter_pq_pin);
         const tags_j = try std.mem.join(allocator, ",", self.tags.items);
         defer allocator.free(tags_j);
         const allow_j = try std.mem.join(allocator, ",", self.allow.items);
@@ -59,10 +66,11 @@ pub const InviteToken = struct {
         if (self.peer_ttl_sec > 0) {
             return std.fmt.allocPrint(
                 allocator,
-                "knot-invite/1\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}\npeer_ttl={d}",
+                "knot-invite/2\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}\npeer_ttl={d}",
                 .{
                     self.id,
                     self.inviter_did,
+                    pin_b64,
                     self.inviter_addr,
                     sec_b64,
                     self.name,
@@ -76,10 +84,11 @@ pub const InviteToken = struct {
         }
         return std.fmt.allocPrint(
             allocator,
-            "knot-invite/1\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}",
+            "knot-invite/2\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}",
             .{
                 self.id,
                 self.inviter_did,
+                pin_b64,
                 self.inviter_addr,
                 sec_b64,
                 self.name,
@@ -92,10 +101,21 @@ pub const InviteToken = struct {
     }
 
     pub fn verify(self: *const InviteToken, allocator: std.mem.Allocator) bool {
-        if (self.version != 1) return false;
+        if (self.version != 2) return false;
         if (compat.nowSec() > self.expires_at) return false;
         const msg = self.signingBytes(allocator) catch return false;
         defer allocator.free(msg);
+
+        // Verify 256-bit PQ HMAC-SHA3-256 authentication tag.
+        var got_mac: [32]u8 = undefined;
+        const mac_len = std.base64.standard.Decoder.calcSizeForSlice(self.mac_b64) catch return false;
+        if (mac_len != 32) return false;
+        std.base64.standard.Decoder.decode(&got_mac, self.mac_b64) catch return false;
+        var expected_mac: [32]u8 = undefined;
+        identity_mod.HmacSha3.create(&expected_mac, msg, &self.secret);
+        if (!std.crypto.timing_safe.eql([32]u8, got_mac, expected_mac)) return false;
+
+        // Defense-in-depth Ed25519 signature check (ML-DSA-65 verified on ServerHello against inviter_pq_pin).
         var sig: [64]u8 = undefined;
         const dec_len = std.base64.standard.Decoder.calcSizeForSlice(self.sig_b64) catch return false;
         if (dec_len != 64) return false;
@@ -108,12 +128,16 @@ pub const InviteToken = struct {
         errdefer out.deinit(allocator);
         var sec_b64_buf: [64]u8 = undefined;
         const sec_b64 = std.base64.standard.Encoder.encode(&sec_b64_buf, &self.secret);
+        var pin_b64_buf: [64]u8 = undefined;
+        const pin_b64 = std.base64.url_safe_no_pad.Encoder.encode(&pin_b64_buf, &self.inviter_pq_pin);
         var nbuf: [32]u8 = undefined;
 
-        try out.appendSlice(allocator, "{\"v\":1,\"id\":");
+        try out.appendSlice(allocator, "{\"v\":2,\"id\":");
         try wire.jsonEscapeAppend(allocator, &out, self.id);
         try out.appendSlice(allocator, ",\"inviter_did\":");
         try wire.jsonEscapeAppend(allocator, &out, self.inviter_did);
+        try out.appendSlice(allocator, ",\"pq_pin\":");
+        try wire.jsonEscapeAppend(allocator, &out, pin_b64);
         try out.appendSlice(allocator, ",\"inviter_addr\":");
         try wire.jsonEscapeAppend(allocator, &out, self.inviter_addr);
         try out.appendSlice(allocator, ",\"secret\":");
@@ -138,6 +162,8 @@ pub const InviteToken = struct {
             try out.appendSlice(allocator, ",\"peer_ttl\":");
             try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.peer_ttl_sec}));
         }
+        try out.appendSlice(allocator, ",\"mac\":");
+        try wire.jsonEscapeAppend(allocator, &out, self.mac_b64);
         try out.appendSlice(allocator, ",\"sig\":");
         try wire.jsonEscapeAppend(allocator, &out, self.sig_b64);
         try out.append(allocator, '}');
@@ -176,12 +202,16 @@ pub const InviteToken = struct {
     pub fn fromJsonValue(allocator: std.mem.Allocator, val: std.json.Value) !InviteToken {
         if (val != .object) return error.InvalidInvite;
         const obj = val.object;
+        const v_val = obj.get("v") orelse return error.InvalidInvite;
+        if (v_val != .integer or v_val.integer != 2) return error.InvalidInvite;
         const id_s = getStr(obj, "id") orelse return error.InvalidInvite;
         const inviter_did = getStr(obj, "inviter_did") orelse return error.InvalidInvite;
+        const pin_b64 = getStr(obj, "pq_pin") orelse return error.InvalidInvite;
         const inviter_addr = getStr(obj, "inviter_addr") orelse return error.InvalidInvite;
         const sec_b64 = getStr(obj, "secret") orelse return error.InvalidInvite;
         const name_s = getStr(obj, "name") orelse "";
         const role_s = getStr(obj, "role") orelse "peer";
+        const mac_s = getStr(obj, "mac") orelse return error.InvalidInvite;
         const sig_s = getStr(obj, "sig") orelse return error.InvalidInvite;
         const exp_v = obj.get("expires_at") orelse return error.InvalidInvite;
         if (exp_v != .integer) return error.InvalidInvite;
@@ -191,21 +221,28 @@ pub const InviteToken = struct {
         if (sec_len != 32) return error.InvalidInvite;
         try std.base64.standard.Decoder.decode(&secret, sec_b64);
 
+        var pq_pin: [identity_mod.PQ_PIN_LEN]u8 = undefined;
+        const pin_len = try std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(pin_b64);
+        if (pin_len != identity_mod.PQ_PIN_LEN) return error.InvalidInvite;
+        try std.base64.url_safe_no_pad.Decoder.decode(&pq_pin, pin_b64);
+
         const peer_ttl: i64 = blk: {
             if (obj.get("peer_ttl")) |pv| if (pv == .integer and pv.integer > 0) break :blk pv.integer;
             break :blk 0;
         };
 
         var tok = InviteToken{
-            .version = 1,
+            .version = 2,
             .id = try allocator.dupe(u8, id_s),
             .inviter_did = try allocator.dupe(u8, inviter_did),
+            .inviter_pq_pin = pq_pin,
             .inviter_addr = try allocator.dupe(u8, inviter_addr),
             .secret = secret,
             .name = try allocator.dupe(u8, name_s),
             .role = config_mod.NodeRole.parse(role_s),
             .expires_at = exp_v.integer,
             .peer_ttl_sec = peer_ttl,
+            .mac_b64 = try allocator.dupe(u8, mac_s),
             .sig_b64 = try allocator.dupe(u8, sig_s),
         };
         errdefer tok.deinit(allocator);
@@ -243,15 +280,17 @@ pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIden
     compat.randomBytes(&secret);
 
     var tok = InviteToken{
-        .version = 1,
+        .version = 2,
         .id = try allocator.dupe(u8, &id_hex),
         .inviter_did = try allocator.dupe(u8, id.did),
+        .inviter_pq_pin = id.pq_pin,
         .inviter_addr = try allocator.dupe(u8, params.inviter_addr),
         .secret = secret,
         .name = try allocator.dupe(u8, params.name),
         .role = params.role,
         .expires_at = compat.nowSec() + params.ttl_sec,
         .peer_ttl_sec = params.peer_ttl_sec,
+        .mac_b64 = try allocator.dupe(u8, ""),
         .sig_b64 = try allocator.dupe(u8, ""),
     };
     errdefer tok.deinit(allocator);
@@ -260,6 +299,14 @@ pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIden
 
     const msg = try tok.signingBytes(allocator);
     defer allocator.free(msg);
+
+    var mac: [32]u8 = undefined;
+    identity_mod.HmacSha3.create(&mac, msg, &secret);
+    var mac_b64_buf: [64]u8 = undefined;
+    const mac_b64 = std.base64.standard.Encoder.encode(&mac_b64_buf, &mac);
+    allocator.free(tok.mac_b64);
+    tok.mac_b64 = try allocator.dupe(u8, mac_b64);
+
     const sig = try id.sign(msg);
     var b64_buf: [128]u8 = undefined;
     const b64 = std.base64.standard.Encoder.encode(&b64_buf, &sig);
@@ -268,11 +315,18 @@ pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIden
     return tok;
 }
 
-pub fn computeJoinProof(secret: [32]u8, client_did: []const u8, client_x25519_pub: [32]u8, client_nonce: [16]u8) [32]u8 {
-    var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&secret);
-    mac.update("knot-join/1\n");
+pub fn computeJoinProof(
+    secret: [32]u8,
+    client_did: []const u8,
+    client_kem_pub: []const u8,
+    client_pq_pub: []const u8,
+    client_nonce: [16]u8,
+) [32]u8 {
+    var mac = identity_mod.HmacSha3.init(&secret);
+    mac.update("knot-join-pq/2\n");
     mac.update(client_did);
-    mac.update(&client_x25519_pub);
+    mac.update(client_kem_pub);
+    mac.update(client_pq_pub);
     mac.update(&client_nonce);
     var out: [32]u8 = undefined;
     mac.final(&out);
@@ -314,11 +368,19 @@ pub const InviteStore = struct {
         try self.tokens.append(self.allocator, tok);
     }
 
-    pub fn redeem(self: *InviteStore, invite_id: []const u8, client_did: []const u8, client_x25519_pub: [32]u8, client_nonce: [16]u8, proof: [32]u8) ?InviteToken {
+    pub fn redeem(
+        self: *InviteStore,
+        invite_id: []const u8,
+        client_did: []const u8,
+        client_kem_pub: []const u8,
+        client_pq_pub: []const u8,
+        client_nonce: [16]u8,
+        proof: [32]u8,
+    ) ?InviteToken {
         self.pruneExpired();
         for (self.tokens.items, 0..) |t, idx| {
             if (!std.mem.eql(u8, t.id, invite_id)) continue;
-            const expected = computeJoinProof(t.secret, client_did, client_x25519_pub, client_nonce);
+            const expected = computeJoinProof(t.secret, client_did, client_kem_pub, client_pq_pub, client_nonce);
             if (!std.crypto.timing_safe.eql([32]u8, expected, proof)) return null;
             return self.tokens.orderedRemove(idx);
         }
@@ -412,13 +474,13 @@ test "invite mint, uri encode/decode, verify, and one-time redeem" {
     defer store.deinit();
     try store.add(try tok.clone(allocator));
 
-    const xpub: [32]u8 = @splat(0x55);
+    const kpub: [1216]u8 = @splat(0x55);
     const nonce: [16]u8 = @splat(0x77);
-    const proof = computeJoinProof(decoded.secret, joiner.did, xpub, nonce);
-    var redeemed = store.redeem(decoded.id, joiner.did, xpub, nonce, proof).?;
+    const proof = computeJoinProof(decoded.secret, joiner.did, &kpub, &joiner.pq_pub_bytes, nonce);
+    var redeemed = store.redeem(decoded.id, joiner.did, &kpub, &joiner.pq_pub_bytes, nonce, proof).?;
     defer redeemed.deinit(allocator);
     // One-time use: second redemption must fail.
-    try std.testing.expect(store.redeem(decoded.id, joiner.did, xpub, nonce, proof) == null);
+    try std.testing.expect(store.redeem(decoded.id, joiner.did, &kpub, &joiner.pq_pub_bytes, nonce, proof) == null);
 }
 
 test "invite peer_ttl_sec is signed, round-trips in URI, and rejects tampering" {

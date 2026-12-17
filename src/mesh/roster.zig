@@ -39,12 +39,14 @@ pub const PeerStatus = enum {
 };
 
 pub const Attestation = struct {
-    version: u8 = 1,
+    version: u8 = 2,
     seq: u64,
     ts: i64,
     action: AttestationAction,
     issuer_did: []u8,
+    issuer_pq_pub_b64: []u8,
     subject_did: []u8,
+    subject_pq_pub_b64: []u8,
     subject_name: []u8,
     role: config_mod.NodeRole,
     tags: std.ArrayList([]u8) = .empty,
@@ -56,10 +58,13 @@ pub const Attestation = struct {
     exit_node: bool = false,
     expires_at: i64 = 0,
     sig_b64: []u8,
+    pq_sig_b64: []u8,
 
     pub fn deinit(self: *Attestation, allocator: std.mem.Allocator) void {
         allocator.free(self.issuer_did);
+        allocator.free(self.issuer_pq_pub_b64);
         allocator.free(self.subject_did);
+        allocator.free(self.subject_pq_pub_b64);
         allocator.free(self.subject_name);
         for (self.tags.items) |s| allocator.free(s);
         self.tags.deinit(allocator);
@@ -72,6 +77,7 @@ pub const Attestation = struct {
         for (self.subnets.items) |s| allocator.free(s);
         self.subnets.deinit(allocator);
         allocator.free(self.sig_b64);
+        allocator.free(self.pq_sig_b64);
     }
 
     pub fn clone(self: *const Attestation, allocator: std.mem.Allocator) !Attestation {
@@ -81,7 +87,9 @@ pub const Attestation = struct {
             .ts = self.ts,
             .action = self.action,
             .issuer_did = try allocator.dupe(u8, self.issuer_did),
+            .issuer_pq_pub_b64 = try allocator.dupe(u8, self.issuer_pq_pub_b64),
             .subject_did = try allocator.dupe(u8, self.subject_did),
+            .subject_pq_pub_b64 = try allocator.dupe(u8, self.subject_pq_pub_b64),
             .subject_name = try allocator.dupe(u8, self.subject_name),
             .role = self.role,
             .overlay_ipv4 = try allocator.dupe(u8, self.overlay_ipv4),
@@ -89,6 +97,7 @@ pub const Attestation = struct {
             .exit_node = self.exit_node,
             .expires_at = self.expires_at,
             .sig_b64 = try allocator.dupe(u8, self.sig_b64),
+            .pq_sig_b64 = try allocator.dupe(u8, self.pq_sig_b64),
         };
         errdefer out.deinit(allocator);
         for (self.tags.items) |s| try out.tags.append(allocator, try allocator.dupe(u8, s));
@@ -112,13 +121,15 @@ pub const Attestation = struct {
 
         const text = try std.fmt.allocPrint(
             allocator,
-            "tw-roster/1\n{d}\n{d}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}",
+            "tw-roster/2\n{d}\n{d}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}",
             .{
                 self.seq,
                 self.ts,
                 self.action.asStr(),
                 self.issuer_did,
+                self.issuer_pq_pub_b64,
                 self.subject_did,
+                self.subject_pq_pub_b64,
                 self.subject_name,
                 self.role.asStr(),
                 tags_j,
@@ -140,18 +151,30 @@ pub const Attestation = struct {
     }
 
     pub fn verify(self: *const Attestation, allocator: std.mem.Allocator) bool {
-        if (self.version != 1) return false;
+        if (self.version != 2) return false;
         const msg = self.signingBytes(allocator) catch return false;
         defer allocator.free(msg);
+
         var sig: [64]u8 = undefined;
         const dec_len = std.base64.standard.Decoder.calcSizeForSlice(self.sig_b64) catch return false;
         if (dec_len != 64) return false;
         std.base64.standard.Decoder.decode(&sig, self.sig_b64) catch return false;
-        return identity_mod.verifyDidSignature(allocator, self.issuer_did, msg, sig);
+
+        var pq_pub: [identity_mod.PQ_PUB_LEN]u8 = undefined;
+        const pk_len = std.base64.standard.Decoder.calcSizeForSlice(self.issuer_pq_pub_b64) catch return false;
+        if (pk_len != identity_mod.PQ_PUB_LEN) return false;
+        std.base64.standard.Decoder.decode(&pq_pub, self.issuer_pq_pub_b64) catch return false;
+
+        var pq_sig: [identity_mod.PQ_SIG_LEN]u8 = undefined;
+        const psig_len = std.base64.standard.Decoder.calcSizeForSlice(self.pq_sig_b64) catch return false;
+        if (psig_len != identity_mod.PQ_SIG_LEN) return false;
+        std.base64.standard.Decoder.decode(&pq_sig, self.pq_sig_b64) catch return false;
+
+        return identity_mod.verifyHybridSignature(allocator, self.issuer_did, pq_pub, msg, sig, pq_sig);
     }
 
     pub fn appendJson(self: *const Attestation, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        try out.appendSlice(allocator, "{\"v\":1,\"seq\":");
+        try out.appendSlice(allocator, "{\"v\":2,\"seq\":");
         var nbuf: [32]u8 = undefined;
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.seq}));
         try out.appendSlice(allocator, ",\"ts\":");
@@ -160,8 +183,12 @@ pub const Attestation = struct {
         try wire.jsonEscapeAppend(allocator, out, self.action.asStr());
         try out.appendSlice(allocator, ",\"issuer\":");
         try wire.jsonEscapeAppend(allocator, out, self.issuer_did);
+        try out.appendSlice(allocator, ",\"issuer_pq_pub\":");
+        try wire.jsonEscapeAppend(allocator, out, self.issuer_pq_pub_b64);
         try out.appendSlice(allocator, ",\"subject\":");
         try wire.jsonEscapeAppend(allocator, out, self.subject_did);
+        try out.appendSlice(allocator, ",\"subject_pq_pub\":");
+        try wire.jsonEscapeAppend(allocator, out, self.subject_pq_pub_b64);
         try out.appendSlice(allocator, ",\"name\":");
         try wire.jsonEscapeAppend(allocator, out, self.subject_name);
         try out.appendSlice(allocator, ",\"role\":");
@@ -186,22 +213,29 @@ pub const Attestation = struct {
         }
         try out.appendSlice(allocator, ",\"sig\":");
         try wire.jsonEscapeAppend(allocator, out, self.sig_b64);
+        try out.appendSlice(allocator, ",\"pq_sig\":");
+        try wire.jsonEscapeAppend(allocator, out, self.pq_sig_b64);
         try out.append(allocator, '}');
     }
 
     pub fn fromJsonValue(allocator: std.mem.Allocator, val: std.json.Value) !Attestation {
         if (val != .object) return error.InvalidAttestation;
         const obj = val.object;
+        const v_val = obj.get("v") orelse return error.InvalidAttestation;
+        if (v_val != .integer or v_val.integer != 2) return error.InvalidAttestation;
         const seq_v = obj.get("seq") orelse return error.InvalidAttestation;
         const ts_v = obj.get("ts") orelse return error.InvalidAttestation;
         const action_s = getJsonStr(obj, "action") orelse return error.InvalidAttestation;
         const issuer_s = getJsonStr(obj, "issuer") orelse return error.InvalidAttestation;
+        const issuer_pq_s = getJsonStr(obj, "issuer_pq_pub") orelse return error.InvalidAttestation;
         const subject_s = getJsonStr(obj, "subject") orelse return error.InvalidAttestation;
+        const subject_pq_s = getJsonStr(obj, "subject_pq_pub") orelse "";
         const name_s = getJsonStr(obj, "name") orelse "";
         const role_s = getJsonStr(obj, "role") orelse "peer";
         const ip4_s = getJsonStr(obj, "overlay_ipv4") orelse "";
         const ip6_s = getJsonStr(obj, "overlay_ipv6") orelse "";
         const sig_s = getJsonStr(obj, "sig") orelse return error.InvalidAttestation;
+        const pq_sig_s = getJsonStr(obj, "pq_sig") orelse return error.InvalidAttestation;
         const exit_node = if (obj.get("exit_node")) |b| (b == .bool and b.bool) else false;
         const expires_at: i64 = blk: {
             if (obj.get("expires_at")) |ev| if (ev == .integer and ev.integer > 0) break :blk ev.integer;
@@ -209,12 +243,14 @@ pub const Attestation = struct {
         };
 
         var att = Attestation{
-            .version = 1,
+            .version = 2,
             .seq = if (seq_v == .integer and seq_v.integer >= 0) @intCast(seq_v.integer) else return error.InvalidAttestation,
             .ts = if (ts_v == .integer) ts_v.integer else return error.InvalidAttestation,
             .action = try AttestationAction.parse(action_s),
             .issuer_did = try allocator.dupe(u8, issuer_s),
+            .issuer_pq_pub_b64 = try allocator.dupe(u8, issuer_pq_s),
             .subject_did = try allocator.dupe(u8, subject_s),
+            .subject_pq_pub_b64 = try allocator.dupe(u8, subject_pq_s),
             .subject_name = try allocator.dupe(u8, name_s),
             .role = config_mod.NodeRole.parse(role_s),
             .overlay_ipv4 = try allocator.dupe(u8, ip4_s),
@@ -222,6 +258,7 @@ pub const Attestation = struct {
             .exit_node = exit_node,
             .expires_at = expires_at,
             .sig_b64 = try allocator.dupe(u8, sig_s),
+            .pq_sig_b64 = try allocator.dupe(u8, pq_sig_s),
         };
         errdefer att.deinit(allocator);
         try parseJsonStringList(allocator, obj.get("tags"), &att.tags);
@@ -234,6 +271,8 @@ pub const Attestation = struct {
 
 pub const PeerEntry = struct {
     did: []u8,
+    pq_pub_b64: []u8,
+    pq_pub: ?[identity_mod.PQ_PUB_LEN]u8 = null,
     name: []u8,
     role: config_mod.NodeRole = .peer,
     status: PeerStatus = .trusted,
@@ -255,8 +294,14 @@ pub const PeerEntry = struct {
         return self.status == .trusted and !self.isExpired(now_sec);
     }
 
+    pub fn matchesPqPub(self: *const PeerEntry, candidate: [identity_mod.PQ_PUB_LEN]u8) bool {
+        const pinned = self.pq_pub orelse return true;
+        return std.crypto.timing_safe.eql([identity_mod.PQ_PUB_LEN]u8, pinned, candidate);
+    }
+
     pub fn deinit(self: *PeerEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.did);
+        allocator.free(self.pq_pub_b64);
         allocator.free(self.name);
         for (self.tags.items) |s| allocator.free(s);
         self.tags.deinit(allocator);
@@ -365,7 +410,7 @@ pub const Roster = struct {
     pub fn toJson(self: *const Roster, allocator: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.appendSlice(allocator, "{\"proto\":\"tw-roster/1\",\"attestations\":[");
+        try out.appendSlice(allocator, "{\"proto\":\"tw-roster/2\",\"attestations\":[");
         for (self.attestations.items, 0..) |att, i| {
             if (i > 0) try out.append(allocator, ',');
             try att.appendJson(allocator, &out);
@@ -377,6 +422,7 @@ pub const Roster = struct {
     pub const IssueParams = struct {
         action: AttestationAction,
         subject_did: []const u8,
+        subject_pq_pub: ?[identity_mod.PQ_PUB_LEN]u8 = null,
         subject_name: []const u8,
         role: config_mod.NodeRole = .peer,
         tags: []const []const u8 = &.{},
@@ -410,13 +456,31 @@ pub const Roster = struct {
             } else |_| {}
         }
 
+        const subject_pq_b64 = blk: {
+            if (params.subject_pq_pub) |pk| {
+                const sz = std.base64.standard.Encoder.calcSize(identity_mod.PQ_PUB_LEN);
+                const buf = try self.allocator.alloc(u8, sz);
+                _ = std.base64.standard.Encoder.encode(buf, &pk);
+                break :blk buf;
+            }
+            if (std.mem.eql(u8, params.subject_did, id.did)) {
+                break :blk try self.allocator.dupe(u8, id.pq_pub_b64);
+            }
+            if (self.findPeerByDid(params.subject_did)) |existing| {
+                break :blk try self.allocator.dupe(u8, existing.pq_pub_b64);
+            }
+            break :blk try self.allocator.dupe(u8, "");
+        };
+
         var att = Attestation{
-            .version = 1,
+            .version = 2,
             .seq = seq,
             .ts = compat.nowSec(),
             .action = params.action,
             .issuer_did = try self.allocator.dupe(u8, id.did),
+            .issuer_pq_pub_b64 = try self.allocator.dupe(u8, id.pq_pub_b64),
             .subject_did = try self.allocator.dupe(u8, params.subject_did),
+            .subject_pq_pub_b64 = subject_pq_b64,
             .subject_name = try self.allocator.dupe(u8, params.subject_name),
             .role = params.role,
             .overlay_ipv4 = try self.allocator.dupe(u8, resolved_ip4),
@@ -424,6 +488,7 @@ pub const Roster = struct {
             .exit_node = params.exit_node,
             .expires_at = params.expires_at,
             .sig_b64 = try self.allocator.dupe(u8, ""),
+            .pq_sig_b64 = try self.allocator.dupe(u8, ""),
         };
         errdefer att.deinit(self.allocator);
 
@@ -434,11 +499,18 @@ pub const Roster = struct {
 
         const msg = try att.signingBytes(self.allocator);
         defer self.allocator.free(msg);
-        const sig = try id.sign(msg);
+        const hsig = try id.signHybrid(msg);
+
         var b64_buf: [128]u8 = undefined;
-        const b64 = std.base64.standard.Encoder.encode(&b64_buf, &sig);
+        const b64 = std.base64.standard.Encoder.encode(&b64_buf, &hsig.ed25519);
         self.allocator.free(att.sig_b64);
         att.sig_b64 = try self.allocator.dupe(u8, b64);
+
+        const pq_sz = std.base64.standard.Encoder.calcSize(identity_mod.PQ_SIG_LEN);
+        const pq_b64 = try self.allocator.alloc(u8, pq_sz);
+        _ = std.base64.standard.Encoder.encode(pq_b64, &hsig.mldsa65);
+        self.allocator.free(att.pq_sig_b64);
+        att.pq_sig_b64 = pq_b64;
 
         const copy = try att.clone(self.allocator);
         try self.attestations.append(self.allocator, att);
@@ -460,7 +532,7 @@ pub const Roster = struct {
             }
         }
 
-        const issuer_allowed = trust_issuer_bootstrap or self.isAuthorizedIssuer(incoming.issuer_did, incoming.subject_did, incoming.action);
+        const issuer_allowed = trust_issuer_bootstrap or self.isAuthorizedIssuer(incoming.issuer_did, incoming.issuer_pq_pub_b64, incoming.subject_did, incoming.action);
         if (!issuer_allowed) return .ignored;
 
         const cloned = try incoming.clone(self.allocator);
@@ -503,16 +575,15 @@ pub const Roster = struct {
         return .{ .added = added, .revoked_dids = revoked_dids };
     }
 
-    fn isAuthorizedIssuer(self: *const Roster, issuer_did: []const u8, subject_did: []const u8, action: AttestationAction) bool {
+    fn isAuthorizedIssuer(self: *const Roster, issuer_did: []const u8, issuer_pq_pub_b64: []const u8, subject_did: []const u8, action: AttestationAction) bool {
         if (std.mem.eql(u8, issuer_did, self.self_did)) return true;
+        const p = self.findPeerByDid(issuer_did) orelse return false;
+        if (p.pq_pub_b64.len > 0 and !std.mem.eql(u8, p.pq_pub_b64, issuer_pq_pub_b64)) return false;
         // Self-signed endpoint/metadata updates from a trusted peer are allowed for itself.
         if (action == .update and std.mem.eql(u8, issuer_did, subject_did)) {
-            if (self.findPeerByDid(issuer_did)) |p| return p.isActive(compat.nowSec());
+            return p.isActive(compat.nowSec());
         }
-        if (self.findPeerByDid(issuer_did)) |p| {
-            return p.isActive(compat.nowSec()) and (p.role == .admin or p.role == .peer or p.role == .relay);
-        }
-        return false;
+        return p.isActive(compat.nowSec()) and (p.role == .admin or p.role == .peer or p.role == .relay);
     }
 
     pub fn isTrustedDid(self: *const Roster, did: []const u8) bool {
@@ -574,6 +645,8 @@ pub const Roster = struct {
             if (entry_ptr == null) {
                 try self.peers.append(self.allocator, .{
                     .did = try self.allocator.dupe(u8, att.subject_did),
+                    .pq_pub_b64 = try self.allocator.dupe(u8, att.subject_pq_pub_b64),
+                    .pq_pub = decodePqPubB64(att.subject_pq_pub_b64),
                     .name = try self.allocator.dupe(u8, att.subject_name),
                     .role = att.role,
                     .status = if (att.action == .revoke) .revoked else .trusted,
@@ -602,6 +675,11 @@ pub const Roster = struct {
 
             if (att.seq >= p.last_seq) {
                 p.last_seq = att.seq;
+                if (att.subject_pq_pub_b64.len > 0) {
+                    self.allocator.free(p.pq_pub_b64);
+                    p.pq_pub_b64 = try self.allocator.dupe(u8, att.subject_pq_pub_b64);
+                    p.pq_pub = decodePqPubB64(att.subject_pq_pub_b64);
+                }
                 if (att.subject_name.len > 0) {
                     self.allocator.free(p.name);
                     p.name = try self.allocator.dupe(u8, att.subject_name);
@@ -633,6 +711,15 @@ pub const Roster = struct {
         }
     }
 };
+
+fn decodePqPubB64(b64: []const u8) ?[identity_mod.PQ_PUB_LEN]u8 {
+    if (b64.len == 0) return null;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
+    if (dec_len != identity_mod.PQ_PUB_LEN) return null;
+    var out: [identity_mod.PQ_PUB_LEN]u8 = undefined;
+    std.base64.standard.Decoder.decode(&out, b64) catch return null;
+    return out;
+}
 
 fn normalizeOverlayIpv4(allocator: std.mem.Allocator, ip: []const u8) ![]u8 {
     if (std.mem.startsWith(u8, ip, "100.96.")) {

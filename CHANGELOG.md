@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0] - 2026-12-17
+
+### <!-- 0 -->⛰️  Features
+
+- Switch to hybrid post-quantum
+
+## [0.3.0] - 2026-12-17
+
 ## [0.3.0] - 2026-12-17
 
 ### <!-- 0 -->⛰️  Features
