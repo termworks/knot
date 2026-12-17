@@ -215,6 +215,11 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
         ui.printHintStderr(allocator, "pass a URI, pipe it via stdin, or copy it to clipboard first", .{});
         std.process.exit(2);
     };
+    if (std.mem.startsWith(u8, std.mem.trim(u8, uri, " \t\r\n'\""), "knot-share://")) {
+        ui.printErr(allocator, "that URI is a zero-roster share token, not a mesh invite", .{});
+        ui.printHintStderr(allocator, "connect with `knot share '<uri>'` or pipe raw stdio with `knot nc '<uri>'`", .{});
+        std.process.exit(2);
+    }
     var tok = try invite_mod.InviteToken.fromUri(allocator, uri);
     defer tok.deinit(allocator);
     if (!tok.verify(allocator)) {

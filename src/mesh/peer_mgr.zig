@@ -484,6 +484,8 @@ pub const PeerManager = struct {
 
         if (self.roster.isRevokedDid(ch.client_did)) {
             status = .rejected_revoked;
+        } else if (ch.mode == .share) {
+            status = .rejected_untrusted;
         } else if (ch.mode == .join) {
             // Reload invite store from disk if an invite was minted via CLI while daemon runs.
             if (self.invites_path) |ip| {

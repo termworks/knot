@@ -525,10 +525,13 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                 const name = lua.toString(-2) catch continue;
                 const sidx = lua.getTop();
                 const port_i = getIntField(lua, sidx, "port", 0);
+                const sock_s = try getStrField(allocator, lua, sidx, "socket", "");
                 var exp = cfg.ExposeSpec{
                     .name = try allocator.dupe(u8, name),
                     .local_port = if (port_i > 0 and port_i <= 65535) @intCast(port_i) else 0,
+                    .local_socket = if (sock_s.len > 0) sock_s else null,
                 };
+                if (sock_s.len == 0) allocator.free(sock_s);
                 try readStringListField(allocator, lua, sidx, "allow", &exp.allow_tags);
                 try exposes.append(allocator, exp);
             }
@@ -566,6 +569,7 @@ test "lua runtime loads registration-style init.lua and hooks" {
         \\knot.vpn.enable = true
         \\knot.acl["dev"] = { match = { tag = "dev" }, allow = { "ssh", "pipe:*" } }
         \\knot.tunnel["pg"] = { peer = "core", kind = "local", spec = "5432:127.0.0.1:5432" }
+        \\knot.expose["hexe"] = { socket = "/run/user/1000/hexe/daemon.sock", allow = { "dev" } }
         \\__hook_peer = ""
         \\__hook_up = ""
         \\__hook_down = ""
@@ -584,6 +588,8 @@ test "lua runtime loads registration-style init.lua and hooks" {
     try std.testing.expect(rt.config.findTool("desk") != null);
     try std.testing.expect(rt.config.findTool("hexe") != null);
     try std.testing.expect(rt.config.findTunnel("pg") != null);
+    try std.testing.expectEqual(@as(usize, 1), rt.config.exposes.items.len);
+    try std.testing.expectEqualStrings("/run/user/1000/hexe/daemon.sock", rt.config.exposes.items[0].local_socket.?);
 
     const dev_tags = [_][]const u8{"dev"};
     try std.testing.expect(rt.config.allowsCapability("did:key:z1", .peer, &dev_tags, "pipe:hexe"));

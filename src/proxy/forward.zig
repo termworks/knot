@@ -2,9 +2,226 @@ const std = @import("std");
 const posix = std.posix;
 const linux = std.os.linux;
 const compat = @import("../core/compat.zig");
+const config_mod = @import("../core/lua/config.zig");
+const identity_mod = @import("../mesh/identity.zig");
+const roster_mod = @import("../mesh/roster.zig");
+const invite_mod = @import("../mesh/invite.zig");
 const wire = @import("../mesh/wire.zig");
 const qs = @import("../mesh/quic_session.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
+
+pub const Endpoint = union(enum) {
+    tcp: struct { host: []u8, port: u16 },
+    unix: []u8,
+
+    pub fn deinit(self: *Endpoint, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .tcp => |t| allocator.free(t.host),
+            .unix => |u| allocator.free(u),
+        }
+    }
+
+    pub fn formatDisplay(self: *const Endpoint, allocator: std.mem.Allocator) ![]u8 {
+        return switch (self.*) {
+            .tcp => |t| std.fmt.allocPrint(allocator, "{s}:{d}", .{ t.host, t.port }),
+            .unix => |u| std.fmt.allocPrint(allocator, "unix:{s}", .{u}),
+        };
+    }
+};
+
+pub const RemoteTarget = struct {
+    kind: []u8,
+    target: []u8,
+
+    pub fn deinit(self: *RemoteTarget, allocator: std.mem.Allocator) void {
+        allocator.free(self.kind);
+        allocator.free(self.target);
+    }
+
+    pub fn formatDisplay(self: *const RemoteTarget, allocator: std.mem.Allocator) ![]u8 {
+        if (std.mem.eql(u8, self.kind, "unix")) {
+            return std.fmt.allocPrint(allocator, "unix:{s}", .{self.target});
+        }
+        if (std.mem.eql(u8, self.kind, "expose")) {
+            return std.fmt.allocPrint(allocator, "expose:{s}", .{self.target});
+        }
+        return allocator.dupe(u8, self.target);
+    }
+};
+
+pub const TunnelMapping = struct {
+    local: Endpoint,
+    remote: RemoteTarget,
+
+    pub fn deinit(self: *TunnelMapping, allocator: std.mem.Allocator) void {
+        self.local.deinit(allocator);
+        self.remote.deinit(allocator);
+    }
+};
+
+pub fn isUnixSpec(s: []const u8) bool {
+    return std.mem.startsWith(u8, s, "unix:") or
+        std.mem.startsWith(u8, s, "/") or
+        std.mem.startsWith(u8, s, "~/") or
+        std.mem.startsWith(u8, s, "./");
+}
+
+pub fn stripUnixPrefix(s: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, s, "unix:")) return s["unix:".len..];
+    return s;
+}
+
+pub fn parseEndpoint(allocator: std.mem.Allocator, raw: []const u8) !Endpoint {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return error.InvalidEndpoint;
+    if (isUnixSpec(s)) {
+        const path = stripUnixPrefix(s);
+        if (path.len == 0) return error.InvalidEndpoint;
+        return .{ .unix = try allocator.dupe(u8, path) };
+    }
+    if (std.mem.indexOfScalar(u8, s, ':') == null) {
+        const port = try std.fmt.parseInt(u16, s, 10);
+        return .{ .tcp = .{ .host = try allocator.dupe(u8, "127.0.0.1"), .port = port } };
+    }
+    const hp = try wire.parseHostPort(s, 0);
+    return .{ .tcp = .{ .host = try allocator.dupe(u8, hp.host), .port = hp.port } };
+}
+
+pub fn parseRemoteTarget(allocator: std.mem.Allocator, raw: []const u8) !RemoteTarget {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return error.InvalidTarget;
+    if (std.mem.startsWith(u8, s, "expose:")) {
+        const svc = s["expose:".len..];
+        if (svc.len == 0) return error.InvalidTarget;
+        return .{
+            .kind = try allocator.dupe(u8, "expose"),
+            .target = try allocator.dupe(u8, svc),
+        };
+    }
+    if (isUnixSpec(s)) {
+        const path = stripUnixPrefix(s);
+        if (path.len == 0) return error.InvalidTarget;
+        return .{
+            .kind = try allocator.dupe(u8, "unix"),
+            .target = try allocator.dupe(u8, path),
+        };
+    }
+    if (std.mem.indexOfScalar(u8, s, ':') == null) {
+        const port = try std.fmt.parseInt(u16, s, 10);
+        return .{
+            .kind = try allocator.dupe(u8, "tcp"),
+            .target = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{port}),
+        };
+    }
+    const hp = try wire.parseHostPort(s, 80);
+    return .{
+        .kind = try allocator.dupe(u8, "tcp"),
+        .target = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ hp.host, hp.port }),
+    };
+}
+
+// Parse local->remote tunnel specs supporting TCP ports, host:port, unix:/path, and expose:name.
+pub fn parseTunnelSpec(allocator: std.mem.Allocator, raw: []const u8) !TunnelMapping {
+    const spec = std.mem.trim(u8, raw, " \t\r\n");
+    if (spec.len == 0) return error.InvalidTunnelSpec;
+
+    if (std.mem.startsWith(u8, spec, "unix:")) {
+        const rest = spec["unix:".len..];
+        if (std.mem.indexOfScalar(u8, rest, ':')) |sep| {
+            const local_path = rest[0..sep];
+            const remote_raw = rest[sep + 1 ..];
+            if (local_path.len == 0 or remote_raw.len == 0) return error.InvalidTunnelSpec;
+            var local = Endpoint{ .unix = try allocator.dupe(u8, local_path) };
+            errdefer local.deinit(allocator);
+            const remote = try parseRemoteTarget(allocator, remote_raw);
+            return .{ .local = local, .remote = remote };
+        }
+        if (rest.len == 0) return error.InvalidTunnelSpec;
+        return .{
+            .local = .{ .unix = try allocator.dupe(u8, rest) },
+            .remote = .{
+                .kind = try allocator.dupe(u8, "unix"),
+                .target = try allocator.dupe(u8, rest),
+            },
+        };
+    }
+
+    if (std.mem.startsWith(u8, spec, "/") or std.mem.startsWith(u8, spec, "~/") or std.mem.startsWith(u8, spec, "./")) {
+        if (std.mem.indexOfScalar(u8, spec, ':')) |sep| {
+            const local_path = spec[0..sep];
+            const remote_raw = spec[sep + 1 ..];
+            if (local_path.len == 0 or remote_raw.len == 0) return error.InvalidTunnelSpec;
+            var local = Endpoint{ .unix = try allocator.dupe(u8, local_path) };
+            errdefer local.deinit(allocator);
+            const remote = try parseRemoteTarget(allocator, remote_raw);
+            return .{ .local = local, .remote = remote };
+        }
+        return .{
+            .local = .{ .unix = try allocator.dupe(u8, spec) },
+            .remote = .{
+                .kind = try allocator.dupe(u8, "unix"),
+                .target = try allocator.dupe(u8, spec),
+            },
+        };
+    }
+
+    const remote_markers = [_][]const u8{ ":unix:", ":expose:", ":/", ":~/", ":./" };
+    for (remote_markers) |marker| {
+        if (std.mem.indexOf(u8, spec, marker)) |idx| {
+            const local_raw = spec[0..idx];
+            const remote_raw = spec[idx + 1 ..];
+            var local = try parseEndpoint(allocator, local_raw);
+            errdefer local.deinit(allocator);
+            const remote = try parseRemoteTarget(allocator, remote_raw);
+            return .{ .local = local, .remote = remote };
+        }
+    }
+
+    var colons: usize = 0;
+    for (spec) |ch| if (ch == ':') {
+        colons += 1;
+    };
+    if (colons == 0) {
+        const port = try std.fmt.parseInt(u16, spec, 10);
+        return .{
+            .local = .{ .tcp = .{ .host = try allocator.dupe(u8, "127.0.0.1"), .port = port } },
+            .remote = .{
+                .kind = try allocator.dupe(u8, "tcp"),
+                .target = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{port}),
+            },
+        };
+    }
+    if (colons == 1) {
+        const c = std.mem.indexOfScalar(u8, spec, ':').?;
+        const lp = try std.fmt.parseInt(u16, spec[0..c], 10);
+        const rp = try std.fmt.parseInt(u16, spec[c + 1 ..], 10);
+        return .{
+            .local = .{ .tcp = .{ .host = try allocator.dupe(u8, "127.0.0.1"), .port = lp } },
+            .remote = .{
+                .kind = try allocator.dupe(u8, "tcp"),
+                .target = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{rp}),
+            },
+        };
+    }
+    if (colons == 2) {
+        const first = std.mem.indexOfScalar(u8, spec, ':').?;
+        const lp = try std.fmt.parseInt(u16, spec[0..first], 10);
+        const remote = try parseRemoteTarget(allocator, spec[first + 1 ..]);
+        return .{
+            .local = .{ .tcp = .{ .host = try allocator.dupe(u8, "127.0.0.1"), .port = lp } },
+            .remote = remote,
+        };
+    }
+    if (colons == 3) {
+        const first = std.mem.indexOfScalar(u8, spec, ':').?;
+        const second = std.mem.indexOfScalarPos(u8, spec, first + 1, ':').?;
+        var local = try parseEndpoint(allocator, spec[0..second]);
+        errdefer local.deinit(allocator);
+        const remote = try parseRemoteTarget(allocator, spec[second + 1 ..]);
+        return .{ .local = local, .remote = remote };
+    }
+    return error.InvalidTunnelSpec;
+}
 
 const ProxyState = enum {
     awaiting_header,
@@ -18,7 +235,9 @@ pub const ActiveProxyStream = struct {
     stream_id: u64,
     state: ProxyState = .awaiting_header,
     rx_buf: std.ArrayList(u8) = .empty,
-    tcp_fd: posix.socket_t = -1,
+    local_fd: posix.socket_t = -1,
+    quic_eof: bool = false,
+    local_eof: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActiveProxyStream {
         const s = try allocator.create(ActiveProxyStream);
@@ -32,7 +251,7 @@ pub const ActiveProxyStream = struct {
 
     pub fn deinit(self: *ActiveProxyStream) void {
         self.rx_buf.deinit(self.allocator);
-        if (self.tcp_fd >= 0) compat.closeFd(self.tcp_fd);
+        if (self.local_fd >= 0) compat.closeFd(self.local_fd);
         self.allocator.destroy(self);
     }
 
@@ -40,20 +259,21 @@ pub const ActiveProxyStream = struct {
         if (self.state == .done) return false;
 
         var tmp: [16384]u8 = undefined;
-        var stream_eof = false;
-        while (true) {
-            const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
-                if (err == error.StreamClosed) stream_eof = true;
-                break;
-            };
-            if (n == 0) break;
-            if (self.state == .awaiting_header) {
-                self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
-            } else if (self.state == .streaming and self.tcp_fd >= 0) {
-                compat.writeAllFd(self.tcp_fd, tmp[0..n]) catch {
-                    self.state = .done;
+        if (!self.quic_eof) {
+            while (true) {
+                const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
+                    if (err == error.StreamClosed) self.quic_eof = true;
                     break;
                 };
+                if (n == 0) break;
+                if (self.state == .awaiting_header) {
+                    self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
+                } else if (self.state == .streaming and self.local_fd >= 0) {
+                    compat.writeAllFd(self.local_fd, tmp[0..n]) catch {
+                        self.state = .done;
+                        break;
+                    };
+                }
             }
         }
 
@@ -68,33 +288,39 @@ pub const ActiveProxyStream = struct {
                     self.state = .done;
                     return false;
                 };
-                if (self.rx_buf.items.len > 0 and self.tcp_fd >= 0) {
-                    compat.writeAllFd(self.tcp_fd, self.rx_buf.items) catch {};
+                if (self.rx_buf.items.len > 0 and self.local_fd >= 0) {
+                    compat.writeAllFd(self.local_fd, self.rx_buf.items) catch {};
                     self.rx_buf.clearRetainingCapacity();
                 }
+            } else if (self.quic_eof) {
+                self.state = .done;
+                return false;
             }
         }
 
-        if (self.state == .streaming and self.tcp_fd >= 0) {
-            if (stream_eof) {
-                _ = linux.shutdown(self.tcp_fd, posix.SHUT.WR);
+        if (self.state == .streaming and self.local_fd >= 0) {
+            if (self.quic_eof) {
+                _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
             }
-            var sent_any = false;
-            while (true) {
-                const rc = linux.read(self.tcp_fd, &tmp, tmp.len);
-                const e = linux.errno(rc);
-                if (e == .AGAIN or e == .INTR) break;
-                if (e != .SUCCESS or rc == 0) {
-                    if (sent_any) break;
-                    self.session.transport.closeStream(self.stream_id) catch {};
-                    self.state = .done;
-                    break;
+            if (!self.local_eof) {
+                var rounds: usize = 0;
+                while (rounds < 16) : (rounds += 1) {
+                    const rc = linux.read(self.local_fd, &tmp, tmp.len);
+                    const e = linux.errno(rc);
+                    if (e == .AGAIN or e == .INTR) break;
+                    if (e != .SUCCESS or rc == 0) {
+                        self.local_eof = true;
+                        self.session.transport.closeStream(self.stream_id) catch {};
+                        break;
+                    }
+                    self.session.transport.sendOnStream(self.stream_id, tmp[0..rc]) catch {
+                        self.state = .done;
+                        break;
+                    };
                 }
-                self.session.transport.sendOnStream(self.stream_id, tmp[0..rc]) catch {
-                    self.state = .done;
-                    break;
-                };
-                sent_any = true;
+            }
+            if (self.local_eof and self.quic_eof) {
+                self.state = .done;
             }
         }
 
@@ -110,9 +336,6 @@ pub const ActiveProxyStream = struct {
         const kind = getStr(obj, "kind") orelse "tcp";
         const peer = mgr.roster.findPeerByDid(self.session.peer_did);
 
-        var target_host: []const u8 = "127.0.0.1";
-        var target_port: u16 = 0;
-
         if (std.mem.eql(u8, kind, "expose")) {
             const svc = getStr(obj, "service") orelse return error.MissingService;
             var cap_buf: [160]u8 = undefined;
@@ -122,25 +345,36 @@ pub const ActiveProxyStream = struct {
                     return error.AccessDenied;
                 }
             }
-            var found_port: ?u16 = null;
-            for (mgr.config.exposes.items) |ex| {
+            var found: ?*const config_mod.ExposeSpec = null;
+            for (mgr.config.exposes.items) |*ex| {
                 if (std.mem.eql(u8, ex.name, svc)) {
-                    found_port = ex.local_port;
+                    found = ex;
                     break;
                 }
             }
-            target_port = found_port orelse return error.ServiceNotExposed;
+            const ex = found orelse return error.ServiceNotExposed;
+            if (ex.local_socket) |sock_path| {
+                self.local_fd = try connectUnixSocket(self.allocator, sock_path);
+            } else if (ex.local_port > 0) {
+                self.local_fd = try connectTcpIpv4("127.0.0.1", ex.local_port);
+            } else {
+                return error.ServiceNotExposed;
+            }
+        } else if (std.mem.eql(u8, kind, "unix")) {
+            if (peer) |p| {
+                if (!p.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
+            }
+            const target = getStr(obj, "target") orelse return error.MissingTarget;
+            self.local_fd = try connectUnixSocket(self.allocator, stripUnixPrefix(target));
         } else {
             if (peer) |p| {
                 if (!p.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
             }
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const hp = try wire.parseHostPort(target, 80);
-            target_host = hp.host;
-            target_port = hp.port;
+            self.local_fd = try connectTcpIpv4(hp.host, hp.port);
         }
 
-        self.tcp_fd = try connectTcpIpv4(target_host, target_port);
         try wire.writeFrameQuic(&self.session.transport, self.stream_id, "{\"ok\":true}");
         self.state = .streaming;
     }
@@ -166,12 +400,38 @@ pub fn bindTcpListener(host: []const u8, port: u16) !struct { fd: posix.socket_t
     return .{ .fd = fd, .port = std.mem.bigToNative(u16, asin.port) };
 }
 
-pub fn acceptTcpNonblock(listen_fd: posix.socket_t) ?posix.socket_t {
+pub fn bindUnixListener(allocator: std.mem.Allocator, raw_path: []const u8) !struct { fd: posix.socket_t, path: []u8 } {
+    const path = try compat.expandTilde(allocator, stripUnixPrefix(raw_path));
+    errdefer allocator.free(path);
+
+    if (std.fs.path.dirname(path)) |parent| {
+        try compat.mkdirp(parent);
+    }
+    compat.deleteFile(path);
+
+    const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    errdefer compat.closeFd(fd);
+
+    var addr = try makeUnixAddr(path);
+    if (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un))) != .SUCCESS) return error.BindFailed;
+    compat.chmod(path, 0o600);
+    if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) return error.ListenFailed;
+
+    return .{ .fd = fd, .path = path };
+}
+
+pub fn acceptNonblock(listen_fd: posix.socket_t) ?posix.socket_t {
     var addr: posix.sockaddr.storage = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
     const rc = linux.accept4(listen_fd, @ptrCast(&addr), &addr_len, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK);
     if (linux.errno(rc) != .SUCCESS) return null;
     return @intCast(rc);
+}
+
+pub fn acceptTcpNonblock(listen_fd: posix.socket_t) ?posix.socket_t {
+    return acceptNonblock(listen_fd);
 }
 
 pub fn connectTcpIpv4(host: []const u8, port: u16) !posix.socket_t {
@@ -188,7 +448,33 @@ pub fn connectTcpIpv4(host: []const u8, port: u16) !posix.socket_t {
     return fd;
 }
 
-/// Open a QUIC proxy stream (0x40) to `target` (e.g. "127.0.0.1:8080") or exposed service.
+pub fn connectUnixSocket(allocator: std.mem.Allocator, raw_path: []const u8) !posix.socket_t {
+    const path = try compat.expandTilde(allocator, stripUnixPrefix(raw_path));
+    defer allocator.free(path);
+
+    const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    errdefer compat.closeFd(fd);
+
+    var addr = try makeUnixAddr(path);
+    if (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un))) != .SUCCESS) {
+        return error.ConnectFailed;
+    }
+    setNonBlock(fd);
+    return fd;
+}
+
+fn makeUnixAddr(path: []const u8) !posix.sockaddr.un {
+    var addr: posix.sockaddr.un = std.mem.zeroes(posix.sockaddr.un);
+    addr.family = posix.AF.UNIX;
+    if (path.len == 0 or path.len >= addr.path.len) return error.PathTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    addr.path[path.len] = 0;
+    return addr;
+}
+
+// Open a QUIC proxy stream (0x40) to a TCP host:port, Unix socket path, or exposed service.
 pub fn openProxyStream(
     allocator: std.mem.Allocator,
     mgr: *peer_mgr.PeerManager,
@@ -240,31 +526,94 @@ pub fn openProxyStream(
     return error.ProxyTimeout;
 }
 
-/// Bridge one local TCP socket full-duplex to an open QUIC proxy stream (0x40).
-pub fn pumpTcpAndQuicOnce(tcp_fd: posix.socket_t, sess: *qs.PeerSession, sid: u64) bool {
-    var tmp: [16384]u8 = undefined;
-    while (true) {
-        const rc = linux.read(tcp_fd, &tmp, tmp.len);
-        const e = linux.errno(rc);
-        if (e == .AGAIN or e == .INTR) break;
-        if (e != .SUCCESS or rc == 0) {
-            sess.transport.closeStream(sid) catch {};
-            return false;
+pub const QuicBridge = struct {
+    local_fd: posix.socket_t,
+    sid: u64,
+    local_eof: bool = false,
+    quic_eof: bool = false,
+
+    pub fn pumpOnce(self: *QuicBridge, sess: *qs.PeerSession) bool {
+        var tmp: [16384]u8 = undefined;
+        if (!self.local_eof) {
+            var rounds: usize = 0;
+            while (rounds < 16) : (rounds += 1) {
+                const rc = linux.read(self.local_fd, &tmp, tmp.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    self.local_eof = true;
+                    sess.transport.closeStream(self.sid) catch {};
+                    break;
+                }
+                sess.transport.sendOnStream(self.sid, tmp[0..rc]) catch return false;
+            }
         }
-        sess.transport.sendOnStream(sid, tmp[0..rc]) catch return false;
+        if (!self.quic_eof) {
+            var rounds: usize = 0;
+            while (rounds < 16) : (rounds += 1) {
+                const n = sess.transport.receiveFromStream(self.sid, &tmp) catch |err| {
+                    if (err == error.StreamClosed) {
+                        self.quic_eof = true;
+                        _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
+                    }
+                    break;
+                };
+                if (n == 0) break;
+                compat.writeAllFd(self.local_fd, tmp[0..n]) catch return false;
+            }
+        }
+        return !(self.local_eof and self.quic_eof);
     }
-    while (true) {
-        const n = sess.transport.receiveFromStream(sid, &tmp) catch |err| {
-            if (err == error.StreamClosed) return false;
-            break;
-        };
-        if (n == 0) break;
-        compat.writeAllFd(tcp_fd, tmp[0..n]) catch return false;
+};
+
+pub const FdBridge = struct {
+    local_fd: posix.socket_t,
+    stream_fd: posix.socket_t,
+    local_eof: bool = false,
+    stream_eof: bool = false,
+
+    pub fn pumpOnce(self: *FdBridge) bool {
+        var tmp: [16384]u8 = undefined;
+        if (!self.local_eof) {
+            var rounds: usize = 0;
+            while (rounds < 16) : (rounds += 1) {
+                const rc = linux.read(self.local_fd, &tmp, tmp.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    self.local_eof = true;
+                    _ = linux.shutdown(self.stream_fd, posix.SHUT.WR);
+                    break;
+                }
+                compat.writeAllFd(self.stream_fd, tmp[0..rc]) catch return false;
+            }
+        }
+        if (!self.stream_eof) {
+            var rounds: usize = 0;
+            while (rounds < 16) : (rounds += 1) {
+                const rc = linux.read(self.stream_fd, &tmp, tmp.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    self.stream_eof = true;
+                    _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
+                    break;
+                }
+                compat.writeAllFd(self.local_fd, tmp[0..rc]) catch return false;
+            }
+        }
+        return !(self.local_eof and self.stream_eof);
     }
-    return true;
+};
+
+// Bridge one local socket full-duplex to an open QUIC proxy stream (0x40).
+pub fn pumpTcpAndQuicOnce(tcp_fd: posix.socket_t, sess: *qs.PeerSession, sid: u64) bool {
+    var b = QuicBridge{ .local_fd = tcp_fd, .sid = sid };
+    const alive = b.pumpOnce(sess);
+    return alive and !b.local_eof and !b.quic_eof;
 }
 
-/// Send an L4 UDP proxy datagram (0x02 + flow_id + payload) over QUIC DATAGRAMs.
+// Send an L4 UDP proxy datagram (0x02 + flow_id + payload) over QUIC DATAGRAMs.
 pub fn sendUdpProxyDatagram(allocator: std.mem.Allocator, sess: *qs.PeerSession, flow_id: u32, payload: []const u8) !void {
     const buf = try allocator.alloc(u8, 5 + payload.len);
     defer allocator.free(buf);
@@ -309,29 +658,14 @@ pub fn openProxyOverFd(
     return error.ProxyRejected;
 }
 
-// Bridge a local TCP fd and a daemon-bridged QUIC stream fd full-duplex (non-blocking).
+// Bridge a local fd and a daemon-bridged QUIC stream fd full-duplex (non-blocking).
 pub fn pumpFdPairOnce(tcp_fd: posix.socket_t, stream_fd: posix.socket_t) bool {
-    var tmp: [16384]u8 = undefined;
-    var rounds: usize = 0;
-    while (rounds < 8) : (rounds += 1) {
-        const rc = linux.read(tcp_fd, &tmp, tmp.len);
-        const e = linux.errno(rc);
-        if (e == .AGAIN or e == .INTR) break;
-        if (e != .SUCCESS or rc == 0) return false;
-        compat.writeAllFd(stream_fd, tmp[0..rc]) catch return false;
-    }
-    rounds = 0;
-    while (rounds < 8) : (rounds += 1) {
-        const rc = linux.read(stream_fd, &tmp, tmp.len);
-        const e = linux.errno(rc);
-        if (e == .AGAIN or e == .INTR) break;
-        if (e != .SUCCESS or rc == 0) return false;
-        compat.writeAllFd(tcp_fd, tmp[0..rc]) catch return false;
-    }
-    return true;
+    var b = FdBridge{ .local_fd = tcp_fd, .stream_fd = stream_fd };
+    const alive = b.pumpOnce();
+    return alive and !b.local_eof and !b.stream_eof;
 }
 
-fn setNonBlock(fd: posix.fd_t) void {
+pub fn setNonBlock(fd: posix.fd_t) void {
     const cur = linux.fcntl(fd, posix.F.GETFL, @as(usize, 0));
     if (linux.errno(cur) == .SUCCESS) {
         _ = linux.fcntl(fd, posix.F.SETFL, cur | 0o4000);
@@ -342,4 +676,204 @@ fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
     if (v != .string) return null;
     return v.string;
+}
+
+test "parseTunnelSpec handles TCP, Unix sockets, mixed pairs, and expose targets" {
+    const allocator = std.testing.allocator;
+
+    var m1 = try parseTunnelSpec(allocator, "5432");
+    defer m1.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 5432), m1.local.tcp.port);
+    try std.testing.expectEqualStrings("tcp", m1.remote.kind);
+    try std.testing.expectEqualStrings("127.0.0.1:5432", m1.remote.target);
+
+    var m2 = try parseTunnelSpec(allocator, "8080:3000");
+    defer m2.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 8080), m2.local.tcp.port);
+    try std.testing.expectEqualStrings("127.0.0.1:3000", m2.remote.target);
+
+    var m3 = try parseTunnelSpec(allocator, "unix:/tmp/local.sock:unix:/run/remote.sock");
+    defer m3.deinit(allocator);
+    try std.testing.expectEqualStrings("/tmp/local.sock", m3.local.unix);
+    try std.testing.expectEqualStrings("unix", m3.remote.kind);
+    try std.testing.expectEqualStrings("/run/remote.sock", m3.remote.target);
+
+    var m4 = try parseTunnelSpec(allocator, "2375:unix:/var/run/docker.sock");
+    defer m4.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 2375), m4.local.tcp.port);
+    try std.testing.expectEqualStrings("unix", m4.remote.kind);
+    try std.testing.expectEqualStrings("/var/run/docker.sock", m4.remote.target);
+
+    var m5 = try parseTunnelSpec(allocator, "unix:/tmp/pg.sock:5432");
+    defer m5.deinit(allocator);
+    try std.testing.expectEqualStrings("/tmp/pg.sock", m5.local.unix);
+    try std.testing.expectEqualStrings("tcp", m5.remote.kind);
+    try std.testing.expectEqualStrings("127.0.0.1:5432", m5.remote.target);
+
+    var m6 = try parseTunnelSpec(allocator, "/tmp/a.sock:/tmp/b.sock");
+    defer m6.deinit(allocator);
+    try std.testing.expectEqualStrings("/tmp/a.sock", m6.local.unix);
+    try std.testing.expectEqualStrings("unix", m6.remote.kind);
+    try std.testing.expectEqualStrings("/tmp/b.sock", m6.remote.target);
+
+    var m7 = try parseTunnelSpec(allocator, "8080:expose:api");
+    defer m7.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 8080), m7.local.tcp.port);
+    try std.testing.expectEqualStrings("expose", m7.remote.kind);
+    try std.testing.expectEqualStrings("api", m7.remote.target);
+}
+
+test "Unix domain socket proxy stream forwards bytes and half-closes cleanly over PQ QUIC" {
+    const allocator = std.testing.allocator;
+    const remote_sock = "/tmp/knot-test-remote-unix.sock";
+    defer compat.deleteFile(remote_sock);
+
+    const backend = try bindUnixListener(allocator, remote_sock);
+    defer {
+        compat.closeFd(backend.fd);
+        allocator.free(backend.path);
+    }
+
+    var id_srv = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x71));
+    defer id_srv.deinit();
+    var id_cli = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x72));
+    defer id_cli.deinit();
+
+    var cfg_srv = config_mod.Config{
+        .allocator = allocator,
+        .node_name = try allocator.dupe(u8, "srv"),
+        .node_role = .admin,
+        .listen = try allocator.dupe(u8, "127.0.0.1:0"),
+        .vpn = .{
+            .interface = try allocator.dupe(u8, "knot0"),
+            .dns_domain = try allocator.dupe(u8, "knot"),
+        },
+    };
+    defer cfg_srv.deinit();
+    var cfg_cli = config_mod.Config{
+        .allocator = allocator,
+        .node_name = try allocator.dupe(u8, "cli"),
+        .node_role = .admin,
+        .listen = try allocator.dupe(u8, "127.0.0.1:0"),
+        .vpn = .{
+            .interface = try allocator.dupe(u8, "knot0"),
+            .dns_domain = try allocator.dupe(u8, "knot"),
+        },
+    };
+    defer cfg_cli.deinit();
+
+    var roster_srv = try roster_mod.Roster.init(allocator, id_srv.did);
+    defer roster_srv.deinit();
+    var att = try roster_srv.issue(&id_srv, .{
+        .action = .trust,
+        .subject_did = id_cli.did,
+        .subject_pq_pub = id_cli.pq_pub_bytes,
+        .subject_name = "cli",
+        .role = .admin,
+    });
+    att.deinit(allocator);
+
+    var roster_cli = try roster_mod.Roster.init(allocator, id_cli.did);
+    defer roster_cli.deinit();
+    const rjson = try roster_srv.toJson(allocator);
+    defer allocator.free(rjson);
+    var mr = try roster_cli.mergeJson(rjson, true);
+    for (mr.revoked_dids.items) |d| allocator.free(d);
+    mr.revoked_dids.deinit(allocator);
+
+    var inv_srv = invite_mod.InviteStore.init(allocator);
+    defer inv_srv.deinit();
+    var inv_cli = invite_mod.InviteStore.init(allocator);
+    defer inv_cli.deinit();
+
+    var mgr_srv = try peer_mgr.PeerManager.init(allocator, &id_srv, &cfg_srv, &roster_srv, &inv_srv, "127.0.0.1:0");
+    defer mgr_srv.deinit();
+
+    var proxy_streams: std.ArrayList(*ActiveProxyStream) = .empty;
+    defer {
+        for (proxy_streams.items) |px| px.deinit();
+        proxy_streams.deinit(allocator);
+    }
+
+    const HookCtx = struct {
+        alloc: std.mem.Allocator,
+        list: *std.ArrayList(*ActiveProxyStream),
+        fn onStream(ctx: ?*anyopaque, sess: *qs.PeerSession, sid: u64, kind: wire.StreamKind) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
+            if (kind != .proxy) return;
+            const px = ActiveProxyStream.init(self.alloc, sess, sid) catch return;
+            self.list.append(self.alloc, px) catch px.deinit();
+        }
+    };
+    var hctx = HookCtx{ .alloc = allocator, .list = &proxy_streams };
+    mgr_srv.hook_ctx = &hctx;
+    mgr_srv.on_stream = HookCtx.onStream;
+
+    var mgr_cli = try peer_mgr.PeerManager.init(allocator, &id_cli, &cfg_cli, &roster_cli, &inv_cli, "127.0.0.1:0");
+    defer mgr_cli.deinit();
+
+    var stop = std.atomic.Value(bool).init(false);
+    const SrvThread = struct {
+        mgr: *peer_mgr.PeerManager,
+        list: *std.ArrayList(*ActiveProxyStream),
+        backend_fd: posix.socket_t,
+        stop: *std.atomic.Value(bool),
+
+        fn run(ctx: *@This()) void {
+            var accepted_fd: posix.socket_t = -1;
+            defer if (accepted_fd >= 0) compat.closeFd(accepted_fd);
+            var buf: [1024]u8 = undefined;
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                var i: usize = 0;
+                while (i < ctx.list.items.len) {
+                    if (!ctx.list.items[i].tick(ctx.mgr)) {
+                        ctx.list.items[i].deinit();
+                        _ = ctx.list.orderedRemove(i);
+                    } else i += 1;
+                }
+                if (accepted_fd < 0) {
+                    if (acceptNonblock(ctx.backend_fd)) |cfd| accepted_fd = cfd;
+                } else {
+                    const rc = linux.read(accepted_fd, &buf, buf.len);
+                    const e = linux.errno(rc);
+                    if (e == .SUCCESS and rc > 0) {
+                        compat.writeAllFd(accepted_fd, "echo:") catch {};
+                        compat.writeAllFd(accepted_fd, buf[0..rc]) catch {};
+                    } else if (e == .SUCCESS and rc == 0) {
+                        compat.closeFd(accepted_fd);
+                        accepted_fd = -1;
+                    }
+                }
+            }
+        }
+    };
+    var st = SrvThread{ .mgr = &mgr_srv, .list = &proxy_streams, .backend_fd = backend.fd, .stop = &stop };
+    const th = try std.Thread.spawn(.{}, SrvThread.run, .{&st});
+    defer {
+        stop.store(true, .release);
+        th.join();
+    }
+
+    const addr = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_srv.bound_port});
+    defer allocator.free(addr);
+    const sess = try mgr_cli.dial(addr, null, 2000);
+    const sid = try openProxyStream(allocator, &mgr_cli, sess, "unix", remote_sock, 2000);
+
+    try sess.transport.sendOnStream(sid, "hello-unix");
+    try sess.transport.closeStream(sid);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var rbuf: [256]u8 = undefined;
+    const dl = compat.nowMs() + 2000;
+    while (compat.nowMs() < dl) {
+        try mgr_cli.tick(5);
+        const n = sess.transport.receiveFromStream(sid, &rbuf) catch |err| {
+            if (err == error.StreamClosed) break;
+            continue;
+        };
+        if (n > 0) try out.appendSlice(allocator, rbuf[0..n]);
+    }
+    try std.testing.expectEqualStrings("echo:hello-unix", out.items);
 }

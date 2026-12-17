@@ -23,6 +23,7 @@
 
 - [SSH-over-QUIC, Parallel Fleet Run & File Copy](fleet/ssh-run-cp.md)
 - [Universal QUIC Pipes & Landlock Sandboxing](fleet/universal-pipes.md)
+- [Raw Netcat (`knot nc`) & Zero-Roster Sharing (`knot share`)](fleet/nc-and-share.md)
 
 # Observability & TUI
 

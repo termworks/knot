@@ -37,9 +37,11 @@ pub const fleet_cmd = @import("cli/fleet_cmd.zig");
 pub const broker_cmd = @import("cli/broker_cmd.zig");
 pub const relay = @import("mesh/relay.zig");
 pub const ice = @import("mesh/ice.zig");
+pub const share = @import("mesh/share.zig");
 pub const forward = @import("proxy/forward.zig");
 pub const socks5 = @import("proxy/socks5.zig");
 pub const proxy_cmd = @import("cli/proxy_cmd.zig");
+pub const share_cmd = @import("cli/share_cmd.zig");
 pub const top_cmd = @import("cli/top_cmd.zig");
 pub const help_cmd = @import("cli/help_cmd.zig");
 pub const vpn_routes = @import("vpn/routes.zig");
@@ -133,6 +135,8 @@ fn dispatchCommand(allocator: std.mem.Allocator, cmd: []const u8, rest: []const 
     if (std.mem.eql(u8, cmd, "tunnel")) return proxy_cmd.handleTunnel(allocator, rest);
     if (std.mem.eql(u8, cmd, "expose")) return proxy_cmd.handleExpose(allocator, rest);
     if (std.mem.eql(u8, cmd, "proxy")) return proxy_cmd.handleProxy(allocator, rest);
+    if (std.mem.eql(u8, cmd, "nc")) return share_cmd.handleNc(allocator, rest);
+    if (std.mem.eql(u8, cmd, "share")) return share_cmd.handleShare(allocator, rest);
     if (std.mem.eql(u8, cmd, "up")) return daemon_cmd.handleUpDown(allocator, rest, true);
     if (std.mem.eql(u8, cmd, "down")) return daemon_cmd.handleUpDown(allocator, rest, false);
     if (std.mem.eql(u8, cmd, "exit")) return daemon_cmd.handleExitNode(allocator, rest);
@@ -310,6 +314,18 @@ fn reportCliError(allocator: std.mem.Allocator, cmd: []const u8, err: anyerror) 
         error.InvalidInviteUri, error.InvalidInviteSignature => {
             ui.printErr(allocator, "invalid or expired invite URI ({s})", .{@errorName(err)});
             ui.printHintStderr(allocator, "ask the inviter for a fresh `knot invite` token", .{});
+        },
+        error.InvalidShareUri, error.InvalidShareToken => {
+            ui.printErr(allocator, "invalid share URI ({s})", .{@errorName(err)});
+            ui.printHintStderr(allocator, "ask the host for a fresh `knot share` or `knot nc -l` token", .{});
+        },
+        error.ShareExpired => {
+            ui.printErr(allocator, "share token has expired", .{});
+            ui.printHintStderr(allocator, "ask the host to start a new `knot share`", .{});
+        },
+        error.ShareRejected => {
+            ui.printErr(allocator, "share token rejected (already consumed or invalid)", .{});
+            ui.printHintStderr(allocator, "one-time (--once) shares accept only a single guest connection", .{});
         },
         else => {
             ui.printErr(allocator, "`knot {s}` failed: {s}", .{ cmd, @errorName(err) });
@@ -657,9 +673,11 @@ test {
     _ = broker_cmd;
     _ = relay;
     _ = ice;
+    _ = share;
     _ = forward;
     _ = socks5;
     _ = proxy_cmd;
+    _ = share_cmd;
     _ = help_cmd;
     _ = vpn_routes;
     _ = vpn_tun;

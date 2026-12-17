@@ -378,16 +378,17 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .aliases = &.{"tun"},
         .group = "VPN",
         .kind = .warn,
-        .summary = "List or open L4 TCP/UDP port forwards over QUIC",
-        .usage = "knot tunnel [list | up <name> | up <peer> <port|local:remote|local:host:remote>]",
+        .summary = "List or open L4 TCP and Unix domain socket forwards over QUIC",
+        .usage = "knot tunnel [list | up <name> | up <peer> <spec>]",
         .options = &.{
             .{ .flag = "list", .desc = "List tunnels configured in init.lua" },
             .{ .flag = "up NAME", .desc = "Start a named tunnel from init.lua" },
-            .{ .flag = "up PEER SPEC", .desc = "Ad-hoc forward: 5432, 8080:3000, or 5432:127.0.0.1:5432" },
+            .{ .flag = "up PEER SPEC", .desc = "Forward TCP or unix:/path.sock (e.g. 5432, 8080:3000, unix:/a:unix:/b)" },
         },
         .examples = &.{
             .{ .cmd = "knot tun up nova 5432", .note = "forward 127.0.0.1:5432 -> nova:5432" },
-            .{ .cmd = "knot tun up nova 8080:3000", .note = "forward local 8080 -> nova:3000" },
+            .{ .cmd = "knot tun up nova 2375:unix:/var/run/docker.sock", .note = "expose remote Unix socket on local TCP" },
+            .{ .cmd = "knot tun up nova unix:/tmp/hexe.sock:unix:/run/user/1000/hexe/daemon.sock", .note = "Unix-to-Unix socket tunnel" },
         },
     },
     .{
@@ -395,14 +396,15 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .aliases = &.{"ex"},
         .group = "VPN",
         .kind = .warn,
-        .summary = "Print init.lua snippet to expose a local port to peers",
-        .usage = "knot expose <local_port> --as <name> [--allow TAG]",
+        .summary = "Print init.lua snippet to expose a local port or Unix socket to peers",
+        .usage = "knot expose <local_port|unix:/path.sock> --as <name> [--allow TAG]",
         .options = &.{
             .{ .flag = "--as NAME", .desc = "Service name advertised on the mesh" },
             .{ .flag = "--allow TAG", .desc = "Allowed peer tag or * (default *)" },
         },
         .examples = &.{
-            .{ .cmd = "knot expose 8080 --as api --allow dev", .note = "generate expose rule" },
+            .{ .cmd = "knot expose 8080 --as api --allow dev", .note = "expose local TCP port" },
+            .{ .cmd = "knot expose unix:/run/app.sock --as app", .note = "expose local Unix socket" },
         },
     },
     .{
@@ -419,6 +421,58 @@ pub const ALL_COMMANDS = [_]CommandDoc{
         .examples = &.{
             .{ .cmd = "knot proxy nova", .note = "open SOCKS5 on 127.0.0.1:1080 via nova" },
             .{ .cmd = "knot proxy nova 9050", .note = "open SOCKS5 on 127.0.0.1:9050 via nova" },
+        },
+    },
+    .{
+        .name = "nc",
+        .aliases = &.{"netcat"},
+        .group = "Pipes",
+        .kind = .pink,
+        .summary = "Raw stdin/stdout PQ QUIC pipe (mesh peer or rosterless 1-to-1)",
+        .usage = "knot nc <peer> <port|host:port|unix:/path>  |  knot nc -l [--qr] [-c]  |  knot nc <knot-share://...>",
+        .options = &.{
+            .{ .flag = "-l", .desc = "Listen in rosterless 1-to-1 mode and print a one-shot URI to stderr" },
+            .{ .flag = "--bind ADDR", .desc = "UDP bind address for -l mode (default 0.0.0.0:0)" },
+            .{ .flag = "--addr HOST:PORT", .desc = "Override advertised reachable address for -l mode" },
+            .{ .flag = "--for DUR", .desc = "Token validity for -l mode (default 15m)" },
+            .{ .flag = "-c, --copy", .desc = "Copy share URI to clipboard in -l mode" },
+            .{ .flag = "--qr", .desc = "Print QR code to stderr in -l mode" },
+            .{ .flag = "--raw", .desc = "Emit only the raw URI to stderr in -l mode" },
+            .{ .flag = "--timeout MS", .desc = "Dial timeout in ms (default 10000)" },
+        },
+        .examples = &.{
+            .{ .cmd = "knot nc nova 5432", .note = "raw PQ byte pipe to nova:5432" },
+            .{ .cmd = "knot nc nova unix:/run/user/1000/hexe/daemon.sock", .note = "pipe stdio to a remote Unix socket" },
+            .{ .cmd = "tar czf - ./dir | knot nc -l --qr", .note = "rosterless 1-to-1 PQ stream sender" },
+            .{ .cmd = "knot nc 'knot-share://...' | tar xzf -", .note = "receive rosterless stream without joining mesh" },
+        },
+    },
+    .{
+        .name = "share",
+        .aliases = &.{"connect"},
+        .group = "Pipes",
+        .kind = .pink,
+        .summary = "Zero-roster single-target PQ sharing for a port, Unix socket, or shell",
+        .usage = "knot share <port|host:port|unix:/path|--sh> [--for 1h] [--once] [--qr] [-c]  |  knot share <knot-share://...> [local_bind]",
+        .options = &.{
+            .{ .flag = "--sh", .desc = "Share an interactive shell (never exposes roster or other services)" },
+            .{ .flag = "--cd DIR", .desc = "Lock shared shell working directory (with --sh)" },
+            .{ .flag = "--for DUR", .desc = "Share lifetime before auto-cutoff (default 1h)" },
+            .{ .flag = "--once", .desc = "Consume token after the first guest connects" },
+            .{ .flag = "--listen ADDR", .desc = "UDP bind address for host (default 0.0.0.0:0)" },
+            .{ .flag = "--addr HOST:PORT", .desc = "Override advertised reachable UDP address" },
+            .{ .flag = "--bind SPEC", .desc = "Guest local bind port or unix:/path.sock" },
+            .{ .flag = "--stdio", .desc = "Guest raw stdin/stdout pipe instead of local listener" },
+            .{ .flag = "-c, --copy", .desc = "Copy share URI to clipboard" },
+            .{ .flag = "--qr", .desc = "Render QR code in terminal" },
+            .{ .flag = "--raw", .desc = "Print only the raw URI" },
+            .{ .flag = "--json", .desc = "Emit share metadata as JSON" },
+        },
+        .examples = &.{
+            .{ .cmd = "knot share 3000 --for 2h --qr", .note = "share only local :3000 without roster access" },
+            .{ .cmd = "knot share unix:/tmp/app.sock --for 30m", .note = "share a single local Unix socket" },
+            .{ .cmd = "knot share --sh --once --for 15m", .note = "one-shot zero-roster shell session" },
+            .{ .cmd = "knot share 'knot-share://...' 8080", .note = "guest binds shared service on 127.0.0.1:8080" },
         },
     },
     .{
@@ -644,11 +698,13 @@ pub fn printOverview(allocator: std.mem.Allocator) void {
     ui.printSection(allocator, "⇄", "VPN & Tunnels", .warn);
     printCmdRow(allocator, st, "up / down", "", .warn, "toggle libvine L3 TUN overlay & MagicDNS");
     printCmdRow(allocator, st, "exit", "", .warn, "route default traffic through an exit node");
-    printCmdRow(allocator, st, "tunnel", "tun", .warn, "L4 TCP/UDP port forwards over QUIC");
-    printCmdRow(allocator, st, "expose", "ex", .warn, "expose a local service to authorized peers");
+    printCmdRow(allocator, st, "tunnel", "tun", .warn, "L4 TCP & Unix domain socket forwards over QUIC");
+    printCmdRow(allocator, st, "expose", "ex", .warn, "expose a local port or Unix socket to peers");
     printCmdRow(allocator, st, "proxy", "socks", .warn, "local SOCKS5 proxy tunneled over QUIC");
 
-    ui.printSection(allocator, "⚡", "Pipes, Sync & Config", .pink);
+    ui.printSection(allocator, "⚡", "Pipes, Sharing & Config", .pink);
+    printCmdRow(allocator, st, "nc", "netcat", .pink, "raw PQ stdin/stdout pipe (peer or rosterless -l)");
+    printCmdRow(allocator, st, "share", "connect", .pink, "zero-roster PQ single-target port/socket/shell share");
     printCmdRow(allocator, st, "pipe", "", .pink, "open an authenticated Landlock QUIC tool pipe");
     printCmdRow(allocator, st, "sync", "", .pink, "run pipe sync tools across peers over QUIC");
     printCmdRow(allocator, st, "tools", "", .pink, "list registered QUIC pipe tools");
@@ -757,7 +813,7 @@ pub fn handleCompletions(allocator: std.mem.Allocator, args: []const []const u8)
             \\      return res
             \\    end
             \\    local sub = words[2]
-            \\    if sub == "ssh" or sub == "sh" or sub == "ping" or sub == "check" or sub == "revoke" or sub == "peer" or sub == "peers" or sub == "ls" or sub == "proxy" or sub == "socks" or sub == "facts" or sub == "run" or sub == "exit" then
+            \\    if sub == "ssh" or sub == "sh" or sub == "ping" or sub == "check" or sub == "revoke" or sub == "peer" or sub == "peers" or sub == "ls" or sub == "proxy" or sub == "socks" or sub == "facts" or sub == "run" or sub == "exit" or sub == "nc" or sub == "netcat" then
             \\      return lines("knot _complete peers")
             \\    elseif sub == "cp" or sub == "copy" then
             \\      return lines("knot _complete peers-colon")
@@ -794,7 +850,7 @@ pub fn handleCompletions(allocator: std.mem.Allocator, args: []const []const u8)
             \\    return
             \\  fi
             \\  case "$sub" in
-            \\    ssh|sh|ping|check|revoke|kick|peer|peers|ls|proxy|socks|facts|run|exit)
+            \\    ssh|sh|ping|check|revoke|kick|peer|peers|ls|proxy|socks|facts|run|exit|nc|netcat)
             \\      COMPREPLY=( $(compgen -W "$(knot _complete peers 2>/dev/null)" -- "$cur") ) ;;
             \\    cp|copy)
             \\      COMPREPLY=( $(compgen -W "$(knot _complete peers-colon 2>/dev/null)" -- "$cur") ) ;;
@@ -834,7 +890,7 @@ pub fn handleCompletions(allocator: std.mem.Allocator, args: []const []const u8)
             \\    return
             \\  fi
             \\  case "${words[2]}" in
-            \\    ssh|sh|ping|check|revoke|peer|peers|ls|proxy|facts|run|exit)
+            \\    ssh|sh|ping|check|revoke|peer|peers|ls|proxy|facts|run|exit|nc|netcat)
             \\      local -a peers=(${(f)"$(knot _complete peers 2>/dev/null)"})
             \\      _describe 'peer' peers ;;
             \\    pipe)
@@ -861,7 +917,7 @@ pub fn handleCompletions(allocator: std.mem.Allocator, args: []const []const u8)
             \\complete -c knot -f
             \\complete -c knot -n "__fish_use_subcommand" -a "(knot _complete commands 2>/dev/null)"
             \\complete -c knot -n "__fish_use_subcommand" -a "(knot _complete peers 2>/dev/null)" -d "Direct PQ SSH peer"
-            \\complete -c knot -n "__fish_seen_subcommand_from ssh sh ping check revoke peer peers ls proxy facts run exit" -a "(knot _complete peers 2>/dev/null)"
+            \\complete -c knot -n "__fish_seen_subcommand_from ssh sh ping check revoke peer peers ls proxy facts run exit nc netcat" -a "(knot _complete peers 2>/dev/null)"
             \\complete -c knot -n "__fish_seen_subcommand_from cp copy" -a "(knot _complete peers-colon 2>/dev/null)"
             \\complete -c knot -n "__fish_seen_subcommand_from pipe sync" -a "(knot _complete tools 2>/dev/null)"
             \\complete -c knot -n "__fish_seen_subcommand_from tunnel tun" -a "list up (knot _complete tunnels 2>/dev/null)"
@@ -884,6 +940,8 @@ test "help_cmd resolves aliases and suggests typos" {
     try std.testing.expectEqualStrings("ping", resolveAlias("ping"));
     try std.testing.expectEqualStrings("events", resolveAlias("logs"));
     try std.testing.expectEqualStrings("top", resolveAlias("watch"));
+    try std.testing.expectEqualStrings("nc", resolveAlias("netcat"));
+    try std.testing.expectEqualStrings("share", resolveAlias("connect"));
     try std.testing.expectEqualStrings("peers", suggestCommand("pears").?);
     try std.testing.expectEqualStrings("status", suggestCommand("stat").?);
     try std.testing.expectEqualStrings("doctor", suggestCommand("doctr").?);
