@@ -411,7 +411,9 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     ui.printRule(allocator, 64);
     ui.printFactColored(allocator, "node", .accent, rt.config.node_name);
     ui.printFactBadge(allocator, "role", role_s, ui.Style.roleKind(role_s), "");
+    ui.printFactColored(allocator, "crypto", .ok, identity_mod.PQ_SUITE_NAME);
     ui.printFactColored(allocator, "did", .mute, id.did);
+    ui.printFactColored(allocator, "pq pin", .pink, id.pq_pin_b64);
     ui.printFactColored(allocator, "overlay", .info, id.overlayIpv4Str());
     ui.printFactColored(allocator, "quic udp", .pink, mgr.listen_addr);
     if (vpn_engine) |*ve| ui.printFactColored(allocator, "vpn tun", .ok, ve.ifnameSlice());
@@ -656,6 +658,10 @@ pub fn dispatchIpcRequest(
         try out.appendSlice(allocator, if (vpn_engine != null and vpn_engine.?.active) "true" else "false");
         try out.appendSlice(allocator, ",\"dns_enabled\":");
         try out.appendSlice(allocator, if (rt.config.vpn.dns_enable) "true" else "false");
+        try out.appendSlice(allocator, ",\"crypto\":");
+        try wire.jsonEscapeAppend(allocator, &out, identity_mod.PQ_SUITE_NAME);
+        try out.appendSlice(allocator, ",\"pq_pin\":");
+        try wire.jsonEscapeAppend(allocator, &out, mgr.identity.pq_pin_b64);
         try out.appendSlice(allocator, "}]}");
         return out.toOwnedSlice(allocator);
     }
@@ -949,10 +955,12 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
                         if (is_ephemeral) .warn else .ok,
                         if (is_ephemeral) "zero-trace in-memory mode" else if (is_userspace) "userspace mode" else "system mode",
                     );
+                    if (getStr(obj, "crypto")) |v| ui.printFactColored(allocator, "crypto", .ok, v);
                     if (getStr(obj, "did")) |v| {
                         var dbuf: [40]u8 = undefined;
                         ui.printFactColored(allocator, "did", .accent, ui.shortenDid(&dbuf, v));
                     }
+                    if (getStr(obj, "pq_pin")) |v| ui.printFactColored(allocator, "pq pin", .pink, v);
                     if (getStr(obj, "overlay_ipv4")) |v| ui.printFactColored(allocator, "overlay", .info, v);
                     if (getStr(obj, "listen")) |v| ui.printFactColored(allocator, "quic udp", .pink, v);
                     if (getStr(obj, "srflx")) |srflx| if (srflx.len > 0) {

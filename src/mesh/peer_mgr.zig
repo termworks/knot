@@ -10,10 +10,12 @@ const qs = @import("quic_session.zig");
 
 pub const PendingDial = struct {
     client_cid: [wire.CONN_ID_LEN]u8,
-    x25519_sk: [32]u8,
+    kem_sk: qs.HybridKem.SecretKey,
+    msg_id: u32,
     client_hello_raw: []u8,
     peer_addr: posix.sockaddr.storage,
     expected_did: ?[]u8 = null,
+    expected_pq_pin: ?[identity_mod.PQ_PIN_LEN]u8 = null,
     is_join: bool = false,
     started_ms: i64,
     completed_session: ?*qs.PeerSession = null,
@@ -48,6 +50,7 @@ pub const PeerManager = struct {
 
     sessions: std.AutoHashMap(u64, *qs.PeerSession),
     pending_dials: std.AutoHashMap(u64, *PendingDial),
+    reassembler: wire.HandshakeReassembler,
     last_keepalive_ms: i64 = 0,
 
     // Extension hooks for streams, datagrams, STUN/relay, and lifecycle events.
@@ -89,6 +92,7 @@ pub const PeerManager = struct {
             .listen_addr = listen_str,
             .sessions = std.AutoHashMap(u64, *qs.PeerSession).init(allocator),
             .pending_dials = std.AutoHashMap(u64, *PendingDial).init(allocator),
+            .reassembler = wire.HandshakeReassembler.init(allocator),
             .last_keepalive_ms = compat.nowMs(),
         };
     }
@@ -107,6 +111,7 @@ pub const PeerManager = struct {
             self.allocator.destroy(pd.*);
         }
         self.pending_dials.deinit();
+        self.reassembler.deinit();
 
         compat.closeFd(self.udp_fd);
         self.allocator.free(self.listen_addr);
@@ -205,16 +210,20 @@ pub const PeerManager = struct {
         const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
         const target_storage = wire.sockaddrToStorage(sin);
 
-        const kp = try qs.generateX25519KeyPair();
+        const kp = try qs.generateKemKeyPair();
+        const kem_pub_bytes = kp.public_key.toBytes();
         const cid = qs.randomCid();
         const cid_key = qs.cidToU64(cid);
         var nonce: [16]u8 = undefined;
         compat.randomBytes(&nonce);
+        var msg_id_bytes: [4]u8 = undefined;
+        compat.randomBytes(&msg_id_bytes);
+        const msg_id = std.mem.readInt(u32, &msg_id_bytes, .big);
 
         const mode: qs.HandshakeMode = if (join_token != null) .join else .connect;
         const inv_id = if (join_token) |t| t.id else "";
         const inv_proof = if (join_token) |t|
-            invite_mod.computeJoinProof(t.secret, self.identity.did, kp.public_key, nonce)
+            invite_mod.computeJoinProof(t.secret, self.identity.did, &kem_pub_bytes, &self.identity.pq_pub_bytes, nonce)
         else
             @as([32]u8, @splat(0));
 
@@ -224,7 +233,7 @@ pub const PeerManager = struct {
             self.config.node_name,
             mode,
             cid,
-            kp.public_key,
+            kem_pub_bytes,
             nonce,
             inv_id,
             inv_proof,
@@ -233,10 +242,12 @@ pub const PeerManager = struct {
         const pd = try self.allocator.create(PendingDial);
         pd.* = .{
             .client_cid = cid,
-            .x25519_sk = kp.secret_key,
+            .kem_sk = kp.secret_key,
+            .msg_id = msg_id,
             .client_hello_raw = ch_raw,
             .peer_addr = target_storage,
             .expected_did = if (join_token) |t| try self.allocator.dupe(u8, t.inviter_did) else null,
+            .expected_pq_pin = if (join_token) |t| t.inviter_pq_pin else null,
             .is_join = join_token != null,
             .started_ms = compat.nowMs(),
         };
@@ -254,7 +265,7 @@ pub const PeerManager = struct {
         while (compat.nowMs() < deadline) {
             const now = compat.nowMs();
             if (now - last_send >= 150) {
-                _ = try wire.sendtoStorage(self.udp_fd, pd.client_hello_raw, target_storage);
+                try wire.sendHandshakeChunked(self.udp_fd, pd.client_hello_raw, pd.msg_id, target_storage);
                 last_send = now;
             }
             try self.tick(20);
@@ -426,6 +437,19 @@ pub const PeerManager = struct {
 
     fn handleUdpPacket(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
         const b0 = data[0];
+        if (b0 == wire.PACKET_HANDSHAKE_FRAG) {
+            if (self.reassembler.feed(data) catch null) |full| {
+                defer self.allocator.free(full);
+                if (full.len > 0) {
+                    if (full[0] == wire.PACKET_CLIENT_HELLO) {
+                        self.handleClientHello(full, src);
+                    } else if (full[0] == wire.PACKET_SERVER_HELLO) {
+                        self.handleServerHello(full, src);
+                    }
+                }
+            }
+            return;
+        }
         if (b0 == wire.PACKET_CLIENT_HELLO) {
             self.handleClientHello(data, src);
             return;
@@ -480,7 +504,7 @@ pub const PeerManager = struct {
                     }
                 } else |_| {}
             }
-            redeemed_invite = self.invites.redeem(ch.invite_id, ch.client_did, ch.client_x25519_pub, ch.client_nonce, ch.invite_proof);
+            redeemed_invite = self.invites.redeem(ch.invite_id, ch.client_did, &ch.client_kem_pub, &ch.client_pq_pub, ch.client_nonce, ch.invite_proof);
             if (redeemed_invite == null) {
                 status = .rejected_invite;
             }
@@ -489,13 +513,18 @@ pub const PeerManager = struct {
                 status = .rejected_revoked;
             } else if (!self.roster.isTrustedDid(ch.client_did) and !self.config.auto_trust) {
                 status = .rejected_untrusted;
+            } else if (self.roster.findPeerByDid(ch.client_did)) |peer| {
+                if (!peer.matchesPqPub(ch.client_pq_pub)) status = .rejected_bad_sig;
             }
         }
 
-        const srv_kp = qs.generateX25519KeyPair() catch return;
+        const enc = qs.encapsulateToClient(ch.client_kem_pub) catch return;
         const srv_cid = qs.randomCid();
         var srv_nonce: [16]u8 = undefined;
         compat.randomBytes(&srv_nonce);
+        var srv_msg_id_bytes: [4]u8 = undefined;
+        compat.randomBytes(&srv_msg_id_bytes);
+        const srv_msg_id = std.mem.readInt(u32, &srv_msg_id_bytes, .big);
 
         const sh_raw = qs.ServerHello.encodeSigned(
             self.allocator,
@@ -504,28 +533,29 @@ pub const PeerManager = struct {
             status,
             srv_cid,
             ch.client_cid,
-            srv_kp.public_key,
+            enc.ciphertext,
             srv_nonce,
             ch.raw_bytes,
         ) catch return;
         defer self.allocator.free(sh_raw);
 
-        _ = wire.sendtoStorage(self.udp_fd, sh_raw, src) catch return;
+        wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch return;
         if (status != .ok) return;
 
-        // If joined via invite, immediately sign a tw-roster/1 trust attestation for the joiner and self.
+        // If joined via invite, immediately sign a hybrid PQ tw-roster/2 trust attestation for joiner and self.
         if (redeemed_invite) |inv| {
             const peer_name = if (inv.name.len > 0) inv.name else ch.client_name;
             const ep_str = wire.formatStorage(self.allocator, src) catch null;
             defer if (ep_str) |s| self.allocator.free(s);
             const eps: []const []const u8 = if (ep_str) |s| &.{s} else &.{};
 
-            // Ensure self is represented in the roster so the joiner learns our name/role/endpoint.
+            // Ensure self is represented in the roster so the joiner learns our name/role/endpoint/PQ key.
             if (self.roster.findPeerByDid(self.identity.did) == null) {
                 const self_ep: []const []const u8 = if (inv.inviter_addr.len > 0) &.{inv.inviter_addr} else &.{};
                 if (self.roster.issue(self.identity, .{
                     .action = .trust,
                     .subject_did = self.identity.did,
+                    .subject_pq_pub = self.identity.pq_pub_bytes,
                     .subject_name = self.config.node_name,
                     .role = if (self.config.node_role == .peer) .admin else self.config.node_role,
                     .tags = self.config.tags.items,
@@ -544,6 +574,7 @@ pub const PeerManager = struct {
             if (self.roster.issue(self.identity, .{
                 .action = .trust,
                 .subject_did = ch.client_did,
+                .subject_pq_pub = ch.client_pq_pub,
                 .subject_name = peer_name,
                 .role = inv.role,
                 .tags = inv.tags.items,
@@ -559,7 +590,7 @@ pub const PeerManager = struct {
             self.persistInvites();
         }
 
-        const secrets = qs.deriveSecrets(srv_kp.secret_key, ch.client_x25519_pub, ch.raw_bytes, sh_raw) catch return;
+        const secrets = qs.deriveSecrets(enc.shared_secret, ch.raw_bytes, sh_raw);
 
         // Replace any stale session for the same DID before registering the new one.
         self.disconnectDid(ch.client_did);
@@ -616,16 +647,31 @@ pub const PeerManager = struct {
                 return;
             }
         }
+        if (pd.expected_pq_pin) |pin| {
+            if (!identity_mod.verifyPqPin(self.allocator, sh.server_did, &sh.server_pq_pub, pin)) {
+                pd.rejected_status = .rejected_bad_sig;
+                return;
+            }
+        }
         if (sh.status != .ok) {
             pd.rejected_status = sh.status;
             return;
         }
-        if (!pd.is_join and (self.roster.isRevokedDid(sh.server_did) or self.roster.isExpiredDid(sh.server_did))) {
-            pd.rejected_status = .rejected_revoked;
-            return;
+        if (!pd.is_join) {
+            if (self.roster.isRevokedDid(sh.server_did) or self.roster.isExpiredDid(sh.server_did)) {
+                pd.rejected_status = .rejected_revoked;
+                return;
+            }
+            if (self.roster.findPeerByDid(sh.server_did)) |peer| {
+                if (!peer.matchesPqPub(sh.server_pq_pub)) {
+                    pd.rejected_status = .rejected_bad_sig;
+                    return;
+                }
+            }
         }
 
-        const secrets = qs.deriveSecrets(pd.x25519_sk, sh.server_x25519_pub, pd.client_hello_raw, sh.raw_bytes) catch return;
+        const shared = qs.decapsulateFromServer(pd.kem_sk, sh.server_kem_ct) catch return;
+        const secrets = qs.deriveSecrets(shared, pd.client_hello_raw, sh.raw_bytes);
 
         // Replace any existing session with this peer DID.
         self.disconnectDid(sh.server_did);

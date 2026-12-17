@@ -182,13 +182,15 @@ fn handleId(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     if (parsed.hasFlag("json")) {
         compat.printStdout(allocator,
-            \\{{"name":"{s}","role":"{s}","node_id":"{s}","did":"{s}","overlay_ipv4":"{s}","overlay_ipv6":"{s}"}}
+            \\{{"name":"{s}","role":"{s}","node_id":"{s}","did":"{s}","pq_pin":"{s}","crypto":"{s}","overlay_ipv4":"{s}","overlay_ipv6":"{s}"}}
             \\
         , .{
             rt.config.node_name,
             rt.config.node_role.asStr(),
             id.node_id_hex,
             id.did,
+            id.pq_pin_b64,
+            identity.PQ_SUITE_NAME,
             id.overlayIpv4Str(),
             id.overlayIpv6Str(),
         });
@@ -199,6 +201,8 @@ fn handleId(allocator: std.mem.Allocator, args: []const []const u8) !void {
     ui.printHeadingBadge(allocator, rt.config.node_name, role_str, ui.Style.roleKind(role_str), "local identity");
     ui.printRule(allocator, 64);
     ui.printFactColored(allocator, "did", .accent, id.did);
+    ui.printFactColored(allocator, "pq pin", .pink, id.pq_pin_b64);
+    ui.printFactColored(allocator, "crypto", .ok, identity.PQ_SUITE_NAME);
     ui.printFactColored(allocator, "node_id", .mute, &id.node_id_hex);
     ui.printFactColored(allocator, "overlay v4", .info, id.overlayIpv4Str());
     ui.printFactColored(allocator, "overlay v6", .info, id.overlayIpv6Str());
@@ -233,6 +237,9 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         var did_buf: [40]u8 = undefined;
         compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{s}{s}  {s}({s}){s}\n", .{
             st.ok(), st.reset(), "identity", st.accent(), ui.shortenDid(&did_buf, id.did), st.reset(), st.info(), id.overlayIpv4Str(), st.reset(),
+        });
+        compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{s}{s}\n", .{
+            st.ok(), st.reset(), "pq crypto", st.ok(), identity.PQ_SUITE_NAME, st.reset(),
         });
 
         // 4. Roster
