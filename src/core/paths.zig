@@ -103,11 +103,15 @@ pub const Paths = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/knot.sock", .{self.runtime_dir});
     }
 
+    pub fn ensureRuntimeDir(self: *const Paths) !void {
+        try compat.mkdirp(self.runtime_dir);
+        compat.chmod(self.runtime_dir, 0o700);
+    }
+
     pub fn ensureStateDirs(self: *const Paths) !void {
         try compat.mkdirp(self.state_dir);
         compat.chmod(self.state_dir, 0o700);
-        try compat.mkdirp(self.runtime_dir);
-        compat.chmod(self.runtime_dir, 0o700);
+        try self.ensureRuntimeDir();
     }
 };
 

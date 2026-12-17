@@ -54,6 +54,7 @@ pub const Attestation = struct {
     endpoints: std.ArrayList([]u8) = .empty,
     subnets: std.ArrayList([]u8) = .empty,
     exit_node: bool = false,
+    expires_at: i64 = 0,
     sig_b64: []u8,
 
     pub fn deinit(self: *Attestation, allocator: std.mem.Allocator) void {
@@ -86,6 +87,7 @@ pub const Attestation = struct {
             .overlay_ipv4 = try allocator.dupe(u8, self.overlay_ipv4),
             .overlay_ipv6 = try allocator.dupe(u8, self.overlay_ipv6),
             .exit_node = self.exit_node,
+            .expires_at = self.expires_at,
             .sig_b64 = try allocator.dupe(u8, self.sig_b64),
         };
         errdefer out.deinit(allocator);
@@ -130,6 +132,10 @@ pub const Attestation = struct {
         );
         defer allocator.free(text);
         try out.appendSlice(allocator, text);
+        if (self.expires_at > 0) {
+            var ebuf: [32]u8 = undefined;
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&ebuf, "\nexp={d}", .{self.expires_at}));
+        }
         return out.toOwnedSlice(allocator);
     }
 
@@ -174,6 +180,10 @@ pub const Attestation = struct {
         try appendJsonStringList(allocator, out, self.subnets.items);
         try out.appendSlice(allocator, ",\"exit_node\":");
         try out.appendSlice(allocator, if (self.exit_node) "true" else "false");
+        if (self.expires_at > 0) {
+            try out.appendSlice(allocator, ",\"expires_at\":");
+            try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.expires_at}));
+        }
         try out.appendSlice(allocator, ",\"sig\":");
         try wire.jsonEscapeAppend(allocator, out, self.sig_b64);
         try out.append(allocator, '}');
@@ -193,6 +203,10 @@ pub const Attestation = struct {
         const ip6_s = getJsonStr(obj, "overlay_ipv6") orelse "";
         const sig_s = getJsonStr(obj, "sig") orelse return error.InvalidAttestation;
         const exit_node = if (obj.get("exit_node")) |b| (b == .bool and b.bool) else false;
+        const expires_at: i64 = blk: {
+            if (obj.get("expires_at")) |ev| if (ev == .integer and ev.integer > 0) break :blk ev.integer;
+            break :blk 0;
+        };
 
         var att = Attestation{
             .version = 1,
@@ -206,6 +220,7 @@ pub const Attestation = struct {
             .overlay_ipv4 = try allocator.dupe(u8, ip4_s),
             .overlay_ipv6 = try allocator.dupe(u8, ip6_s),
             .exit_node = exit_node,
+            .expires_at = expires_at,
             .sig_b64 = try allocator.dupe(u8, sig_s),
         };
         errdefer att.deinit(allocator);
@@ -230,6 +245,15 @@ pub const PeerEntry = struct {
     endpoints: std.ArrayList([]u8) = .empty,
     subnets: std.ArrayList([]u8) = .empty,
     exit_node: bool = false,
+    expires_at: i64 = 0,
+
+    pub fn isExpired(self: *const PeerEntry, now_sec: i64) bool {
+        return self.expires_at > 0 and now_sec >= self.expires_at;
+    }
+
+    pub fn isActive(self: *const PeerEntry, now_sec: i64) bool {
+        return self.status == .trusted and !self.isExpired(now_sec);
+    }
 
     pub fn deinit(self: *PeerEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.did);
@@ -254,7 +278,7 @@ pub const PeerEntry = struct {
     }
 
     pub fn allowsCapability(self: *const PeerEntry, cfg: *const config_mod.Config, capability: []const u8) bool {
-        if (self.status != .trusted) return false;
+        if (!self.isActive(compat.nowSec())) return false;
         if (self.role == .admin) return true;
         // If explicit capabilities were granted in the peer's signed attestation, enforce them.
         if (self.allow.items.len > 0) {
@@ -362,6 +386,7 @@ pub const Roster = struct {
         endpoints: []const []const u8 = &.{},
         subnets: []const []const u8 = &.{},
         exit_node: bool = false,
+        expires_at: i64 = 0,
     };
 
     pub fn issue(self: *Roster, id: *const identity_mod.NodeIdentity, params: IssueParams) !Attestation {
@@ -397,6 +422,7 @@ pub const Roster = struct {
             .overlay_ipv4 = try self.allocator.dupe(u8, resolved_ip4),
             .overlay_ipv6 = try self.allocator.dupe(u8, resolved_ip6),
             .exit_node = params.exit_node,
+            .expires_at = params.expires_at,
             .sig_b64 = try self.allocator.dupe(u8, ""),
         };
         errdefer att.deinit(self.allocator);
@@ -481,22 +507,27 @@ pub const Roster = struct {
         if (std.mem.eql(u8, issuer_did, self.self_did)) return true;
         // Self-signed endpoint/metadata updates from a trusted peer are allowed for itself.
         if (action == .update and std.mem.eql(u8, issuer_did, subject_did)) {
-            if (self.findPeerByDid(issuer_did)) |p| return p.status == .trusted;
+            if (self.findPeerByDid(issuer_did)) |p| return p.isActive(compat.nowSec());
         }
         if (self.findPeerByDid(issuer_did)) |p| {
-            return p.status == .trusted and (p.role == .admin or p.role == .peer or p.role == .relay);
+            return p.isActive(compat.nowSec()) and (p.role == .admin or p.role == .peer or p.role == .relay);
         }
         return false;
     }
 
     pub fn isTrustedDid(self: *const Roster, did: []const u8) bool {
         if (std.mem.eql(u8, did, self.self_did)) return true;
-        if (self.findPeerByDid(did)) |p| return p.status == .trusted;
+        if (self.findPeerByDid(did)) |p| return p.isActive(compat.nowSec());
         return false;
     }
 
     pub fn isRevokedDid(self: *const Roster, did: []const u8) bool {
         if (self.findPeerByDid(did)) |p| return p.status == .revoked;
+        return false;
+    }
+
+    pub fn isExpiredDid(self: *const Roster, did: []const u8) bool {
+        if (self.findPeerByDid(did)) |p| return p.status == .trusted and p.isExpired(compat.nowSec());
         return false;
     }
 
@@ -550,6 +581,7 @@ pub const Roster = struct {
                     .overlay_ipv4 = try normalizeOverlayIpv4(self.allocator, att.overlay_ipv4),
                     .overlay_ipv6 = try self.allocator.dupe(u8, att.overlay_ipv6),
                     .exit_node = att.exit_node,
+                    .expires_at = att.expires_at,
                 });
                 entry_ptr = &self.peers.items[self.peers.items.len - 1];
                 try copyStringList(self.allocator, &entry_ptr.?.tags, att.tags.items);
@@ -584,6 +616,7 @@ pub const Roster = struct {
                     p.overlay_ipv6 = try self.allocator.dupe(u8, att.overlay_ipv6);
                 }
                 p.exit_node = att.exit_node;
+                p.expires_at = att.expires_at;
                 if (att.tags.items.len > 0) try replaceStringList(self.allocator, &p.tags, att.tags.items);
                 if (att.allow.items.len > 0) try replaceStringList(self.allocator, &p.allow, att.allow.items);
                 if (att.endpoints.items.len > 0) try replaceStringList(self.allocator, &p.endpoints, att.endpoints.items);
@@ -591,9 +624,10 @@ pub const Roster = struct {
             }
         }
 
-        // Sync trusted peers into libself.TrustStore.
+        // Sync active trusted peers into libself.TrustStore.
+        const now_sec = compat.nowSec();
         for (self.peers.items) |p| {
-            if (p.status != .trusted) continue;
+            if (!p.isActive(now_sec)) continue;
             if (p.name.len > 0) self.trust_store.pin(p.name, p.did) catch {};
             self.trust_store.pin(p.did, p.did) catch {};
         }
@@ -696,4 +730,58 @@ test "roster sign, gossip merge, and revocation-always-wins" {
     }
     try std.testing.expect(r2.isRevokedDid(peer.did));
     try std.testing.expectEqual(@as(usize, 1), m2.revoked_dids.items.len);
+}
+
+test "roster signed peer lease expiration enforces trust and rejects tampering" {
+    const allocator = std.testing.allocator;
+    var admin = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x14));
+    defer admin.deinit();
+    var guest = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x25));
+    defer guest.deinit();
+
+    var r1 = try Roster.init(allocator, admin.did);
+    defer r1.deinit();
+
+    const now = compat.nowSec();
+    var active_att = try r1.issue(&admin, .{
+        .action = .trust,
+        .subject_did = guest.did,
+        .subject_name = "guest",
+        .allow = &.{"ssh"},
+        .expires_at = now + 3600,
+    });
+    defer active_att.deinit(allocator);
+
+    try std.testing.expect(active_att.verify(allocator));
+    try std.testing.expect(r1.isTrustedDid(guest.did));
+    try std.testing.expect(!r1.isExpiredDid(guest.did));
+
+    // Tampering with expires_at breaks the Ed25519 signature.
+    active_att.expires_at = 0;
+    try std.testing.expect(!active_att.verify(allocator));
+
+    // Issue an already-expired lease and verify gossiped roster enforces expiry.
+    var exp_att = try r1.issue(&admin, .{
+        .action = .trust,
+        .subject_did = guest.did,
+        .subject_name = "guest",
+        .allow = &.{"ssh"},
+        .expires_at = now - 5,
+    });
+    defer exp_att.deinit(allocator);
+
+    try std.testing.expect(!r1.isTrustedDid(guest.did));
+    try std.testing.expect(r1.isExpiredDid(guest.did));
+
+    var r2 = try Roster.init(allocator, guest.did);
+    defer r2.deinit();
+    const snap = try r1.toJson(allocator);
+    defer allocator.free(snap);
+    var m = try r2.mergeJson(snap, true);
+    defer {
+        for (m.revoked_dids.items) |s| allocator.free(s);
+        m.revoked_dids.deinit(allocator);
+    }
+    try std.testing.expect(r2.isExpiredDid(guest.did));
+    try std.testing.expectEqual(@as(i64, now - 5), r2.findPeer("guest").?.expires_at);
 }

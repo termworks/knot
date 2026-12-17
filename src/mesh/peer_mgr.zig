@@ -317,8 +317,8 @@ pub const PeerManager = struct {
                 try closed_keys.append(self.allocator, entry.key_ptr.*);
                 continue;
             }
-            // Enforce revocation if peer became revoked locally.
-            if (self.roster.isRevokedDid(sess.peer_did)) {
+            // Enforce revocation or lease expiration locally.
+            if (self.roster.isRevokedDid(sess.peer_did) or self.roster.isExpiredDid(sess.peer_did)) {
                 sess.transport.sendClose() catch {};
                 try closed_keys.append(self.allocator, entry.key_ptr.*);
                 continue;
@@ -485,7 +485,9 @@ pub const PeerManager = struct {
                 status = .rejected_invite;
             }
         } else {
-            if (!self.roster.isTrustedDid(ch.client_did) and !self.config.auto_trust) {
+            if (self.roster.isExpiredDid(ch.client_did)) {
+                status = .rejected_revoked;
+            } else if (!self.roster.isTrustedDid(ch.client_did) and !self.config.auto_trust) {
                 status = .rejected_untrusted;
             }
         }
@@ -538,6 +540,7 @@ pub const PeerManager = struct {
                 } else |_| {}
             }
 
+            const expires_at: i64 = if (inv.peer_ttl_sec > 0) compat.nowSec() + inv.peer_ttl_sec else 0;
             if (self.roster.issue(self.identity, .{
                 .action = .trust,
                 .subject_did = ch.client_did,
@@ -546,6 +549,7 @@ pub const PeerManager = struct {
                 .tags = inv.tags.items,
                 .allow = inv.allow.items,
                 .endpoints = eps,
+                .expires_at = expires_at,
             })) |a| {
                 var ma = a;
                 ma.deinit(self.allocator);
@@ -616,7 +620,7 @@ pub const PeerManager = struct {
             pd.rejected_status = sh.status;
             return;
         }
-        if (!pd.is_join and self.roster.isRevokedDid(sh.server_did)) {
+        if (!pd.is_join and (self.roster.isRevokedDid(sh.server_did) or self.roster.isExpiredDid(sh.server_did))) {
             pd.rejected_status = .rejected_revoked;
             return;
         }
@@ -815,6 +819,79 @@ test "Slice 1 gate: two-node localhost UDP QUIC invite -> join -> gossip -> revo
 
     // Reconnect attempt from revoked Node B must be rejected!
     try std.testing.expectError(error.PeerRevoked, mgr_b.dial(addr_a, null, 1500));
+}
+
+test "ephemeral peer with 1s lease auto-disconnects on expiry and rejects reconnect" {
+    const allocator = std.testing.allocator;
+
+    var id_a = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xC1));
+    defer id_a.deinit();
+    var id_guest = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xC2));
+    defer id_guest.deinit();
+
+    var cfg_a = try makeTestConfig(allocator, "host", .admin);
+    defer cfg_a.deinit();
+    var cfg_g = try makeTestConfig(allocator, "guest", .peer);
+    defer cfg_g.deinit();
+
+    var roster_a = try roster_mod.Roster.init(allocator, id_a.did);
+    defer roster_a.deinit();
+    var roster_g = try roster_mod.Roster.init(allocator, id_guest.did);
+    defer roster_g.deinit();
+
+    var inv_a = invite_mod.InviteStore.init(allocator);
+    defer inv_a.deinit();
+    var inv_g = invite_mod.InviteStore.init(allocator);
+    defer inv_g.deinit();
+
+    var mgr_a = try PeerManager.init(allocator, &id_a, &cfg_a, &roster_a, &inv_a, "127.0.0.1:0");
+    defer mgr_a.deinit();
+    var mgr_g = try PeerManager.init(allocator, &id_guest, &cfg_g, &roster_g, &inv_g, "127.0.0.1:0");
+    defer mgr_g.deinit();
+
+    const addr_a = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_a.bound_port});
+    defer allocator.free(addr_a);
+
+    var tok = try invite_mod.mintInvite(allocator, &id_a, .{
+        .inviter_addr = addr_a,
+        .name = "temp-pc",
+        .ttl_sec = 60,
+        .peer_ttl_sec = 1,
+    });
+    defer tok.deinit(allocator);
+    try inv_a.add(try tok.clone(allocator));
+
+    var stop_a = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        mgr: *PeerManager,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(10) catch {};
+            }
+        }
+    };
+    var loop_ctx = LoopCtx{ .mgr = &mgr_a, .stop = &stop_a };
+    const thread_a = try std.Thread.spawn(.{}, LoopCtx.run, .{&loop_ctx});
+    defer {
+        stop_a.store(true, .release);
+        thread_a.join();
+    }
+
+    const sess_g = try mgr_g.dial(addr_a, &tok, 2000);
+    try std.testing.expectEqualStrings(id_a.did, sess_g.peer_did);
+    try std.testing.expect(roster_g.findPeer("temp-pc").?.expires_at > 0);
+    try std.testing.expect(!roster_g.isExpiredDid(id_guest.did));
+
+    // Wait for the 1s lease to elapse and verify automatic disconnect + reconnect rejection.
+    compat.sleepMs(2100);
+    for (0..30) |_| {
+        try mgr_g.tick(15);
+        if (mgr_g.findSessionByDid(id_a.did) == null) break;
+    }
+    try std.testing.expect(roster_g.isExpiredDid(id_guest.did));
+    try std.testing.expect(mgr_g.findSessionByDid(id_a.did) == null);
+    try std.testing.expectError(error.PeerRevoked, mgr_g.dial(addr_a, null, 1500));
 }
 
 fn makeTestConfig(allocator: std.mem.Allocator, name: []const u8, role: config_mod.NodeRole) !config_mod.Config {

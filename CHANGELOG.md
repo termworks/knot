@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0] - 2026-12-17
+
+### <!-- 0 -->⛰️  Features
+
+- Add peer leases and ephemeral mode
+
+## [0.2.1] - 2026-12-17
+
 ## [0.2.1] - 2026-12-17
 
 ### <!-- 0 -->⛰️  Features

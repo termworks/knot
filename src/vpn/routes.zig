@@ -1,5 +1,6 @@
 const std = @import("std");
 const libvine = @import("libvine");
+const compat = @import("../core/compat.zig");
 const roster_mod = @import("../mesh/roster.zig");
 const wire = @import("../mesh/wire.zig");
 
@@ -40,8 +41,9 @@ pub const RouteTable = struct {
         for (self.entries.items) |*e| e.deinit(self.allocator);
         self.entries.clearRetainingCapacity();
 
+        const now_sec = compat.nowSec();
         for (roster.peers.items) |peer| {
-            if (peer.status != .trusted) continue;
+            if (!peer.isActive(now_sec)) continue;
             if (std.mem.eql(u8, peer.did, self_did)) continue;
 
             // Peer's deterministic overlay /32 route.

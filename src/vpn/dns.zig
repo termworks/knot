@@ -83,8 +83,9 @@ pub fn buildDnsResponse(
 
     if (std.mem.endsWith(u8, qname, suffix) and qname.len > suffix.len) {
         const label = qname[0 .. qname.len - suffix.len];
+        const now_sec = compat.nowSec();
         for (roster.peers.items) |peer| {
-            if (peer.status != .trusted) continue;
+            if (!peer.isActive(now_sec)) continue;
             if (std.ascii.eqlIgnoreCase(peer.name, label) or peer.hasTag(label)) {
                 if (wire.parseIpv4Literal(peer.overlay_ipv4)) |ip4| {
                     try matched_ips.append(allocator, ip4);

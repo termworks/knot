@@ -238,8 +238,9 @@ fn dialConfiguredRelays(mgr: *peer_mgr.PeerManager, rt: *const lua_runtime.LuaRu
     for (rt.config.relays.items) |rel| {
         _ = mgr.dial(rel, null, 800) catch {};
     }
+    const now_sec = compat.nowSec();
     for (roster.peers.items) |peer| {
-        if (peer.status != .trusted or peer.role != .relay) continue;
+        if (!peer.isActive(now_sec) or peer.role != .relay) continue;
         if (std.mem.eql(u8, peer.did, self_did)) continue;
         if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
             _ = mgr.dial(peer.endpoints.items[0], null, 1500) catch {};
@@ -267,6 +268,7 @@ const LuaHookCtx = struct {
 
     fn onPeerDown(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
         const self: *@This() = @ptrCast(@alignCast(ctx orelse return));
+        if (self.vpn.*) |*ve| ve.syncRoutes(self.roster, self.self_did) catch {};
         self.rt.fireHook("_peer_down", &.{
             .{ "name", sess.peer_name },
             .{ "did", sess.peer_did },
@@ -285,13 +287,18 @@ const LuaHookCtx = struct {
 };
 
 pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "listen", "dns-port", "cidr" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "listen", "dns-port", "cidr", "join" });
     defer parsed.deinit();
 
     const userspace = parsed.hasFlag("userspace") or !parsed.hasFlag("system");
+    const ephemeral = parsed.hasFlag("ephemeral");
     var p = try paths_mod.Paths.resolve(allocator, !userspace);
     defer p.deinit();
-    try p.ensureStateDirs();
+    if (ephemeral) {
+        try p.ensureRuntimeDir();
+    } else {
+        try p.ensureStateDirs();
+    }
 
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
@@ -315,19 +322,29 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         } else |_| {}
     }
 
-    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+    var id = if (ephemeral) blk: {
+        var seed: [32]u8 = undefined;
+        compat.randomBytes(&seed);
+        break :blk try identity_mod.NodeIdentity.fromSeed(allocator, seed);
+    } else try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
     id.applyCidr(rt.config.vpn.cidrStr());
 
-    const roster_path = try p.rosterLockFile();
-    defer allocator.free(roster_path);
-    const invites_path = try std.fmt.allocPrint(allocator, "{s}/invites.json", .{p.state_dir});
-    defer allocator.free(invites_path);
+    const roster_path: ?[]u8 = if (ephemeral) null else try p.rosterLockFile();
+    defer if (roster_path) |rp| allocator.free(rp);
+    const invites_path: ?[]u8 = if (ephemeral) null else try std.fmt.allocPrint(allocator, "{s}/invites.json", .{p.state_dir});
+    defer if (invites_path) |ip| allocator.free(ip);
 
-    var roster = try roster_mod.Roster.loadOrInit(allocator, roster_path, id.did);
+    var roster = if (roster_path) |rp|
+        try roster_mod.Roster.loadOrInit(allocator, rp, id.did)
+    else
+        try roster_mod.Roster.init(allocator, id.did);
     defer roster.deinit();
 
-    var invites = try invite_mod.InviteStore.load(allocator, invites_path);
+    var invites = if (invites_path) |ip|
+        try invite_mod.InviteStore.load(allocator, ip)
+    else
+        invite_mod.InviteStore.init(allocator);
     defer invites.deinit();
 
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, parsed.getValue("listen"));
@@ -387,13 +404,10 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     installSignalHandlers();
 
     const role_s = rt.config.node_role.asStr();
-    ui.printHeadingBadge(
-        allocator,
-        "knot daemon",
-        if (userspace) "userspace" else "system",
-        if (userspace) .info else .warn,
-        "listening on QUIC",
-    );
+    const mode_badge = if (ephemeral) "ephemeral" else if (userspace) "userspace" else "system";
+    const mode_kind: ui.BadgeKind = if (ephemeral) .warn else if (userspace) .info else .warn;
+    const mode_sub = if (ephemeral) "zero-trace in-memory session (no state written to disk)" else "listening on QUIC";
+    ui.printHeadingBadge(allocator, "knot daemon", mode_badge, mode_kind, mode_sub);
     ui.printRule(allocator, 64);
     ui.printFactColored(allocator, "node", .accent, rt.config.node_name);
     ui.printFactBadge(allocator, "role", role_s, ui.Style.roleKind(role_s), "");
@@ -407,6 +421,31 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         ui.printFactColored(allocator, "magic dns", .warn, dstr);
     }
     ui.printFact(allocator, "socket", sock_path);
+
+    // Optional startup --join <uri> (ideal for one-command --ephemeral guest sessions).
+    if (parsed.getValue("join")) |join_uri| {
+        var tok = try invite_mod.InviteToken.fromUri(allocator, join_uri);
+        defer tok.deinit(allocator);
+        if (!tok.verify(allocator)) {
+            ui.printErr(allocator, "invite token signature invalid or expired", .{});
+            std.process.exit(1);
+        }
+        const sess = mgr.dial(tok.inviter_addr, &tok, 5000) catch |err| {
+            ui.printErr(allocator, "startup join failed ({s}): {s}", .{ tok.inviter_addr, @errorName(err) });
+            std.process.exit(1);
+        };
+        if (tok.peer_ttl_sec > 0) {
+            var dbuf: [32]u8 = undefined;
+            ui.printOk(allocator, "joined {s} ({s}) — peer lease: {s}", .{
+                sess.peer_name,
+                tok.inviter_addr,
+                ui.formatDuration(&dbuf, tok.peer_ttl_sec),
+            });
+        } else {
+            ui.printOk(allocator, "joined {s} ({s})", .{ sess.peer_name, tok.inviter_addr });
+        }
+        if (vpn_engine) |*ve| ve.syncRoutes(&roster, id.did) catch {};
+    }
 
     // Dial configured relays and persisted roster relays on startup (non-relay nodes only).
     dialConfiguredRelays(&mgr, &rt, &roster, id.did);
@@ -456,6 +495,12 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         if (vpn_engine) |*ve| ve.pumpTunOutbound(&mgr);
         if (magic_dns) |*md| md.tick(&roster);
 
+        // Auto-exit cleanly when an ephemeral session's own trust lease expires.
+        if (ephemeral and roster.isExpiredDid(id.did)) {
+            ui.printWarn(allocator, "ephemeral peer lease expired — disconnecting cleanly", .{});
+            break;
+        }
+
         // Accept new local Unix-socket IPC clients (non-blocking, capped at 8).
         while (client.acceptUnixVerified(ipc_fd, true) catch null) |cfd| {
             if (ipc_clients.items.len >= 8) {
@@ -491,7 +536,7 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 continue;
             }
 
-            const resp = dispatchIpcRequest(allocator, &mgr, &disp, &rt, sock_path, userspace, if (vpn_engine != null) &vpn_engine.? else null, req) catch |err|
+            const resp = dispatchIpcRequest(allocator, &mgr, &disp, &rt, sock_path, userspace, ephemeral, if (vpn_engine != null) &vpn_engine.? else null, req) catch |err|
                 try std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});
             defer allocator.free(resp);
 
@@ -504,9 +549,9 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         }
     }
 
-    roster.save(roster_path) catch {};
-    invites.save(invites_path) catch {};
-    ui.printOk(allocator, "knot daemon stopped cleanly", .{});
+    if (roster_path) |rp| roster.save(rp) catch {};
+    if (invites_path) |ip| invites.save(ip) catch {};
+    ui.printOk(allocator, "{s}", .{if (ephemeral) "ephemeral knot session closed (zero trace left on disk)" else "knot daemon stopped cleanly"});
 }
 
 pub fn dispatchIpcRequest(
@@ -516,6 +561,7 @@ pub fn dispatchIpcRequest(
     rt: *const lua_runtime.LuaRuntime,
     sock_path: []const u8,
     userspace: bool,
+    ephemeral: bool,
     vpn_engine: ?*vpn_tun.VpnEngine,
     req_json: []const u8,
 ) ![]u8 {
@@ -595,6 +641,8 @@ pub fn dispatchIpcRequest(
         try wire.jsonEscapeAppend(allocator, &out, sock_path);
         try out.appendSlice(allocator, ",\"userspace\":");
         try out.appendSlice(allocator, if (userspace) "true" else "false");
+        try out.appendSlice(allocator, ",\"ephemeral\":");
+        try out.appendSlice(allocator, if (ephemeral) "true" else "false");
         try out.appendSlice(allocator, ",\"connected_peers\":");
         var nbuf: [32]u8 = undefined;
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{mgr.sessions.count()}));
@@ -673,8 +721,9 @@ pub fn dispatchIpcRequest(
         errdefer out.deinit(allocator);
         try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[[");
         var first = true;
+        const now_sec = compat.nowSec();
         for (mgr.roster.peers.items) |p| {
-            if (p.status != .trusted) continue;
+            if (!p.isActive(now_sec)) continue;
             for (p.subnets.items) |cidr| {
                 if (!first) try out.append(allocator, ',');
                 first = false;
@@ -839,6 +888,7 @@ fn appendPeerJson(
 ) !void {
     const is_self = std.mem.eql(u8, p.did, mgr.identity.did);
     const live = mgr.findSessionByDid(p.did);
+    const expired = p.isExpired(compat.nowSec());
     var nbuf: [32]u8 = undefined;
     try out.appendSlice(allocator, "{\"name\":");
     try wire.jsonEscapeAppend(allocator, out, p.name);
@@ -847,7 +897,11 @@ fn appendPeerJson(
     try out.appendSlice(allocator, ",\"role\":");
     try wire.jsonEscapeAppend(allocator, out, p.role.asStr());
     try out.appendSlice(allocator, ",\"status\":");
-    try wire.jsonEscapeAppend(allocator, out, p.status.asStr());
+    try wire.jsonEscapeAppend(allocator, out, if (p.status == .trusted and expired) "expired" else p.status.asStr());
+    try out.appendSlice(allocator, ",\"expires_at\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{p.expires_at}));
+    try out.appendSlice(allocator, ",\"expired\":");
+    try out.appendSlice(allocator, if (expired) "true" else "false");
     try out.appendSlice(allocator, ",\"overlay_ipv4\":");
     try wire.jsonEscapeAppend(allocator, out, p.overlay_ipv4);
     try out.appendSlice(allocator, ",\"is_self\":");
@@ -885,14 +939,15 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
                     const name = getStr(obj, "name") orelse "knot";
                     const role = getStr(obj, "role") orelse "peer";
                     const is_userspace = if (obj.get("userspace")) |u| (u == .bool and u.bool) else true;
+                    const is_ephemeral = if (obj.get("ephemeral")) |e| (e == .bool and e.bool) else false;
                     ui.printHeadingBadge(allocator, name, role, ui.Style.roleKind(role), "node status");
                     ui.printRule(allocator, 64);
                     ui.printFactBadge(
                         allocator,
                         "daemon",
-                        "running",
-                        .ok,
-                        if (is_userspace) "userspace mode" else "system mode",
+                        if (is_ephemeral) "ephemeral" else "running",
+                        if (is_ephemeral) .warn else .ok,
+                        if (is_ephemeral) "zero-trace in-memory mode" else if (is_userspace) "userspace mode" else "system mode",
                     );
                     if (getStr(obj, "did")) |v| {
                         var dbuf: [40]u8 = undefined;
