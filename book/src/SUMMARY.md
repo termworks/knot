@@ -1,0 +1,40 @@
+# Summary
+
+[Introduction](intro.md)
+
+# Getting Started
+
+- [Installation & Building](getting-started/installation.md)
+- [Quick Start](getting-started/quickstart.md)
+- [Everyday CLI Ergonomics](getting-started/everyday-cli.md)
+
+# Security & Cryptography
+
+- [Hybrid Post-Quantum Cryptography](security/post-quantum.md)
+- [Identity, Signed Roster & Zero-Trust ACLs](security/identity-and-roster.md)
+- [Expiring Trust Leases & Ephemeral Mode](security/leases-and-ephemeral.md)
+
+# Networking & Mesh
+
+- [NAT Traversal, STUN/ICE & Blind Relays](networking/nat-and-relay.md)
+- [Split-Tunnel L3 VPN, Tunnels & SOCKS5 Proxy](networking/vpn-and-tunnels.md)
+
+# Fleet & Universal Pipes
+
+- [SSH-over-QUIC, Parallel Fleet Run & File Copy](fleet/ssh-run-cp.md)
+- [Universal QUIC Pipes & Landlock Sandboxing](fleet/universal-pipes.md)
+
+# Observability & TUI
+
+- [Live TUI (`knot top`) & Event Log (`knot events`)](observability/top-and-events.md)
+
+# Configuration & Deployment
+
+- [Lua Configuration & Lifecycle Hooks](config/lua-config.md)
+- [Cross-Process Lua Live RPC](config/lua-rpc.md)
+- [Dynamic Shell Completions](config/completions.md)
+- [Nix Flake & NixOS Module](config/nixos.md)
+
+# Reference
+
+- [Complete CLI & Environment Reference](reference/cli.md)

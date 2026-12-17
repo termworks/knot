@@ -2,6 +2,7 @@
 *.test
 *.out
 /knot
+/book/book
 /coverage.out
 /bin
 /build
