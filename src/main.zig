@@ -77,78 +77,74 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
 
-    const raw_cmd = raw_args.items[0];
+    const first = raw_args.items[0];
     const rest = raw_args.items[1..];
 
-    if (std.mem.eql(u8, raw_cmd, "-h") or std.mem.eql(u8, raw_cmd, "--help") or std.mem.eql(u8, raw_cmd, "help")) {
-        help_cmd.handleHelp(allocator, rest);
+    if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help")) {
+        help_cmd.printOverview(allocator);
         return;
     }
-    if (std.mem.eql(u8, raw_cmd, "-V") or std.mem.eql(u8, raw_cmd, "--version") or std.mem.eql(u8, raw_cmd, "version")) {
+    if (std.mem.eql(u8, first, "-V") or std.mem.eql(u8, first, "--version")) {
         const st = ui.Style.init();
         const b = ui.badge(allocator, st, build_options.version, .accent) catch {
             compat.printStdout(allocator, "knot {s}\n", .{build_options.version});
             return;
         };
         defer allocator.free(b);
-        compat.printStdout(allocator, "{s}{s}◈ knot{s} {s}  {s}pure-QUIC mesh & pipe broker{s}\n", .{
+        compat.printStdout(allocator, "{s}{s}◈ knot{s} {s}  {s}pure-QUIC mesh & byte-pipe broker{s}\n", .{
             st.accent(), st.bold(), st.reset(), b, st.mute(), st.reset(),
         });
         return;
     }
 
-    const cmd = help_cmd.resolveAlias(raw_cmd);
-
-    if (help_cmd.hasHelpFlag(rest)) {
-        if (help_cmd.printCommandHelp(allocator, cmd)) return;
-    }
-
-    dispatchCommand(allocator, cmd, rest) catch |err| {
-        reportCliError(allocator, cmd, err);
+    dispatchRoot(allocator, raw_args.items, first, rest) catch |err| {
+        reportCliError(allocator, first, err);
         std.process.exit(1);
     };
 }
 
-fn dispatchCommand(allocator: std.mem.Allocator, cmd: []const u8, rest: []const []const u8) !void {
-    if (std.mem.eql(u8, cmd, "id")) return handleId(allocator, rest);
-    if (std.mem.eql(u8, cmd, "doctor")) return handleDoctor(allocator, rest);
-    if (std.mem.eql(u8, cmd, "daemon")) return daemon_cmd.handleDaemon(allocator, rest);
-    if (std.mem.eql(u8, cmd, "status")) return daemon_cmd.handleStatus(allocator, rest);
-    if (std.mem.eql(u8, cmd, "invite")) return mesh_cmd.handleInvite(allocator, rest);
-    if (std.mem.eql(u8, cmd, "join")) return mesh_cmd.handleJoin(allocator, rest);
-    if (std.mem.eql(u8, cmd, "peers")) return mesh_cmd.handlePeers(allocator, rest);
-    if (std.mem.eql(u8, cmd, "top")) return top_cmd.handleTop(allocator, rest);
-    if (std.mem.eql(u8, cmd, "events")) return top_cmd.handleEvents(allocator, rest);
-    if (std.mem.eql(u8, cmd, "revoke")) return mesh_cmd.handleRevoke(allocator, rest);
-    if (std.mem.eql(u8, cmd, "acl")) return mesh_cmd.handleAcl(allocator, rest);
-    if (std.mem.eql(u8, cmd, "ping")) return mesh_cmd.handlePing(allocator, rest);
-    if (std.mem.eql(u8, cmd, "check")) return mesh_cmd.handleCheck(allocator, rest);
-    if (std.mem.eql(u8, cmd, "ssh")) return fleet_cmd.handleSsh(allocator, rest);
-    if (std.mem.eql(u8, cmd, "run")) return fleet_cmd.handleRun(allocator, rest);
-    if (std.mem.eql(u8, cmd, "cp")) return fleet_cmd.handleCp(allocator, rest);
-    if (std.mem.eql(u8, cmd, "facts")) return fleet_cmd.handleFacts(allocator, rest);
-    if (std.mem.eql(u8, cmd, "pipe")) return broker_cmd.handlePipe(allocator, rest);
-    if (std.mem.eql(u8, cmd, "sync")) return broker_cmd.handleSync(allocator, rest);
-    if (std.mem.eql(u8, cmd, "lua-api")) return broker_cmd.handleLuaApi(allocator, rest);
-    if (std.mem.eql(u8, cmd, "_rpc")) return broker_cmd.handleRpc(allocator, rest);
-    if (std.mem.eql(u8, cmd, "_complete")) return handleComplete(allocator, rest);
-    if (std.mem.eql(u8, cmd, "tunnel")) return proxy_cmd.handleTunnel(allocator, rest);
-    if (std.mem.eql(u8, cmd, "expose")) return proxy_cmd.handleExpose(allocator, rest);
-    if (std.mem.eql(u8, cmd, "proxy")) return proxy_cmd.handleProxy(allocator, rest);
-    if (std.mem.eql(u8, cmd, "nc")) return share_cmd.handleNc(allocator, rest);
-    if (std.mem.eql(u8, cmd, "share")) return share_cmd.handleShare(allocator, rest);
-    if (std.mem.eql(u8, cmd, "up")) return daemon_cmd.handleUpDown(allocator, rest, true);
-    if (std.mem.eql(u8, cmd, "down")) return daemon_cmd.handleUpDown(allocator, rest, false);
-    if (std.mem.eql(u8, cmd, "exit")) return daemon_cmd.handleExitNode(allocator, rest);
-    if (std.mem.eql(u8, cmd, "config")) return handleConfig(allocator, rest);
-    if (std.mem.eql(u8, cmd, "tools")) return handleTools(allocator, rest);
-    if (std.mem.eql(u8, cmd, "completions")) {
-        help_cmd.handleCompletions(allocator, rest);
-        return;
+fn hasSeparator(args: []const []const u8) bool {
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--")) return true;
+    }
+    return false;
+}
+
+fn dispatchRoot(
+    allocator: std.mem.Allocator,
+    all_args: []const []const u8,
+    first: []const u8,
+    rest: []const []const u8,
+) !void {
+    if (std.mem.eql(u8, first, "_rpc")) return broker_cmd.handleRpc(allocator, rest);
+    if (std.mem.eql(u8, first, "_complete")) return handleComplete(allocator, rest);
+
+    if (help_cmd.findGroup(first)) |group| {
+        if (rest.len == 0 or std.mem.eql(u8, rest[0], "-h") or std.mem.eql(u8, rest[0], "--help")) {
+            help_cmd.printGroupHelp(allocator, group);
+            return;
+        }
+        const sub = rest[0];
+        const sub_rest = rest[1..];
+        if (help_cmd.hasHelpFlag(sub_rest)) {
+            if (help_cmd.findSubcommand(group, sub)) |sc| {
+                help_cmd.printSubcommandHelp(allocator, group, sc);
+                return;
+            }
+        }
+        if (std.mem.eql(u8, first, "n")) return dispatchNode(allocator, group, sub, sub_rest);
+        if (std.mem.eql(u8, first, "m")) return dispatchMesh(allocator, group, sub, sub_rest);
+        if (std.mem.eql(u8, first, "w")) return dispatchWire(allocator, group, sub, sub_rest);
+        if (std.mem.eql(u8, first, "p")) return dispatchPipe(allocator, group, sub, sub_rest);
     }
 
-    // Direct peer shorthand: `knot nova` or `knot nova uptime` -> `knot ssh nova [cmd...]`.
-    if (tryResolveDirectPeer(allocator, cmd)) |peer_name| {
+    // Parallel exec across all peers (or filtered by --tag) when no peer is given before `--`.
+    if ((std.mem.eql(u8, first, "--") or first[0] == '-') and hasSeparator(all_args)) {
+        return fleet_cmd.handleRun(allocator, all_args);
+    }
+
+    // Direct peer connection: `knot <peer>` (interactive PTY) or `knot <peer> -- <cmd...>`.
+    if (tryResolveDirectPeer(allocator, first)) |peer_name| {
         defer allocator.free(peer_name);
         var ssh_args: std.ArrayList([]const u8) = .empty;
         defer ssh_args.deinit(allocator);
@@ -157,14 +153,81 @@ fn dispatchCommand(allocator: std.mem.Allocator, cmd: []const u8, rest: []const 
         return fleet_cmd.handleSsh(allocator, ssh_args.items);
     }
 
-    ui.printErr(allocator, "unknown command or peer: {s}", .{cmd});
-    if (trySuggestPeer(allocator, cmd)) |psug| {
+    ui.printErr(allocator, "unknown peer or command: {s}", .{first});
+    if (trySuggestPeer(allocator, first)) |psug| {
         defer allocator.free(psug);
         ui.printHintStderr(allocator, "did you mean peer `knot {s}`?", .{psug});
-    } else if (help_cmd.suggestCommand(cmd)) |sug| {
-        ui.printHintStderr(allocator, "did you mean `knot {s}`?  (run `knot --help` for all commands)", .{sug});
+    } else if (help_cmd.movedCommandHint(first)) |moved| {
+        ui.printHintStderr(allocator, "moved to `{s}`  (top-level groups are `n`, `m`, `w`, `p`)", .{moved});
     } else {
-        ui.printHintStderr(allocator, "run `knot --help` for commands or `knot ls` for peers", .{});
+        ui.printHintStderr(allocator, "run `knot -h` for commands (`n`, `m`, `w`, `p`) or `knot m ls` for peers", .{});
+    }
+    std.process.exit(2);
+}
+
+fn dispatchNode(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, sub: []const u8, rest: []const []const u8) !void {
+    if (std.mem.eql(u8, sub, "run")) return daemon_cmd.handleDaemon(allocator, rest);
+    if (std.mem.eql(u8, sub, "status")) return daemon_cmd.handleStatus(allocator, rest);
+    if (std.mem.eql(u8, sub, "doctor")) return handleDoctor(allocator, rest);
+    if (std.mem.eql(u8, sub, "logs")) return top_cmd.handleEvents(allocator, rest);
+    if (std.mem.eql(u8, sub, "config")) return handleConfig(allocator, rest);
+    reportUnknownSubcommand(allocator, group, sub);
+}
+
+fn dispatchMesh(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, sub: []const u8, rest: []const []const u8) !void {
+    if (std.mem.eql(u8, sub, "ls")) return mesh_cmd.handlePeers(allocator, rest);
+    if (std.mem.eql(u8, sub, "top")) return top_cmd.handleTop(allocator, rest);
+    if (std.mem.eql(u8, sub, "invite")) return mesh_cmd.handleInvite(allocator, rest);
+    if (std.mem.eql(u8, sub, "join")) return mesh_cmd.handleJoin(allocator, rest);
+    if (std.mem.eql(u8, sub, "revoke")) return mesh_cmd.handleRevoke(allocator, rest);
+    if (std.mem.eql(u8, sub, "ping")) return mesh_cmd.handlePing(allocator, rest);
+    if (std.mem.eql(u8, sub, "facts")) return fleet_cmd.handleFacts(allocator, rest);
+    if (std.mem.eql(u8, sub, "acl")) return mesh_cmd.handleAcl(allocator, rest);
+    reportUnknownSubcommand(allocator, group, sub);
+}
+
+fn dispatchWire(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, sub: []const u8, rest: []const []const u8) !void {
+    if (std.mem.eql(u8, sub, "vpn")) return handleVpn(allocator, rest);
+    if (std.mem.eql(u8, sub, "tun")) return proxy_cmd.handleTunnel(allocator, rest);
+    if (std.mem.eql(u8, sub, "proxy")) return proxy_cmd.handleProxy(allocator, rest);
+    reportUnknownSubcommand(allocator, group, sub);
+}
+
+fn dispatchPipe(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, sub: []const u8, rest: []const []const u8) !void {
+    if (std.mem.eql(u8, sub, "open")) return broker_cmd.handlePipe(allocator, rest);
+    if (std.mem.eql(u8, sub, "ls")) return broker_cmd.handlePipeList(allocator, rest);
+    if (std.mem.eql(u8, sub, "cp")) return fleet_cmd.handleCp(allocator, rest);
+    if (std.mem.eql(u8, sub, "nc")) return share_cmd.handleNc(allocator, rest);
+    if (std.mem.eql(u8, sub, "share")) return share_cmd.handleShare(allocator, rest);
+    reportUnknownSubcommand(allocator, group, sub);
+}
+
+fn handleVpn(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    if (args.len == 0) {
+        if (help_cmd.findGroup("w")) |g| {
+            if (help_cmd.findSubcommand(g, "vpn")) |sc| {
+                help_cmd.printSubcommandHelp(allocator, g, sc);
+                return;
+            }
+        }
+        return;
+    }
+    const sub = args[0];
+    const rest = args[1..];
+    if (std.mem.eql(u8, sub, "up")) return daemon_cmd.handleUpDown(allocator, rest, true);
+    if (std.mem.eql(u8, sub, "down")) return daemon_cmd.handleUpDown(allocator, rest, false);
+    if (std.mem.eql(u8, sub, "exit")) return daemon_cmd.handleExitNode(allocator, rest);
+    ui.printErr(allocator, "unknown vpn subcommand: {s} (expected up, down, or exit)", .{sub});
+    ui.printHintStderr(allocator, "run `knot w vpn -h` for usage", .{});
+    std.process.exit(2);
+}
+
+fn reportUnknownSubcommand(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, sub: []const u8) noreturn {
+    ui.printErr(allocator, "unknown `{s}` ({s}) subcommand: {s}", .{ group.key, group.title, sub });
+    if (help_cmd.suggestSubcommand(group, sub)) |sug| {
+        ui.printHintStderr(allocator, "did you mean `knot {s} {s}`?", .{ group.key, sug });
+    } else {
+        ui.printHintStderr(allocator, "run `knot {s} -h` to list available subcommands", .{group.key});
     }
     std.process.exit(2);
 }
@@ -217,10 +280,20 @@ fn trySuggestPeer(allocator: std.mem.Allocator, query: []const u8) ?[]u8 {
 }
 
 fn handleComplete(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    const kind = if (args.len > 0) args[0] else "commands";
-    if (std.mem.eql(u8, kind, "commands")) {
-        for (help_cmd.ALL_COMMANDS) |c| {
-            compat.printStdout(allocator, "{s}\n", .{c.name});
+    const kind = if (args.len > 0) args[0] else "groups";
+    if (std.mem.eql(u8, kind, "groups") or std.mem.eql(u8, kind, "commands")) {
+        for (help_cmd.ALL_GROUPS) |g| {
+            compat.printStdout(allocator, "{s}\n", .{g.key});
+        }
+        return;
+    }
+    if (std.mem.eql(u8, kind, "subcommands")) {
+        if (args.len > 1) {
+            if (help_cmd.findGroup(args[1])) |g| {
+                for (g.subcommands) |sc| {
+                    compat.printStdout(allocator, "{s}\n", .{sc.name});
+                }
+            }
         }
         return;
     }
@@ -281,15 +354,15 @@ fn reportCliError(allocator: std.mem.Allocator, cmd: []const u8, err: anyerror) 
     switch (err) {
         error.MissingOptionValue => {
             ui.printErr(allocator, "missing value for option in `knot {s}`", .{cmd});
-            ui.printHintStderr(allocator, "run `knot {s} -h` to see option usage", .{cmd});
+            ui.printHintStderr(allocator, "run `knot -h` to see option usage", .{});
         },
         error.PeerEndpointUnknown, error.PeerNotFound => {
             ui.printErr(allocator, "peer not found or no endpoint known", .{});
-            ui.printHintStderr(allocator, "run `knot ls` to inspect your roster, or pass HOST:PORT directly", .{});
+            ui.printHintStderr(allocator, "run `knot m ls` to inspect your roster", .{});
         },
         error.PeerOffline => {
             ui.printErr(allocator, "peer is offline or unreachable", .{});
-            ui.printHintStderr(allocator, "check `knot ls` or run `knot ping <peer>` to probe connectivity", .{});
+            ui.printHintStderr(allocator, "check `knot m ls` or run `knot m ping <peer>`", .{});
         },
         error.DialTimeout, error.PingTimeout => {
             ui.printErr(allocator, "QUIC handshake timed out", .{});
@@ -297,15 +370,15 @@ fn reportCliError(allocator: std.mem.Allocator, cmd: []const u8, err: anyerror) 
         },
         error.PeerRevoked => {
             ui.printErr(allocator, "peer trust revoked or lease expired", .{});
-            ui.printHintStderr(allocator, "issue a new invite with `knot invite --for 3d` to renew access", .{});
+            ui.printHintStderr(allocator, "issue a new invite with `knot m invite --for 3d` to renew access", .{});
         },
         error.PeerUntrusted => {
             ui.printErr(allocator, "peer is not in the trusted roster", .{});
-            ui.printHintStderr(allocator, "pair the nodes with `knot invite` and `knot join` first", .{});
+            ui.printHintStderr(allocator, "pair the nodes with `knot m invite` and `knot m join` first", .{});
         },
         error.InviteRejected => {
             ui.printErr(allocator, "invite token rejected (already redeemed or expired)", .{});
-            ui.printHintStderr(allocator, "mint a fresh one-time invite with `knot invite`", .{});
+            ui.printHintStderr(allocator, "mint a fresh one-time invite with `knot m invite`", .{});
         },
         error.PermissionDenied => {
             ui.printErr(allocator, "permission denied", .{});
@@ -313,15 +386,15 @@ fn reportCliError(allocator: std.mem.Allocator, cmd: []const u8, err: anyerror) 
         },
         error.InvalidInviteUri, error.InvalidInviteSignature => {
             ui.printErr(allocator, "invalid or expired invite URI ({s})", .{@errorName(err)});
-            ui.printHintStderr(allocator, "ask the inviter for a fresh `knot invite` token", .{});
+            ui.printHintStderr(allocator, "ask the inviter for a fresh `knot m invite` token", .{});
         },
         error.InvalidShareUri, error.InvalidShareToken => {
             ui.printErr(allocator, "invalid share URI ({s})", .{@errorName(err)});
-            ui.printHintStderr(allocator, "ask the host for a fresh `knot share` or `knot nc -l` token", .{});
+            ui.printHintStderr(allocator, "ask the host for a fresh `knot p share serve` or `knot p nc -l` token", .{});
         },
         error.ShareExpired => {
             ui.printErr(allocator, "share token has expired", .{});
-            ui.printHintStderr(allocator, "ask the host to start a new `knot share`", .{});
+            ui.printHintStderr(allocator, "ask the host to start a new `knot p share serve`", .{});
         },
         error.ShareRejected => {
             ui.printErr(allocator, "share token rejected (already consumed or invalid)", .{});
@@ -329,52 +402,9 @@ fn reportCliError(allocator: std.mem.Allocator, cmd: []const u8, err: anyerror) 
         },
         else => {
             ui.printErr(allocator, "`knot {s}` failed: {s}", .{ cmd, @errorName(err) });
-            ui.printHintStderr(allocator, "run `knot {s} -h` or `knot doctor` for diagnostics", .{cmd});
+            ui.printHintStderr(allocator, "run `knot -h` or `knot n doctor` for diagnostics", .{});
         },
     }
-}
-
-fn handleId(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{"config"});
-    defer parsed.deinit();
-
-    var p = try paths.Paths.resolve(allocator, parsed.hasFlag("system"));
-    defer p.deinit();
-
-    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
-    defer rt.deinit();
-
-    var id = try identity.NodeIdentity.loadOrCreate(allocator, &p);
-    defer id.deinit();
-
-    if (parsed.hasFlag("json")) {
-        compat.printStdout(allocator,
-            \\{{"name":"{s}","role":"{s}","node_id":"{s}","did":"{s}","pq_pin":"{s}","crypto":"{s}","overlay_ipv4":"{s}","overlay_ipv6":"{s}"}}
-            \\
-        , .{
-            rt.config.node_name,
-            rt.config.node_role.asStr(),
-            id.node_id_hex,
-            id.did,
-            id.pq_pin_b64,
-            identity.PQ_SUITE_NAME,
-            id.overlayIpv4Str(),
-            id.overlayIpv6Str(),
-        });
-        return;
-    }
-
-    const role_str = rt.config.node_role.asStr();
-    ui.printHeadingBadge(allocator, rt.config.node_name, role_str, ui.Style.roleKind(role_str), "local identity");
-    ui.printRule(allocator, 64);
-    ui.printFactColored(allocator, "did", .accent, id.did);
-    ui.printFactColored(allocator, "pq pin", .pink, id.pq_pin_b64);
-    ui.printFactColored(allocator, "crypto", .ok, identity.PQ_SUITE_NAME);
-    ui.printFactColored(allocator, "node_id", .mute, &id.node_id_hex);
-    ui.printFactColored(allocator, "overlay v4", .info, id.overlayIpv4Str());
-    ui.printFactColored(allocator, "overlay v6", .info, id.overlayIpv6Str());
-    ui.printFactColored(allocator, "listen", .pink, rt.config.listen);
-    ui.printFact(allocator, "state dir", p.state_dir);
 }
 
 fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -387,7 +417,7 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     ui.printHeadingBadge(
         allocator,
-        "knot doctor",
+        "knot n doctor",
         if (is_system) "system" else "userspace",
         if (is_system) .warn else .info,
         "node diagnostics",
@@ -397,7 +427,6 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const st = ui.Style.init();
     var warnings: usize = 0;
 
-    // 1. Identity
     if (identity.NodeIdentity.loadOrCreate(allocator, &p)) |id_val| {
         var id = id_val;
         defer id.deinit();
@@ -409,7 +438,6 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
             st.ok(), st.reset(), "pq crypto", st.ok(), identity.PQ_SUITE_NAME, st.reset(),
         });
 
-        // 4. Roster
         const rp = try p.rosterLockFile();
         defer allocator.free(rp);
         if (roster.Roster.loadOrInit(allocator, rp, id.did)) |r_val| {
@@ -436,7 +464,6 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         });
     }
 
-    // 2. Lua config
     const cfg_path = try p.userConfigFile();
     defer allocator.free(cfg_path);
     const has_cfg = compat.fileExists(cfg_path);
@@ -449,8 +476,8 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 rt.config.loaded_files.items.len, rt.config.tools.items.len, rt.config.acls.items.len, st.reset(),
             });
         } else {
-            compat.printStdout(allocator, "  {s}●{s} {s:<12} {s}defaults active{s}  {s}({d} built-in tools; run `knot config init` to customize){s}\n", .{
-                st.info(), st.reset(), "config", st.info(), st.reset(), st.mute(), rt.config.tools.items.len, st.reset(),
+            compat.printStdout(allocator, "  {s}●{s} {s:<12} {s}defaults active{s}  {s}(run `knot n config init` to customize){s}\n", .{
+                st.info(), st.reset(), "config", st.info(), st.reset(), st.mute(), st.reset(),
             });
         }
     } else |err| {
@@ -460,7 +487,6 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         });
     }
 
-    // 3. Daemon socket
     const sock = try p.socketFile();
     defer allocator.free(sock);
     if (client.callDaemon(allocator, sock, "{\"call\":\"status\"}")) |resp| {
@@ -470,14 +496,13 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         });
     } else |_| {
         warnings += 1;
-        compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}stopped{s}  {s}(start with `knot daemon --userspace`){s}\n", .{
+        compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}stopped{s}  {s}(start with `knot n run --userspace`){s}\n", .{
             st.warn(), st.reset(), "daemon", st.warn(), st.reset(), st.mute(), st.reset(),
         });
     }
 
-    // 5. /dev/net/tun check
     if (compat.fileExists("/dev/net/tun")) {
-        compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}/dev/net/tun available{s}  {s}(L3 VPN ready in --system mode){s}\n", .{
+        compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}/dev/net/tun available{s}  {s}(L3 VPN ready with --tun / --system){s}\n", .{
             st.ok(), st.reset(), "vpn tun", st.ok(), st.reset(), st.mute(), st.reset(),
         });
     } else {
@@ -486,7 +511,6 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         });
     }
 
-    // 6. State dir
     compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{s}{s}\n", .{
         st.ok(), st.reset(), "state dir", st.mute(), p.state_dir, st.reset(),
     });
@@ -502,6 +526,14 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
 fn handleConfig(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const sub = if (args.len > 0) args[0] else "show";
     const rest = if (args.len > 0) args[1..] else args;
+
+    if (std.mem.eql(u8, sub, "completions")) {
+        help_cmd.handleCompletions(allocator, rest);
+        return;
+    }
+    if (std.mem.eql(u8, sub, "lua-api")) {
+        return broker_cmd.handleLuaApi(allocator, rest);
+    }
 
     var parsed = try cli.parse(allocator, rest, &.{"config"});
     defer parsed.deinit();
@@ -524,7 +556,7 @@ fn handleConfig(allocator: std.mem.Allocator, args: []const []const u8) !void {
         }
         try compat.writeFileAtomic(allocator, cfg_path, lua_runtime.StarterInitLua, 0o644);
         ui.printOk(allocator, "wrote starter config to {s}", .{cfg_path});
-        ui.printHint(allocator, "validate anytime with `knot config check`", .{});
+        ui.printHint(allocator, "validate anytime with `knot n config check`", .{});
         return;
     }
     if (std.mem.eql(u8, sub, "check")) {
@@ -543,7 +575,7 @@ fn handleConfig(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const exists = compat.fileExists(cfg_path);
         ui.printHeadingBadge(
             allocator,
-            "knot config",
+            "knot n config",
             if (exists) "loaded" else "defaults",
             if (exists) .ok else .info,
             cfg_path,
@@ -580,72 +612,13 @@ fn handleConfig(allocator: std.mem.Allocator, args: []const []const u8) !void {
         ui.printFact(allocator, "registered", counts);
         if (!exists) {
             compat.writeStdout("\n");
-            ui.printHint(allocator, "run `knot config init` to generate ~/.config/knot/init.lua", .{});
+            ui.printHint(allocator, "run `knot n config init` to generate ~/.config/knot/init.lua", .{});
         }
         return;
     }
     ui.printErr(allocator, "unknown config subcommand: {s}", .{sub});
-    ui.printHintStderr(allocator, "valid subcommands: show, check, init, path", .{});
+    ui.printHintStderr(allocator, "valid subcommands: show, check, init, path, completions, lua-api", .{});
     std.process.exit(2);
-}
-
-fn handleTools(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{"config"});
-    defer parsed.deinit();
-
-    var p = try paths.Paths.resolve(allocator, parsed.hasFlag("system"));
-    defer p.deinit();
-
-    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
-    defer rt.deinit();
-
-    const st = ui.Style.init();
-    var count_buf: [24]u8 = undefined;
-    const count_str = std.fmt.bufPrint(&count_buf, "{d} tools", .{rt.config.tools.items.len}) catch "";
-    ui.printHeadingBadge(allocator, "knot tools", count_str, .pink, "registered QUIC pipe tools");
-    compat.writeStdout("\n");
-
-    if (rt.config.tools.items.len == 0) {
-        ui.printHint(allocator, "no tools registered — add them in ~/.config/knot/init.lua", .{});
-        return;
-    }
-
-    var owned_cells: std.ArrayList([]u8) = .empty;
-    defer {
-        for (owned_cells.items) |c| allocator.free(c);
-        owned_cells.deinit(allocator);
-    }
-    var row_slices: std.ArrayList([]const []const u8) = .empty;
-    defer row_slices.deinit(allocator);
-    var rows_storage = try allocator.alloc([4][]const u8, rt.config.tools.items.len);
-    defer allocator.free(rows_storage);
-
-    for (rt.config.tools.items, 0..) |t, idx| {
-        const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), t.name, st.reset() });
-        try owned_cells.append(allocator, name_c);
-
-        const transport_c = try ui.badge(allocator, st, t.transport.asStr(), .info);
-        try owned_cells.append(allocator, transport_c);
-
-        const sb_c = if (t.sandbox.landlock)
-            try ui.paint(allocator, st, st.ok(), "✓ landlock")
-        else
-            try ui.paint(allocator, st, st.warn(), "! unsandboxed");
-        try owned_cells.append(allocator, sb_c);
-
-        const cmd_joined = if (t.remote_cmd.items.len > 0)
-            try std.mem.join(allocator, " ", t.remote_cmd.items)
-        else
-            try allocator.dupe(u8, "—");
-        defer allocator.free(cmd_joined);
-        const cmd_c = try ui.paint(allocator, st, st.mute(), cmd_joined);
-        try owned_cells.append(allocator, cmd_c);
-
-        rows_storage[idx] = .{ name_c, transport_c, sb_c, cmd_c };
-        try row_slices.append(allocator, &rows_storage[idx]);
-    }
-
-    ui.printTable(allocator, &.{ "TOOL", "TRANSPORT", "SANDBOX", "COMMAND" }, row_slices.items);
 }
 
 test {

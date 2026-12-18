@@ -6,16 +6,16 @@
 
 ```sh
 # Scaffold a starter ~/.config/knot/init.lua
-knot config init
+knot n config init
 
 # Validate Lua syntax, ACL rules, tools, and tunnels
-knot config check
+knot n config check
 
 # Show effective resolved configuration
-knot config show
+knot n config show
 
 # Print active config file path
-knot config path
+knot n config path
 ```
 
 ## Full Example `init.lua`
@@ -47,7 +47,7 @@ knot.acl("dev-mesh", {
   allow = { "ssh", "cp", "vpn", "tunnel", "pipe:*" },
 })
 
--- Named L4 TCP/UDP port forwards (`knot tunnel up postgres`)
+-- Named L4 TCP/UDP port forwards (`knot w tun up postgres`)
 knot.tunnel.postgres = {
   peer = "nova",
   kind = "local",
@@ -60,24 +60,23 @@ knot.expose.api = {
   allow = { "dev" },
 }
 
--- Register or customize a Landlock-sandboxed QUIC pipe tool
-knot.tool.desk = {
+-- Register a Landlock-sandboxed QUIC pipe tool
+knot.tool.mytool = {
   transport = "fd",
   enabled = true,
-  local_cmd = { "desk", "sync" },
-  remote_cmd = { "desk", "sync" },
-  scopes = { "projects", "tasks", "plans", "docs" },
+  local_cmd = { "mytool", "pipe" },
+  remote_cmd = { "mytool", "pipe" },
   sandbox = {
     landlock = true,
-    read = { "/usr", "/nix/store", "/etc", "~/.config/desk" },
-    read_write = { "~/.local/share/desk", "~/.agents" },
+    read = { "/usr", "/nix/store", "/etc", "~/.config/mytool" },
+    read_write = { "~/.local/share/mytool" },
   },
 }
 ```
 
 ## Lifecycle Hooks
 
-Register Lua callbacks that fire live inside `knot daemon` whenever peers connect, disconnect, or enroll via an invite:
+Register Lua callbacks that fire live inside `knot n run` whenever peers connect, disconnect, or enroll via an invite:
 
 ```lua
 local knot = require("knot")

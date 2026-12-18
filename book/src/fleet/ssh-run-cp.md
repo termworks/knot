@@ -1,26 +1,27 @@
-# SSH-over-QUIC, Parallel Fleet Run & File Copy
+# Direct Peer SSH, Parallel Fleet Exec & File Copy
 
 `knot` embeds a full native SSH-over-QUIC engine (`liblink`, QUIC Stream `0x10`) authenticated by your hybrid post-quantum `ML-DSA-65 + Ed25519` mesh identity—no OpenSSH daemon, no `authorized_keys` distribution, and no port 22 exposed.
 
-## Interactive Shell (`knot ssh` / `knot <peer>`)
+Because top-level commands are **strictly 4 single letters** (`n`, `m`, `w`, `p`), any peer name (even a machine named `node`, `mesh`, or `nova`) connects directly with zero command collision.
+
+## Interactive Shell & Single-Peer Command (`knot <peer>`)
+
+- **Without `--`**: drops directly into an interactive PTY shell.
+- **With `-- <cmd...>`**: runs `<cmd...>` on `<peer>` with all flags after `--` passed through untouched.
 
 ```sh
-# Direct peer shorthand (fastest)
+# Interactive PTY shell on nova
 knot nova
 
-# Explicit command / alias
-knot ssh nova
-knot sh nova
-
 # Start in a specific remote directory
-knot ssh nova --cd /srv/app
+knot nova --cd /srv/app
 
-# Run a single command non-interactively
-knot nova uname -a
-knot sh nova --cd /var/log -- tail -n 50 syslog
+# Run a single command non-interactively (`--` separates peer flags from remote command)
+knot nova -- uname -a
+knot nova --cd /var/log -- tail -n 50 syslog
 
 # Force PTY allocation when running a TUI command remotely
-knot ssh nova --tty -- htop
+knot nova --tty -- htop
 ```
 
 Features:
@@ -29,22 +30,22 @@ Features:
 - Full raw-mode TTY passthrough with live **`SIGWINCH` terminal resize forwarding** (resizing your window or Hexe float immediately resizes remote vim/tmux/htop).
 - Preserves remote exit status codes cleanly.
 
-## Parallel Fleet Execution (`knot run`)
+## Parallel Fleet Execution (`knot -- <cmd...>`)
 
-Run commands concurrently across your mesh (`--all` or `--tag <tag>`). Multiple peers execute in parallel worker threads so one slow or offline host never stalls the rest of the fleet:
+Omit `<peer>` to execute concurrently across **all** active trusted peers (or filter with `--tag <tag>`). Multiple peers run in parallel worker threads so one slow or offline host never stalls the rest of the fleet:
 
 ```sh
 # Parallel execution across every active trusted peer
-knot run --all -- uptime
+knot -- uptime
 
 # Compact 1-line-per-peer output (-1 / --compact)
-knot run --all -1 -- uname -sm
+knot -1 -- uname -sm
 
 # Filter by signed roster tag
-knot run --tag gpu -- nvidia-smi
+knot --tag gpu -- nvidia-smi
 
 # Run sequentially instead of in parallel
-knot run --all --serial -- df -h /
+knot --serial -- df -h /
 ```
 
 Example `--compact` output:
@@ -54,20 +55,20 @@ Example `--compact` output:
   ✓ lama         Linux aarch64
 ```
 
-## Fleet Inventory (`knot facts`)
+## Fleet Inventory (`knot m facts`)
 
-`knot facts` gathers architecture, kernel version, CPU cores, memory usage, `/proc/uptime`, and live QUIC path concurrently across peers and renders an aligned table:
+`knot m facts` gathers architecture, kernel version, CPU cores, memory usage, `/proc/uptime`, and live QUIC path concurrently across peers (no peer arg = all peers):
 
 ```sh
-knot facts --all
-knot facts --tag prod
-knot facts nova lama
+knot m facts
+knot m facts --tag prod
+knot m facts nova lama
 ```
 
 Example output:
 
 ```text
-◆ knot facts [2 peers]  remote host inventory
+◆ knot m facts [2 peers]  remote host inventory
 
   NODE  ARCH     KERNEL  CPU  RAM          UPTIME  PATH
   ----  -------  ------  ---  -----------  ------  --------
@@ -75,26 +76,26 @@ Example output:
   lama  aarch64  7.0.14  20   3.1Gi/121Gi  31d 7h  ● direct
 ```
 
-## Fast File Copy (`knot cp`)
+## Fast File Copy (`knot p cp`)
 
 Transfer single files, entire directories (`-r`), or raw stdin/stdout streams (`-`) over multiplexed post-quantum QUIC streams (`0x10`):
 
 ```sh
 # Push a single file (preserves POSIX file permissions + live progress bar on TTY)
-knot cp ./app.bin nova:/tmp/app.bin
+knot p cp ./app.bin nova:/tmp/app.bin
 
 # Pull a remote file
-knot cp nova:/var/log/app.log ./app.log
+knot p cp nova:/var/log/app.log ./app.log
 
 # Recursively push or pull a directory (with [i/N] file counter)
-knot cp -r ./dist nova:/srv/dist
-knot cp -r nova:/srv/backups ./backups
+knot p cp -r ./dist nova:/srv/dist
+knot p cp -r nova:/srv/backups ./backups
 
 # Stream stdin directly to a remote file
-pg_dump mydb | gzip | knot cp - nova:/tmp/mydb.sql.gz
+pg_dump mydb | gzip | knot p cp - nova:/tmp/mydb.sql.gz
 
 # Stream a remote file directly to stdout (no progress noise on stdout)
-knot cp nova:/etc/os-release - | grep PRETTY_NAME
+knot p cp nova:/etc/os-release - | grep PRETTY_NAME
 ```
 
-Transfers larger than 64 KB automatically display a single-line ANSI block progress bar on stderr (`push [██████████░░░░░░]  64% · 8.1 MB/12.4 MB · 42.3 MB/s`) when stderr is a TTY, and clear the line cleanly upon completion.
+Transfers larger than 64 KB automatically display a single-line ANSI block progress bar on stderr when stderr is a TTY, and clear the line cleanly upon completion.

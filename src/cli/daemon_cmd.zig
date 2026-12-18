@@ -1135,7 +1135,7 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
                     ui.printFact(allocator, "peers", peer_summary);
                     if (total == 0) {
                         compat.writeStdout("\n");
-                        ui.printHint(allocator, "pair another machine with `knot invite` or `knot join <uri>`", .{});
+                        ui.printHint(allocator, "pair another machine with `knot m invite` or `knot m join <uri>`", .{});
                     }
                     return;
                 }
@@ -1154,9 +1154,18 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer roster.deinit();
 
     if (parsed.hasFlag("json")) {
-        compat.printStdout(allocator, "{{\"daemon\":\"stopped\",\"name\":\"{s}\",\"did\":\"{s}\",\"roster_peers\":{d}}}\n", .{
+        compat.printStdout(allocator,
+            \\{{"daemon":"stopped","name":"{s}","role":"{s}","node_id":"{s}","did":"{s}","pq_pin":"{s}","crypto":"{s}","overlay_ipv4":"{s}","overlay_ipv6":"{s}","roster_peers":{d}}}
+            \\
+        , .{
             rt.config.node_name,
+            rt.config.node_role.asStr(),
+            id.node_id_hex,
             id.did,
+            id.pq_pin_b64,
+            identity_mod.PQ_SUITE_NAME,
+            id.overlayIpv4Str(),
+            id.overlayIpv6Str(),
             roster.peers.items.len,
         });
         return;
@@ -1165,9 +1174,14 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
     ui.printHeadingBadge(allocator, rt.config.node_name, role_s, ui.Style.roleKind(role_s), "node status");
     ui.printRule(allocator, 64);
     ui.printFactBadge(allocator, "daemon", "stopped", .warn, "offline");
-    var dbuf: [40]u8 = undefined;
-    ui.printFactColored(allocator, "did", .accent, ui.shortenDid(&dbuf, id.did));
-    ui.printFactColored(allocator, "overlay", .info, id.overlayIpv4Str());
+    ui.printFactColored(allocator, "crypto", .ok, identity_mod.PQ_SUITE_NAME);
+    ui.printFactColored(allocator, "did", .accent, id.did);
+    ui.printFactColored(allocator, "pq pin", .pink, id.pq_pin_b64);
+    ui.printFactColored(allocator, "node_id", .mute, &id.node_id_hex);
+    ui.printFactColored(allocator, "overlay v4", .info, id.overlayIpv4Str());
+    ui.printFactColored(allocator, "overlay v6", .info, id.overlayIpv6Str());
+    ui.printFactColored(allocator, "listen", .pink, rt.config.listen);
+    ui.printFact(allocator, "state dir", p.state_dir);
     var b: [32]u8 = undefined;
     ui.printFactColored(
         allocator,
@@ -1176,9 +1190,9 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
         std.fmt.bufPrint(&b, "{d}", .{roster.peers.items.len}) catch "0",
     );
     compat.writeStdout("\n");
-    ui.printHint(allocator, "start daemon: knot daemon --userspace", .{});
+    ui.printHint(allocator, "start daemon: knot n run --userspace", .{});
     if (roster.peers.items.len == 0) {
-        ui.printHint(allocator, "pair a peer:  knot invite  or  knot join <knot://...>", .{});
+        ui.printHint(allocator, "pair a peer:  knot m invite  or  knot m join <knot://...>", .{});
     }
 }
 
@@ -1200,7 +1214,7 @@ pub fn handleUpDown(allocator: std.mem.Allocator, args: []const []const u8, brin
         ui.printOk(allocator, "vpn overlay {s}", .{if (bring_up) "up" else "down"});
     } else |_| {
         ui.printErr(allocator, "knot daemon is not running", .{});
-        ui.printHintStderr(allocator, "start with `knot daemon --system` to enable the libvine TUN VPN", .{});
+        ui.printHintStderr(allocator, "start with `knot n run --system` to enable the libvine TUN VPN", .{});
         std.process.exit(1);
     }
 }
@@ -1209,8 +1223,8 @@ pub fn handleExitNode(allocator: std.mem.Allocator, args: []const []const u8) !v
     var parsed = try cli.parse(allocator, args, &.{"config"});
     defer parsed.deinit();
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot exit <peer | off>", .{});
-        ui.printHintStderr(allocator, "run `knot exit -h` for examples", .{});
+        ui.printErr(allocator, "usage: knot w vpn exit <peer | off>", .{});
+        ui.printHintStderr(allocator, "run `knot w vpn -h` for examples", .{});
         std.process.exit(2);
     }
     const target = parsed.positionals.items[0];
@@ -1233,7 +1247,7 @@ pub fn handleExitNode(allocator: std.mem.Allocator, args: []const []const u8) !v
         ui.printOk(allocator, "exit node set to: {s}", .{target});
     } else |_| {
         ui.printErr(allocator, "knot daemon is not running", .{});
-        ui.printHintStderr(allocator, "start with `knot daemon --system` first", .{});
+        ui.printHintStderr(allocator, "start with `knot n run --system` first", .{});
         std.process.exit(1);
     }
 }

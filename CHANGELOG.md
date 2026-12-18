@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0] - 2026-12-18
+
+### <!-- 2 -->🚜 Refactor
+
+- 4-letter hierarchy and drop sync
+
+## [0.5.1] - 2026-12-17
+
 ## [0.5.1] - 2026-12-17
 
 ### <!-- 0 -->⛰️  Features

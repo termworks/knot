@@ -56,7 +56,7 @@ in
     port = lib.mkOption {
       type = lib.types.port;
       default = 7443;
-      description = "Unified UDP QUIC port for mesh, SSH, pipes, sync, and VPN datagrams.";
+      description = "Unified UDP QUIC port for mesh, SSH, pipes, and VPN datagrams.";
     };
 
     openFirewall = lib.mkOption {
@@ -157,7 +157,7 @@ in
       wantedBy = [ "multi-user.target" ];
 
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/knot daemon --system --config /etc/knot/init.lua --cidr ${cfg.vpn.cidr}"
+        ExecStart = "${cfg.package}/bin/knot n run --system --config /etc/knot/init.lua --cidr ${cfg.vpn.cidr}"
           + lib.optionalString (cfg.role == "relay") " --relay"
           + lib.optionalString cfg.vpn.dns.enable " --dns --dns-port ${toString cfg.vpn.dns.port}";
         Restart = "on-failure";

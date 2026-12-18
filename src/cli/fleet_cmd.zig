@@ -111,19 +111,21 @@ pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
     defer parsed.deinit();
 
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot ssh <peer> [--cd DIR] [-- CMD...]", .{});
-        ui.printHintStderr(allocator, "run `knot ssh -h` for examples", .{});
+        ui.printErr(allocator, "usage: knot <peer> [--cd DIR] [-- CMD...]", .{});
+        ui.printHintStderr(allocator, "run `knot -h` for examples", .{});
         std.process.exit(2);
     }
     const peer_q = parsed.positionals.items[0];
+    if (parsed.positionals.items.len > 1) {
+        const extra = parsed.positionals.items[1];
+        ui.printErr(allocator, "unexpected argument '{s}' for peer '{s}' (missing `--`)", .{ extra, peer_q });
+        ui.printHintStderr(allocator, "use `knot {s} -- {s}` to run a command, or `knot {s}` for an interactive shell", .{ peer_q, extra, peer_q });
+        std.process.exit(2);
+    }
     const cd = parsed.getValue("cd") orelse "";
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 30_000;
 
-    var cmd_parts: std.ArrayList([]const u8) = .empty;
-    defer cmd_parts.deinit(allocator);
-    for (parsed.positionals.items[1..]) |a| try cmd_parts.append(allocator, a);
-    for (parsed.passthrough.items) |a| try cmd_parts.append(allocator, a);
-    const cmd = try std.mem.join(allocator, " ", cmd_parts.items);
+    const cmd = try std.mem.join(allocator, " ", parsed.passthrough.items);
     defer allocator.free(cmd);
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
@@ -222,8 +224,8 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const cmd = try std.mem.join(allocator, " ", parsed.passthrough.items);
     defer allocator.free(cmd);
     if (cmd.len == 0) {
-        ui.printErr(allocator, "usage: knot run <peer|--all|--tag TAG> -- <command>", .{});
-        ui.printHintStderr(allocator, "example: knot run --all -- uptime", .{});
+        ui.printErr(allocator, "usage: knot [-1] [--tag TAG] [--cd DIR] -- <command>", .{});
+        ui.printHintStderr(allocator, "example: knot -- uname -sm  |  knot --tag gpu -- nvidia-smi", .{});
         std.process.exit(2);
     }
 
@@ -245,7 +247,7 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 
     const filter_tag = parsed.getValue("tag");
-    if (parsed.hasFlag("all") or filter_tag != null) {
+    if (parsed.positionals.items.len == 0 or filter_tag != null) {
         const now_sec = compat.nowSec();
         for (roster.peers.items) |peer| {
             if (!peer.isActive(now_sec) or std.mem.eql(u8, peer.did, id.did)) continue;
@@ -256,11 +258,8 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 .endpoint = try allocator.dupe(u8, if (peer.endpoints.items.len > 0) peer.endpoints.items[0] else ""),
             });
         }
-    } else if (parsed.positionals.items.len > 0) {
-        try targets.append(allocator, try resolvePeerEndpoint(allocator, &roster, parsed.positionals.items[0]));
     } else {
-        ui.printErr(allocator, "specify a peer, --all, or --tag TAG", .{});
-        std.process.exit(2);
+        try targets.append(allocator, try resolvePeerEndpoint(allocator, &roster, parsed.positionals.items[0]));
     }
 
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 15_000;
@@ -473,8 +472,8 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
     defer parsed.deinit();
 
     if (parsed.positionals.items.len < 2) {
-        ui.printErr(allocator, "usage: knot cp [-r] <local> <peer:remote> | <peer:remote> <local>", .{});
-        ui.printHintStderr(allocator, "run `knot cp -h` for examples", .{});
+        ui.printErr(allocator, "usage: knot p cp [-r] <local> <peer:remote> | <peer:remote> <local>", .{});
+        ui.printHintStderr(allocator, "run `knot p cp -h` for examples", .{});
         std.process.exit(2);
     }
     const recursive = parsed.hasFlag("r") or parsed.hasFlag("recursive");
@@ -637,7 +636,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         });
     } else {
         ui.printErr(allocator, "one of source or destination must be <peer:path>", .{});
-        ui.printHintStderr(allocator, "example: knot cp ./file.txt core:/tmp/file.txt", .{});
+        ui.printHintStderr(allocator, "example: knot p cp ./file.txt core:/tmp/file.txt", .{});
         std.process.exit(2);
     }
 }
@@ -664,7 +663,7 @@ pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void
     }
 
     const filter_tag = parsed.getValue("tag");
-    if (parsed.hasFlag("all") or filter_tag != null or parsed.positionals.items.len == 0) {
+    if (filter_tag != null or parsed.positionals.items.len == 0) {
         const now_sec = compat.nowSec();
         for (roster.peers.items) |peer| {
             if (!peer.isActive(now_sec) or std.mem.eql(u8, peer.did, id.did) or peer.role == .relay) continue;
@@ -757,14 +756,14 @@ pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void
     var cbuf: [24]u8 = undefined;
     ui.printHeadingBadge(
         allocator,
-        "knot facts",
+        "knot m facts",
         std.fmt.bufPrint(&cbuf, "{d} peers", .{targets.items.len}) catch "fleet",
         .ok,
         "remote host inventory",
     );
     compat.writeStdout("\n");
     if (targets.items.len == 0) {
-        ui.printHint(allocator, "no active peers found — run `knot ls` to inspect your mesh", .{});
+        ui.printHint(allocator, "no active peers found — run `knot m ls` to inspect your mesh", .{});
         return;
     }
 

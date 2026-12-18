@@ -32,55 +32,7 @@ pub const KnotPrelude: [:0]const u8 =
     \\knot.acl = {}
     \\knot.tunnel = {}
     \\knot.expose = {}
-    \\knot.tool = {
-    \\  desk = {
-    \\    transport = "fd",
-    \\    enabled = true,
-    \\    local_cmd = { "desk", "sync" },
-    \\    remote_cmd = { "desk", "sync" },
-    \\    scopes = { "projects", "tasks", "plans", "docs", "rules", "agents", "skills", "templates" },
-    \\    sandbox = {
-    \\      landlock = true,
-    \\      read = { "/usr", "/nix/store", "/etc", "~/.config/desk" },
-    \\      read_write = { "~/.local/share/desk", "~/.claude", "~/.agents", "~/.codex", "~/.config/magi" },
-    \\    },
-    \\  },
-    \\  hexe = {
-    \\    transport = "fd",
-    \\    enabled = true,
-    \\    local_cmd = { "hexe" },
-    \\    remote_cmd = { "hexe" },
-    \\    sandbox = {
-    \\      landlock = true,
-    \\      read = { "/usr", "/nix/store", "/etc" },
-    \\      read_write = { "/tmp", "/run/user" },
-    \\    },
-    \\  },
-    \\  besa = {
-    \\    transport = "fd",
-    \\    enabled = true,
-    \\    local_cmd = { "besa", "sync" },
-    \\    remote_cmd = { "besa", "sync" },
-    \\    scopes = { "passwords", "passkeys" },
-    \\    sandbox = {
-    \\      landlock = true,
-    \\      read = { "/usr", "/nix/store", "/etc", "~/.config/besa" },
-    \\      read_write = { "~/.local/share/besa", "~/.local/state/besa" },
-    \\    },
-    \\  },
-    \\  oslo = {
-    \\    transport = "fd",
-    \\    enabled = true,
-    \\    local_cmd = { "oslo", "sync" },
-    \\    remote_cmd = { "oslo", "sync" },
-    \\    scopes = { "history", "macros", "secrets" },
-    \\    sandbox = {
-    \\      landlock = true,
-    \\      read = { "/usr", "/nix/store", "/etc", "~/.config/oslo" },
-    \\      read_write = { "~/.local/share/oslo", "~/.local/state/oslo", "~/.local/sbin" },
-    \\    },
-    \\  },
-    \\}
+    \\knot.tool = {}
     \\
     \\knot.on = { _peer_join = {}, _peer_connect = {}, _peer_up = {}, _peer_down = {} }
     \\local function add_hook(bucket, fn, name)
@@ -475,7 +427,6 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                 };
                 try readStringListField(allocator, lua, spec_idx, "local_cmd", &tool.local_cmd);
                 try readStringListField(allocator, lua, spec_idx, "remote_cmd", &tool.remote_cmd);
-                try readStringListField(allocator, lua, spec_idx, "scopes", &tool.scopes);
 
                 _ = lua.getField(spec_idx, "sandbox");
                 if (lua.typeOf(-1) == .table) {
@@ -570,6 +521,7 @@ test "lua runtime loads registration-style init.lua and hooks" {
         \\knot.acl["dev"] = { match = { tag = "dev" }, allow = { "ssh", "pipe:*" } }
         \\knot.tunnel["pg"] = { peer = "core", kind = "local", spec = "5432:127.0.0.1:5432" }
         \\knot.expose["hexe"] = { socket = "/run/user/1000/hexe/daemon.sock", allow = { "dev" } }
+        \\knot.tool["echo"] = { transport = "fd", remote_cmd = { "cat" } }
         \\__hook_peer = ""
         \\__hook_up = ""
         \\__hook_down = ""
@@ -585,8 +537,7 @@ test "lua runtime loads registration-style init.lua and hooks" {
     try std.testing.expectEqualStrings("0.0.0.0:7444", rt.config.listen);
     try std.testing.expect(rt.config.vpn.enable);
     try std.testing.expect(!rt.config.vpn.dns_enable);
-    try std.testing.expect(rt.config.findTool("desk") != null);
-    try std.testing.expect(rt.config.findTool("hexe") != null);
+    try std.testing.expect(rt.config.findTool("echo") != null);
     try std.testing.expect(rt.config.findTunnel("pg") != null);
     try std.testing.expectEqual(@as(usize, 1), rt.config.exposes.items.len);
     try std.testing.expectEqualStrings("/run/user/1000/hexe/daemon.sock", rt.config.exposes.items[0].local_socket.?);

@@ -1,61 +1,57 @@
 # Complete CLI & Environment Reference
 
-Global options supported before or alongside commands: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `--config <FILE>`.
+Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `--config <FILE>`.
 
-## Node & Daemon
+`knot` uses **4 unique single-letter top-level groups** (`n`, `m`, `w`, `p`) so any multi-letter machine name (`node`, `mesh`, `nova`, etc.) connects directly without ever colliding with a command.
 
-| Command | Aliases | Usage & Key Flags |
-|---|---|---|
-| `knot status` | `st` | `knot st [--json] [--system]` — Live daemon state, PQ suite, PQ pin, NAT type, peer count |
-| `knot daemon` | `d`, `serve` | `knot daemon [--userspace\|--system] [--ephemeral] [--join URI] [--tun] [--cidr CIDR] [--dns] [--dns-port PORT] [--relay] [--listen ADDR]` |
-| `knot top` | `watch` | `knot top [--all] [--system]` — Interactive live mesh TUI dashboard with RTT sparklines |
-| `knot events` | `logs` | `knot events [-f\|--follow] [-n N] [--json]` — View or stream daemon activity ring buffer |
-| `knot id` | `whoami` | `knot id [--json] [--system]` — Local `did:key`, SHA3-256 `pq_pin`, PQ suite, overlay IPv4/IPv6 |
-| `knot doctor` | `diag` | `knot doctor [--system]` — Full local health check (identity, PQ suite, roster, config, daemon, TUN) |
+## Direct Peer & Fleet Execution
 
-## Mesh & Zero-Trust
+| Command | Usage & Key Flags |
+|---|---|
+| `knot <peer>` | `knot <peer> [--cd DIR]` — Interactive PQ PTY shell on `<peer>` |
+| `knot <peer> -- <cmd...>` | `knot <peer> [--cd DIR] [--tty] [--timeout MS] -- <cmd...>` — Execute command on `<peer>` (flags after `--` pass through untouched) |
+| `knot -- <cmd...>` | `knot [-1\|--compact] [--serial] [--tag TAG] [--cd DIR] [--timeout MS] -- <cmd...>` — Execute in parallel across all trusted peers (or `--tag TAG`) |
 
-| Command | Aliases | Usage & Key Flags |
-|---|---|---|
-| `knot invite` | `inv` | `knot invite [--name N] [--for DUR] [--role R] [--tags CSV] [--allow CSV] [--ttl 15m] [--addr HOST:PORT] [-c\|--copy] [--qr] [--raw] [--json]` |
-| `knot join` | `enroll` | `knot join [knot://...] [--ephemeral] [--tun] [--cidr CIDR] [--dns] [--timeout MS]` (reads stdin/clipboard if URI omitted) |
-| `knot peers` | `ls`, `peer` | `knot ls [peer] [-W\|--wide] [-w\|--watch] [--all] [--json]` — Live table, wide table, TUI, or single-peer detail card |
-| `knot ping` | — | `knot ping <peer> [-c N]` — Continuous NAT-aware PQ QUIC latency probe with min/avg/max summary |
-| `knot check` | — | `knot check [peer] [-c N] [--timeout MS]` — Fleet-wide reachability & RTT probe |
-| `knot acl` | `acls` | `knot acl list` · `knot acl check <peer> <capability>` |
-| `knot revoke` | `kick`, `rm` | `knot revoke <peer\|did> [-y\|--yes]` — Dual-signed permanent revocation & immediate disconnect |
+## `n` — Node (Local Daemon, Status, Health, Logs & Config)
 
-## Fleet & Shell (SSH-over-QUIC)
+| Command | Usage & Key Flags |
+|---|---|
+| `knot n run` | `knot n run [--userspace\|--system] [--ephemeral] [--join URI] [--tun] [--cidr CIDR] [--dns] [--dns-port PORT] [--relay] [--listen ADDR]` |
+| `knot n status` | `knot n status [--json] [--system]` — Local `did:key`, `pq_pin`, overlay IPs, PQ suite & live daemon status (works online & offline) |
+| `knot n doctor` | `knot n doctor [--system]` — Full local health check (identity, PQ suite, roster, config, daemon, TUN) |
+| `knot n logs` | `knot n logs [-f\|--follow] [-n N] [--json]` — View or stream daemon activity ring buffer |
+| `knot n config` | `knot n config <show \| check \| init [--force] \| path \| completions <oslo\|bash\|zsh\|fish> \| lua-api>` |
 
-| Command | Aliases | Usage & Key Flags |
-|---|---|---|
-| `knot <peer>` | `ssh`, `sh` | `knot nova [cmd...]` · `knot ssh <peer> [--cd DIR] [--tty] [--timeout MS] [-- CMD...]` |
-| `knot run` | `exec` | `knot run <peer\|--all\|--tag TAG> [-1\|--compact] [--serial] [--cd DIR] [--timeout MS] -- <cmd...>` |
-| `knot cp` | `copy` | `knot cp [-r] <local\|-> <peer:remote>` · `knot cp [-r] <peer:remote> <local\|->` |
-| `knot facts` | `info` | `knot facts [peer...\|--all\|--tag TAG]` — Parallel hardware/OS/RAM/uptime inventory table |
+## `m` — Mesh (Peers, TUI, Pairing, Probes, Facts & ACLs)
 
-## VPN, Tunnels & Proxy
+| Command | Usage & Key Flags |
+|---|---|
+| `knot m ls` | `knot m ls [peer] [-W\|--wide] [--all] [--json]` — Live table, wide table, or single-peer detail card |
+| `knot m top` | `knot m top [--all] [--system]` — Interactive live mesh TUI dashboard with RTT sparklines |
+| `knot m invite` | `knot m invite [--name N] [--for DUR] [--role R] [--tags CSV] [--allow CSV] [--ttl 15m] [--addr HOST:PORT] [-c\|--copy] [--qr] [--raw] [--json]` |
+| `knot m join` | `knot m join [knot://...] [--ephemeral] [--tun] [--cidr CIDR] [--dns] [--timeout MS]` (reads stdin/clipboard if URI omitted) |
+| `knot m revoke` | `knot m revoke <peer\|did> [-y\|--yes]` — Dual-signed permanent revocation & immediate disconnect |
+| `knot m ping` | `knot m ping [peer] [-c N] [--timeout MS]` — Probe all peers (no arg) or continuous NAT-aware PQ QUIC ping `<peer>` |
+| `knot m facts` | `knot m facts [peer...] [--tag TAG]` — Parallel hardware/OS/RAM/uptime inventory (no arg = all peers) |
+| `knot m acl` | `knot m acl [ls \| check <peer> <capability>]` — List or evaluate zero-trust capability rules |
 
-| Command | Aliases | Usage & Key Flags |
-|---|---|---|
-| `knot up` / `knot down` | — | `knot up [--system]` · `knot down [--system]` — Toggle `knot0` L3 overlay |
-| `knot exit` | `exit-node` | `knot exit <peer \| off>` — Route default traffic via an exit node or restore split-tunnel |
-| `knot tunnel` | `tun` | `knot tun list` · `knot tun up <name>` · `knot tun up <peer> <port\|local:remote\|unix:/a:unix:/b\|port:unix:/b>` |
-| `knot expose` | `ex` | `knot expose <port\|unix:/path.sock> --as <name> [--allow TAG]` — Print Lua expose snippet |
-| `knot proxy` | `socks` | `knot proxy <peer> [port\|addr]` · `knot proxy --via <peer> [--socks5 127.0.0.1:1080]` |
+## `w` — Wire (Split-Tunnel VPN, TCP/Unix Tunnels & SOCKS5)
 
-## Pipes, Sharing, Config & Completions
+| Command | Usage & Key Flags |
+|---|---|
+| `knot w vpn` | `knot w vpn <up \| down \| exit <peer \| off>> [--system]` — Control `knot0` L3 overlay & exit-node routing |
+| `knot w tun` | `knot w tun <ls \| up <name \| peer spec> \| expose <port\|unix:/path> --as NAME [--allow TAG]>` |
+| `knot w proxy` | `knot w proxy <peer> [port\|addr]` · `knot w proxy --via <peer> [--socks5 127.0.0.1:1080]` |
 
-| Command | Aliases | Usage & Key Flags |
-|---|---|---|
-| `knot nc` | `netcat` | `knot nc <peer> <port\|host:port\|unix:/path\|expose:name>` · `knot nc -l [--bind ADDR] [--addr HOST:PORT] [--for 15m] [--qr] [-c]` · `knot nc <knot-share://...>` |
-| `knot share` | `connect` | `knot share <port\|host:port\|unix:/path\|--sh> [--for 1h] [--once] [--cd DIR] [--qr] [-c]` · `knot share <knot-share://...> [local_bind] [--stdio]` |
-| `knot pipe` | — | `knot pipe <peer> <tool> [--stdio] [--scopes CSV] [--direction both\|pull\|push] [--dry-run] [-- ARGS...]` |
-| `knot sync` | — | `knot sync [TOOL...] [PEER] [--only SCOPE] [--pull\|--push] [--dry-run]` |
-| `knot tools` | — | `knot tools` — List registered QUIC pipe tools, transports, and Landlock policies |
-| `knot config` | `cfg` | `knot config [show \| check \| init [--force] \| path]` |
-| `knot lua-api` | — | `knot lua-api` — Print the embedded `knot.lua` cross-process RPC client stub |
-| `knot completions` | `comp` | `knot completions <oslo \| bash \| zsh \| fish>` |
+## `p` — Pipe (Pure Byte Pipes, File Copy, Raw Netcat & Zero-Roster Share)
+
+| Command | Usage & Key Flags |
+|---|---|
+| `knot p open` | `knot p open <peer> <tool> [--stdio] [--timeout MS] [-- ARGS...]` — Landlock-sandboxed QUIC byte pipe |
+| `knot p ls` | `knot p ls` — List registered QUIC pipe tools, transports, and Landlock policies |
+| `knot p cp` | `knot p cp [-r] <local\|-> <peer:remote>` · `knot p cp [-r] <peer:remote> <local\|->` |
+| `knot p nc` | `knot p nc <peer> <port\|host:port\|unix:/path\|expose:name>` · `knot p nc -l [--bind ADDR] [--addr HOST:PORT] [--for 15m] [--qr] [-c]` · `knot p nc <knot-share://...>` |
+| `knot p share` | `knot p share serve <port\|host:port\|unix:/path\|--sh> [--for 1h] [--once] [--cd DIR] [--qr] [-c]` · `knot p share connect [uri] [bind] [--stdio]` |
 
 ## Environment Variables
 

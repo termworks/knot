@@ -11,7 +11,7 @@ const fleet_cmd = @import("fleet_cmd.zig");
 
 var g_top_stop = std.atomic.Value(bool).init(false);
 
-fn handleTopSig(_: linux.SIG) callconv(.c) void {
+fn handleTopSig(_: posix.SIG) callconv(.c) void {
     g_top_stop.store(true, .release);
 }
 
@@ -111,19 +111,19 @@ pub fn handleTop(allocator: std.mem.Allocator, args: []const []const u8) !void {
     // Quick sanity check that daemon is running before grabbing alt-screen.
     const probe = client.callDaemon(allocator, sock, "{\"call\":\"status\"}") catch {
         ui.printErr(allocator, "knot daemon is not running", .{});
-        ui.printHintStderr(allocator, "start it with `knot daemon --userspace` first", .{});
+        ui.printHintStderr(allocator, "start it with `knot n run --userspace` first", .{});
         std.process.exit(1);
     };
     allocator.free(probe);
 
     g_top_stop.store(false, .release);
-    var sa: linux.Sigaction = .{
+    const sa = posix.Sigaction{
         .handler = .{ .handler = handleTopSig },
-        .mask = linux.sigemptyset(),
+        .mask = posix.sigemptyset(),
         .flags = 0,
     };
-    _ = linux.sigaction(linux.SIG.INT, &sa, null);
-    _ = linux.sigaction(linux.SIG.TERM, &sa, null);
+    posix.sigaction(posix.SIG.INT, &sa, null);
+    posix.sigaction(posix.SIG.TERM, &sa, null);
 
     var guard = TermGuard{};
     guard.enter();
@@ -451,17 +451,17 @@ pub fn handleEvents(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer allocator.free(sock);
 
     g_top_stop.store(false, .release);
-    var sa: linux.Sigaction = .{
+    const sa = posix.Sigaction{
         .handler = .{ .handler = handleTopSig },
-        .mask = linux.sigemptyset(),
+        .mask = posix.sigemptyset(),
         .flags = 0,
     };
-    _ = linux.sigaction(linux.SIG.INT, &sa, null);
-    _ = linux.sigaction(linux.SIG.TERM, &sa, null);
+    posix.sigaction(posix.SIG.INT, &sa, null);
+    posix.sigaction(posix.SIG.TERM, &sa, null);
 
     const st = ui.Style.init();
     if (!parsed.hasFlag("json")) {
-        ui.printHeadingBadge(allocator, "knot events", if (follow) "follow" else "log", .info, "live daemon activity");
+        ui.printHeadingBadge(allocator, "knot n logs", if (follow) "follow" else "log", .info, "live daemon activity");
         ui.printRule(allocator, 68);
     }
 
@@ -473,7 +473,7 @@ pub fn handleEvents(allocator: std.mem.Allocator, args: []const []const u8) !voi
         const resp = client.callDaemon(allocator, sock, req) catch {
             if (first) {
                 ui.printErr(allocator, "knot daemon is not running", .{});
-                ui.printHintStderr(allocator, "start it with `knot daemon --userspace` first", .{});
+                ui.printHintStderr(allocator, "start it with `knot n run --userspace` first", .{});
                 std.process.exit(1);
             }
             break;

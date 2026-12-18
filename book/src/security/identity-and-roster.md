@@ -8,7 +8,7 @@ Each permanent node stores a single 32-byte random seed in `~/.local/state/knot/
 
 1. **Ed25519 keypair** (`did:key:z6Mk...` via `libself`).
 2. **ML-DSA-65 keypair**: `mldsa_seed = SHA3-256("knot-mldsa65-seed/1\n" || seed)`.
-3. **SHA3-256 PQ Identity Pin (`pq_pin`)**: `SHA3-256("knot-pq-id/1\n" || ed25519_pub || mldsa65_pub)` (43-char base64url string shown in `knot id`, `knot st`, and `knot ls -W`).
+3. **SHA3-256 PQ Identity Pin (`pq_pin`)**: `SHA3-256("knot-pq-id/1\n" || ed25519_pub || mldsa65_pub)` (43-char base64url string shown in `knot n status` and `knot m ls -W`).
 4. **Deterministic Overlay IPs**:
    - IPv4 derived from the node public key inside the configured overlay CIDR (default `100.100.0.0/16`).
    - IPv6 ULA (`fd7a:115c:a1e0:<node_id>::1`).
@@ -16,8 +16,8 @@ Each permanent node stores a single 32-byte random seed in `~/.local/state/knot/
 Inspect your identity at any time:
 
 ```sh
-knot id
-knot id --json
+knot n status
+knot n status --json
 ```
 
 ## Signed Roster (`tw-roster/2`)
@@ -35,10 +35,10 @@ Revocation is a cryptographically signed `revoke` attestation that **always wins
 
 ```sh
 # Interactive safety prompt on TTY (revocation is permanent)
-knot revoke old-laptop
+knot m revoke old-laptop
 
 # Skip confirmation prompt in scripts
-knot revoke old-laptop --yes
+knot m revoke old-laptop --yes
 ```
 
 When revoked on any online node:
@@ -51,7 +51,7 @@ When revoked on any online node:
 
 Capabilities follow a **default-deny** model controlled at two layers:
 
-1. **Signed per-peer `allow` grants** embedded in the invite & roster attestation (e.g. `knot invite --allow ssh,pipe:desk`).
+1. **Signed per-peer `allow` grants** embedded in the invite & roster attestation (e.g. `knot m invite --allow ssh,pipe:mytool`).
 2. **Local Lua ACL rules** in `~/.config/knot/init.lua`:
 
 ```lua
@@ -73,7 +73,7 @@ knot.acl("backup-only", {
 | Capability | Permits |
 |---|---|
 | `*` | All capabilities (or `role = "admin"`) |
-| `ssh` | Interactive PTY shell, `knot run`, and `knot cp` |
+| `ssh` | Interactive PTY shell, `knot <peer> -- <cmd>`, and `knot p cp` |
 | `pipe:<tool>` | Opening a QUIC pipe stream for `<tool>` (e.g. `pipe:desk`, `pipe:hexe`) |
 | `pipe:*` | Any registered tool pipe |
 | `proxy` / `tunnel` | L4 TCP/UDP port forwards and SOCKS5 proxy streams |
@@ -83,11 +83,11 @@ knot.acl("backup-only", {
 
 ```sh
 # List all ACL rules loaded from init.lua
-knot acl list
+knot m acl ls
 
 # Evaluate ALLOW / DENY for a specific peer and capability
-knot acl check nova ssh
-knot acl check nova pipe:desk
+knot m acl check nova ssh
+knot m acl check nova pipe:mytool
 ```
 
 > **Relay Hardening:** Nodes running with `role = "relay"` automatically reject all interactive shell, `run`, and `cp` streams (`RelayNoShellAccess`) regardless of peer capabilities.
