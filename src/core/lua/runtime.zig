@@ -101,16 +101,15 @@ pub const LuaRuntime = struct {
             loaded_files.deinit(allocator);
         }
 
-        const lua_dir = try paths.luaDir();
-        defer allocator.free(lua_dir);
-        if (compat.dirExists(lua_dir)) {
-            try prependPackagePath(allocator, lua, lua_dir);
-        }
-
         if (explicit_config) |path| {
             try execLuaFile(allocator, lua, path);
             try loaded_files.append(allocator, try allocator.dupe(u8, path));
         } else {
+            const lua_dir = try paths.luaDir();
+            defer allocator.free(lua_dir);
+            if (compat.dirExists(lua_dir)) {
+                try prependPackagePath(allocator, lua, lua_dir);
+            }
             if (compat.fileExists("/etc/knot/init.lua")) {
                 try execLuaFile(allocator, lua, "/etc/knot/init.lua");
                 try loaded_files.append(allocator, try allocator.dupe(u8, "/etc/knot/init.lua"));
@@ -336,7 +335,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
 
     const auto_trust = getBoolField(lua, root_idx, "auto_trust", false);
     const timeout_raw = getIntField(lua, root_idx, "timeout_ms", 30_000);
-    const timeout_ms: u32 = if (timeout_raw > 0) @intCast(timeout_raw) else 30_000;
+    const timeout_ms: u32 = if (timeout_raw > 0 and timeout_raw <= 3_600_000) @intCast(timeout_raw) else 30_000;
 
     var fallback_http3 = true;
     _ = lua.getField(root_idx, "fallback");
@@ -424,6 +423,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                     .name = try allocator.dupe(u8, tname),
                     .transport = cfg.PipeTransport.parse(transport_str),
                     .enabled = getBoolField(lua, spec_idx, "enabled", true),
+                    .allow_args = getBoolField(lua, spec_idx, "allow_args", false),
                 };
                 try readStringListField(allocator, lua, spec_idx, "local_cmd", &tool.local_cmd);
                 try readStringListField(allocator, lua, spec_idx, "remote_cmd", &tool.remote_cmd);

@@ -255,21 +255,32 @@ pub const ActiveProxyStream = struct {
         self.allocator.destroy(self);
     }
 
+    pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+
     pub fn tick(self: *ActiveProxyStream, mgr: *peer_mgr.PeerManager) bool {
         if (self.state == .done) return false;
 
         var tmp: [16384]u8 = undefined;
         if (!self.quic_eof) {
-            while (true) {
+            var rounds: usize = 0;
+            while (rounds < 16) : (rounds += 1) {
                 const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
                     if (err == error.StreamClosed) self.quic_eof = true;
                     break;
                 };
                 if (n == 0) break;
                 if (self.state == .awaiting_header) {
-                    self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
+                    if (self.rx_buf.items.len + n > MAX_HEADER_BYTES + 4) {
+                        self.session.transport.closeStream(self.stream_id) catch {};
+                        self.state = .done;
+                        return false;
+                    }
+                    self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                        self.state = .done;
+                        return false;
+                    };
                 } else if (self.state == .streaming and self.local_fd >= 0) {
-                    compat.writeAllFd(self.local_fd, tmp[0..n]) catch {
+                    writeNonblockWithRetry(self.local_fd, tmp[0..n]) catch {
                         self.state = .done;
                         break;
                     };
@@ -278,7 +289,12 @@ pub const ActiveProxyStream = struct {
         }
 
         if (self.state == .awaiting_header) {
-            if (wire.tryPopFrameFromBuffer(self.allocator, &self.rx_buf, 64 * 1024) catch null) |hdr| {
+            const maybe_hdr = wire.tryPopFrameFromBuffer(self.allocator, &self.rx_buf, MAX_HEADER_BYTES) catch {
+                self.session.transport.closeStream(self.stream_id) catch {};
+                self.state = .done;
+                return false;
+            };
+            if (maybe_hdr) |hdr| {
                 defer self.allocator.free(hdr);
                 self.handleHeader(mgr, hdr) catch |err| {
                     const emsg = std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
@@ -289,7 +305,10 @@ pub const ActiveProxyStream = struct {
                     return false;
                 };
                 if (self.rx_buf.items.len > 0 and self.local_fd >= 0) {
-                    compat.writeAllFd(self.local_fd, self.rx_buf.items) catch {};
+                    writeNonblockWithRetry(self.local_fd, self.rx_buf.items) catch {
+                        self.state = .done;
+                        return false;
+                    };
                     self.rx_buf.clearRetainingCapacity();
                 }
             } else if (self.quic_eof) {
@@ -334,16 +353,19 @@ pub const ActiveProxyStream = struct {
         const obj = parsed.value.object;
 
         const kind = getStr(obj, "kind") orelse "tcp";
-        const peer = mgr.roster.findPeerByDid(self.session.peer_did);
+        // Blind relays only serve explicitly exposed services, never arbitrary TCP or Unix sockets.
+        if (mgr.config.node_role == .relay and !std.mem.eql(u8, kind, "expose")) {
+            return error.AccessDenied;
+        }
+        // Fail-closed authorization: peer must be an active trusted roster member.
+        const peer = mgr.roster.findPeerByDid(self.session.peer_did) orelse return error.AccessDenied;
 
         if (std.mem.eql(u8, kind, "expose")) {
             const svc = getStr(obj, "service") orelse return error.MissingService;
             var cap_buf: [160]u8 = undefined;
             const cap = try std.fmt.bufPrint(&cap_buf, "expose:{s}", .{svc});
-            if (peer) |p| {
-                if (!p.allowsCapability(mgr.config, cap) and !p.allowsCapability(mgr.config, "proxy")) {
-                    return error.AccessDenied;
-                }
+            if (!peer.allowsCapability(mgr.config, cap) and !peer.allowsCapability(mgr.config, "proxy")) {
+                return error.AccessDenied;
             }
             var found: ?*const config_mod.ExposeSpec = null;
             for (mgr.config.exposes.items) |*ex| {
@@ -353,7 +375,18 @@ pub const ActiveProxyStream = struct {
                 }
             }
             const ex = found orelse return error.ServiceNotExposed;
+            if (ex.allow_tags.items.len > 0 and peer.role != .admin) {
+                var tag_ok = false;
+                for (ex.allow_tags.items) |req_tag| {
+                    if (std.mem.eql(u8, req_tag, "*") or peer.hasTag(req_tag)) {
+                        tag_ok = true;
+                        break;
+                    }
+                }
+                if (!tag_ok) return error.AccessDenied;
+            }
             if (ex.local_socket) |sock_path| {
+                if (isForbiddenUnixTarget(self.allocator, sock_path)) return error.AccessDenied;
                 self.local_fd = try connectUnixSocket(self.allocator, sock_path);
             } else if (ex.local_port > 0) {
                 self.local_fd = try connectTcpIpv4("127.0.0.1", ex.local_port);
@@ -361,18 +394,20 @@ pub const ActiveProxyStream = struct {
                 return error.ServiceNotExposed;
             }
         } else if (std.mem.eql(u8, kind, "unix")) {
-            if (peer) |p| {
-                if (!p.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
-            }
+            if (!peer.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
             const target = getStr(obj, "target") orelse return error.MissingTarget;
-            self.local_fd = try connectUnixSocket(self.allocator, stripUnixPrefix(target));
-        } else {
-            if (peer) |p| {
-                if (!p.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
-            }
+            const stripped = stripUnixPrefix(target);
+            if (isForbiddenUnixTarget(self.allocator, stripped)) return error.AccessDenied;
+            self.local_fd = try connectUnixSocket(self.allocator, stripped);
+        } else if (std.mem.eql(u8, kind, "tcp")) {
+            if (!peer.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const hp = try wire.parseHostPort(target, 80);
-            self.local_fd = try connectTcpIpv4(hp.host, hp.port);
+            const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
+            if (isBlockedProxyIpv4(sin.addr)) return error.AccessDenied;
+            self.local_fd = try connectTcpSockaddr(sin);
+        } else {
+            return error.InvalidProxyHeader;
         }
 
         try wire.writeFrameQuic(&self.session.transport, self.stream_id, "{\"ok\":true}");
@@ -415,8 +450,11 @@ pub fn bindUnixListener(allocator: std.mem.Allocator, raw_path: []const u8) !str
     errdefer compat.closeFd(fd);
 
     var addr = try makeUnixAddr(path);
-    if (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un))) != .SUCCESS) return error.BindFailed;
-    compat.chmod(path, 0o600);
+    const old_mask = compat.setUmask(0o077);
+    const bind_rc = linux.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    _ = compat.setUmask(old_mask);
+    if (linux.errno(bind_rc) != .SUCCESS) return error.BindFailed;
+    try compat.chmodStrict(path, 0o600);
     if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) return error.ListenFailed;
 
     return .{ .fd = fd, .path = path };
@@ -434,41 +472,108 @@ pub fn acceptTcpNonblock(listen_fd: posix.socket_t) ?posix.socket_t {
     return acceptNonblock(listen_fd);
 }
 
-pub fn connectTcpIpv4(host: []const u8, port: u16) !posix.socket_t {
-    const rc = linux.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+pub fn isBlockedProxyIpv4(addr_be: u32) bool {
+    const ip: [4]u8 = @bitCast(addr_be);
+    // Block cloud metadata / link-local (169.254.0.0/16), unspecified (0/8), and multicast/broadcast.
+    if (ip[0] == 169 and ip[1] == 254) return true;
+    if (ip[0] == 0 or ip[0] >= 224) return true;
+    return false;
+}
+
+pub fn isForbiddenUnixTarget(allocator: std.mem.Allocator, raw_path: []const u8) bool {
+    if (raw_path.len == 0) return true;
+    if (std.mem.indexOfScalar(u8, raw_path, 0) != null) return true;
+    const expanded = compat.expandTilde(allocator, raw_path) catch return true;
+    defer allocator.free(expanded);
+    if (std.mem.endsWith(u8, expanded, "/knot.sock") or std.mem.eql(u8, expanded, "knot.sock")) return true;
+    if (std.mem.indexOf(u8, expanded, "/run/knot/") != null) return true;
+    if (std.mem.indexOf(u8, expanded, "/knot/knot.sock") != null) return true;
+    if (compat.getenv("KNOT_RUNTIME_DIR")) |rd| {
+        if (rd.len > 0 and std.mem.startsWith(u8, expanded, rd)) return true;
+    }
+    if (compat.getenv("KNOT_SOCKET")) |ks| {
+        if (ks.len > 0 and std.mem.eql(u8, expanded, ks)) return true;
+    }
+    return false;
+}
+
+fn connectTcpSockaddr(sin: posix.sockaddr.in) !posix.socket_t {
+    const rc = linux.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
     const fd: posix.socket_t = @intCast(rc);
     errdefer compat.closeFd(fd);
 
-    const sin = try wire.parseIpv4Sockaddr(host, port);
-    if (linux.errno(linux.connect(fd, @ptrCast(&sin), @sizeOf(posix.sockaddr.in))) != .SUCCESS) {
-        return error.ConnectFailed;
+    const crc = linux.connect(fd, @ptrCast(&sin), @sizeOf(posix.sockaddr.in));
+    const err = linux.errno(crc);
+    if (err != .SUCCESS) {
+        if (err != .INPROGRESS) return error.ConnectFailed;
+        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+        const prc = linux.poll(&fds, 1, 1500);
+        if (linux.errno(prc) != .SUCCESS or prc <= 0) return error.ConnectFailed;
+        var so_err: c_int = 0;
+        var optlen: posix.socklen_t = @sizeOf(c_int);
+        const grc = linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, std.mem.asBytes(&so_err).ptr, &optlen);
+        if (linux.errno(grc) != .SUCCESS or so_err != 0) return error.ConnectFailed;
     }
-    setNonBlock(fd);
     return fd;
+}
+
+pub fn connectTcpIpv4(host: []const u8, port: u16) !posix.socket_t {
+    const sin = try wire.parseIpv4Sockaddr(host, port);
+    return connectTcpSockaddr(sin);
 }
 
 pub fn connectUnixSocket(allocator: std.mem.Allocator, raw_path: []const u8) !posix.socket_t {
     const path = try compat.expandTilde(allocator, stripUnixPrefix(raw_path));
     defer allocator.free(path);
 
-    const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
     const fd: posix.socket_t = @intCast(rc);
     errdefer compat.closeFd(fd);
 
     var addr = try makeUnixAddr(path);
-    if (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un))) != .SUCCESS) {
+    const crc = linux.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    const err = linux.errno(crc);
+    if (err != .SUCCESS and err != .INPROGRESS) {
         return error.ConnectFailed;
     }
-    setNonBlock(fd);
+    if (err == .INPROGRESS) {
+        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+        const prc = linux.poll(&fds, 1, 1500);
+        if (linux.errno(prc) != .SUCCESS or prc <= 0) return error.ConnectFailed;
+        var so_err: c_int = 0;
+        var optlen: posix.socklen_t = @sizeOf(c_int);
+        const grc = linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, std.mem.asBytes(&so_err).ptr, &optlen);
+        if (linux.errno(grc) != .SUCCESS or so_err != 0) return error.ConnectFailed;
+    }
     return fd;
+}
+
+fn writeNonblockWithRetry(fd: posix.fd_t, data: []const u8) !void {
+    var off: usize = 0;
+    var retries: usize = 0;
+    while (off < data.len) {
+        const rc = linux.write(fd, data[off..].ptr, data.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e == .AGAIN) {
+            if (retries >= 50) return error.WriteFailed;
+            retries += 1;
+            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+            _ = linux.poll(&fds, 1, 10);
+            continue;
+        }
+        if (e != .SUCCESS or rc == 0) return error.WriteFailed;
+        off += rc;
+    }
 }
 
 fn makeUnixAddr(path: []const u8) !posix.sockaddr.un {
     var addr: posix.sockaddr.un = std.mem.zeroes(posix.sockaddr.un);
     addr.family = posix.AF.UNIX;
     if (path.len == 0 or path.len >= addr.path.len) return error.PathTooLong;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
     @memcpy(addr.path[0..path.len], path);
     addr.path[path.len] = 0;
     return addr;
@@ -764,6 +869,14 @@ test "Unix domain socket proxy stream forwards bytes and half-closes cleanly ove
 
     var roster_srv = try roster_mod.Roster.init(allocator, id_srv.did);
     defer roster_srv.deinit();
+    var att_self = try roster_srv.issue(&id_srv, .{
+        .action = .trust,
+        .subject_did = id_srv.did,
+        .subject_pq_pub = id_srv.pq_pub_bytes,
+        .subject_name = "srv",
+        .role = .admin,
+    });
+    att_self.deinit(allocator);
     var att = try roster_srv.issue(&id_srv, .{
         .action = .trust,
         .subject_did = id_cli.did,

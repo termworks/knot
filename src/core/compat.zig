@@ -76,13 +76,124 @@ pub fn mkdirp(path: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io(), path);
 }
 
-pub fn chmod(path: []const u8, mode: u32) void {
+extern "c" fn umask(mask: u32) u32;
+
+pub fn setUmask(mask: u32) u32 {
+    return umask(mask);
+}
+
+pub const PathStat = struct {
+    mode: u32,
+    uid: u32,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+
+    pub fn isReg(self: PathStat) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFREG;
+    }
+
+    pub fn isDir(self: PathStat) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFDIR;
+    }
+
+    pub fn isSock(self: PathStat) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFSOCK;
+    }
+
+    pub fn isLink(self: PathStat) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFLNK;
+    }
+
+    pub fn perm(self: PathStat) u32 {
+        return self.mode & 0o7777;
+    }
+};
+
+fn statxInternal(path: []const u8, flags: u32) ?PathStat {
     var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= stack_buf.len) return;
+    if (path.len == 0 or path.len >= stack_buf.len) return null;
     @memcpy(stack_buf[0..path.len], path);
     stack_buf[path.len] = 0;
     const path_z: [*:0]const u8 = stack_buf[0..path.len :0];
-    _ = linux.fchmodat(linux.AT.FDCWD, path_z, mode);
+    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+    const rc = linux.statx(linux.AT.FDCWD, path_z, flags, linux.STATX.BASIC_STATS, &stx);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return .{
+        .mode = stx.mode,
+        .uid = stx.uid,
+        .size = stx.size,
+        .mtime_sec = stx.mtime.sec,
+        .mtime_nsec = @intCast(stx.mtime.nsec),
+    };
+}
+
+pub fn lstatPath(path: []const u8) ?PathStat {
+    return statxInternal(path, linux.AT.SYMLINK_NOFOLLOW);
+}
+
+pub fn statPath(path: []const u8) ?PathStat {
+    return statxInternal(path, 0);
+}
+
+pub const FileLock = struct {
+    const LOCK_EX: i32 = 2;
+    const LOCK_UN: i32 = 8;
+
+    fd: posix.fd_t,
+
+    pub fn acquire(allocator: std.mem.Allocator, path: []const u8) ?FileLock {
+        const lock_path = std.fmt.allocPrint(allocator, "{s}.lock", .{path}) catch return null;
+        defer allocator.free(lock_path);
+        var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (lock_path.len == 0 or lock_path.len >= stack_buf.len) return null;
+        @memcpy(stack_buf[0..lock_path.len], lock_path);
+        stack_buf[lock_path.len] = 0;
+        const path_z: [*:0]const u8 = stack_buf[0..lock_path.len :0];
+        const rc = linux.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        const fd: posix.fd_t = @intCast(rc);
+        if (linux.errno(linux.flock(fd, LOCK_EX)) != .SUCCESS) {
+            closeFd(fd);
+            return null;
+        }
+        return .{ .fd = fd };
+    }
+
+    pub fn release(self: FileLock) void {
+        _ = linux.flock(self.fd, LOCK_UN);
+        closeFd(self.fd);
+    }
+};
+
+pub fn killAndReap(pid: posix.pid_t) void {
+    if (pid <= 0) return;
+    var status: i32 = 0;
+    const rc0 = linux.waitpid(pid, &status, linux.W.NOHANG);
+    if (linux.errno(rc0) == .SUCCESS and rc0 == pid) return;
+    _ = linux.kill(pid, posix.SIG.TERM);
+    var tries: usize = 0;
+    while (tries < 5) : (tries += 1) {
+        const rc = linux.waitpid(pid, &status, linux.W.NOHANG);
+        if (linux.errno(rc) == .SUCCESS and rc == pid) return;
+        sleepMs(5);
+    }
+    _ = linux.kill(pid, posix.SIG.KILL);
+    _ = linux.waitpid(pid, &status, 0);
+}
+
+pub fn chmodStrict(path: []const u8, mode: u32) !void {
+    var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len == 0 or path.len >= stack_buf.len) return error.NameTooLong;
+    @memcpy(stack_buf[0..path.len], path);
+    stack_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = stack_buf[0..path.len :0];
+    const rc = linux.fchmodat(linux.AT.FDCWD, path_z, mode & 0o777);
+    if (linux.errno(rc) != .SUCCESS) return error.ChmodFailed;
+}
+
+pub fn chmod(path: []const u8, mode: u32) void {
+    chmodStrict(path, mode) catch {};
 }
 
 pub fn fileExists(path: []const u8) bool {
@@ -101,23 +212,41 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: 
 }
 
 pub fn writeFileAtomic(allocator: std.mem.Allocator, path: []const u8, data: []const u8, mode: u32) !void {
+    const safe_mode = mode & 0o777;
     if (std.fs.path.dirname(path)) |parent| {
         try mkdirp(parent);
     }
-    var rand_bytes: [4]u8 = undefined;
+    var rand_bytes: [8]u8 = undefined;
     randomBytes(&rand_bytes);
     const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{x}", .{
         path,
         getPid(),
-        std.mem.readInt(u32, &rand_bytes, .big),
+        std.mem.readInt(u64, &rand_bytes, .big),
     });
     defer allocator.free(tmp);
 
-    try std.Io.Dir.cwd().writeFile(io(), .{
-        .sub_path = tmp,
-        .data = data,
-    });
-    chmod(tmp, mode);
+    var tmp_z_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (tmp.len >= tmp_z_buf.len) return error.NameTooLong;
+    @memcpy(tmp_z_buf[0..tmp.len], tmp);
+    tmp_z_buf[tmp.len] = 0;
+    const tmp_z: [*:0]const u8 = tmp_z_buf[0..tmp.len :0];
+
+    const open_rc = linux.open(
+        tmp_z,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+        safe_mode,
+    );
+    if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
+    const fd: posix.fd_t = @intCast(open_rc);
+    errdefer deleteFile(tmp);
+
+    {
+        defer closeFd(fd);
+        try writeAllFd(fd, data);
+        if (linux.errno(linux.fchmod(fd, safe_mode)) != .SUCCESS) return error.ChmodFailed;
+        _ = linux.fsync(fd);
+    }
+
     try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io());
 }
 

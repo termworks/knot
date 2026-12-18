@@ -51,24 +51,44 @@ pub const EventLog = struct {
         self.entries.deinit(self.allocator);
     }
 
+    fn dupeSanitized(allocator: std.mem.Allocator, s: []const u8, max_len: usize) ![]u8 {
+        const n = @min(s.len, max_len);
+        const out = try allocator.alloc(u8, n);
+        for (s[0..n], 0..) |c, idx| {
+            out[idx] = if (c >= 0x20 and c < 0x7f) c else ' ';
+        }
+        return out;
+    }
+
     pub fn push(self: *EventLog, kind: []const u8, peer: []const u8, msg: []const u8) void {
         if (self.entries.items.len >= MAX_EVENTS) {
             self.entries.items[0].deinit(self.allocator);
             _ = self.entries.orderedRemove(0);
         }
+        const k = dupeSanitized(self.allocator, kind, 32) catch return;
+        const p = dupeSanitized(self.allocator, peer, 64) catch {
+            self.allocator.free(k);
+            return;
+        };
+        const m = dupeSanitized(self.allocator, msg, 160) catch {
+            self.allocator.free(k);
+            self.allocator.free(p);
+            return;
+        };
         const entry = EventEntry{
             .id = self.next_id,
             .ts_sec = compat.nowSec(),
-            .kind = self.allocator.dupe(u8, kind) catch return,
-            .peer = self.allocator.dupe(u8, peer) catch {
-                return;
-            },
-            .msg = self.allocator.dupe(u8, msg) catch {
-                return;
-            },
+            .kind = k,
+            .peer = p,
+            .msg = m,
+        };
+        self.entries.append(self.allocator, entry) catch {
+            self.allocator.free(k);
+            self.allocator.free(p);
+            self.allocator.free(m);
+            return;
         };
         self.next_id += 1;
-        self.entries.append(self.allocator, entry) catch {};
     }
 };
 
@@ -132,6 +152,8 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
         }
 
         // 2. Remote QUIC stream -> pending_to_cfd -> local CLI Unix fd.
+        const MAX_BRIDGE_PENDING: usize = 2 * 1024 * 1024;
+        var overflow = false;
         if (!b.quic_eof) {
             var rounds: usize = 0;
             while (rounds < 8) : (rounds += 1) {
@@ -140,8 +162,21 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
                     break;
                 };
                 if (n == 0) break;
-                b.pending_to_cfd.appendSlice(allocator, buf[0..n]) catch break;
+                if (b.pending_to_cfd.items.len + n > MAX_BRIDGE_PENDING) {
+                    overflow = true;
+                    break;
+                }
+                b.pending_to_cfd.appendSlice(allocator, buf[0..n]) catch {
+                    overflow = true;
+                    break;
+                };
             }
+        }
+        if (overflow) {
+            sess.transport.closeStream(b.sid) catch {};
+            b.deinit(allocator);
+            _ = list.orderedRemove(i);
+            continue;
         }
 
         if (b.pending_to_cfd.items.len > 0) {
@@ -206,6 +241,14 @@ fn ensurePeerSession(
     return error.PeerOffline;
 }
 
+const MAX_BRIDGED_STREAMS: usize = 64;
+
+const StreamOpenOutcome = enum {
+    not_stream_open,
+    promoted,
+    errored,
+};
+
 fn tryHandleStreamOpen(
     allocator: std.mem.Allocator,
     mgr: *peer_mgr.PeerManager,
@@ -213,14 +256,32 @@ fn tryHandleStreamOpen(
     cfd: posix.socket_t,
     bridged: *std.ArrayList(BridgedUnixStream),
     req_json: []const u8,
-) !bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, req_json, .{}) catch return false;
+) StreamOpenOutcome {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, req_json, .{}) catch return .not_stream_open;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const call_v = parsed.value.object.get("call") orelse return false;
-    if (call_v != .string or !std.mem.eql(u8, call_v.string, "stream.open")) return false;
+    if (parsed.value != .object) return .not_stream_open;
+    const call_v = parsed.value.object.get("call") orelse return .not_stream_open;
+    if (call_v != .string or !std.mem.eql(u8, call_v.string, "stream.open")) return .not_stream_open;
 
-    const arg_v = parsed.value.object.get("arg") orelse return error.MissingArg;
+    tryHandleStreamOpenInner(allocator, mgr, disp, cfd, bridged, parsed.value.object) catch |err| {
+        const emsg = std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
+        defer if (emsg.len > 12) allocator.free(emsg);
+        wire.writeFrameFd(cfd, emsg) catch {};
+        return .errored;
+    };
+    return .promoted;
+}
+
+fn tryHandleStreamOpenInner(
+    allocator: std.mem.Allocator,
+    mgr: *peer_mgr.PeerManager,
+    disp: *dispatcher.StreamDispatcher,
+    cfd: posix.socket_t,
+    bridged: *std.ArrayList(BridgedUnixStream),
+    root_obj: std.json.ObjectMap,
+) !void {
+    if (bridged.items.len >= MAX_BRIDGED_STREAMS) return error.TooManyStreams;
+    const arg_v = root_obj.get("arg") orelse return error.MissingArg;
     if (arg_v != .object) return error.InvalidArg;
     const peer_q = getStr(arg_v.object, "peer") orelse return error.MissingPeer;
     const kind_int: u8 = blk: {
@@ -259,7 +320,6 @@ fn tryHandleStreamOpen(
         .sess_key = sess_key,
         .sid = sid,
     });
-    return true;
 }
 
 fn handleSignal(_: linux.SIG) callconv(.c) void {
@@ -382,9 +442,16 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
             rt.config.vpn.dns_port = dp;
         } else |_| {}
     }
+    // Blind relay nodes never expose L3 TUN, MagicDNS, or exit-node routing.
+    if (rt.config.node_role == .relay) {
+        rt.config.vpn.enable = false;
+        rt.config.vpn.dns_enable = false;
+        rt.config.vpn.exit_node = false;
+    }
 
     var id = if (ephemeral) blk: {
         var seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
         compat.randomBytes(&seed);
         break :blk try identity_mod.NodeIdentity.fromSeed(allocator, seed);
     } else try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
@@ -439,7 +506,7 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     disp.on_peer_down = LuaHookCtx.onPeerDown;
     disp.on_peer_join = LuaHookCtx.onPeerJoin;
 
-    const want_tun = (!userspace and rt.config.vpn.enable) or parsed.hasFlag("tun");
+    const want_tun = rt.config.node_role != .relay and ((!userspace and rt.config.vpn.enable) or parsed.hasFlag("tun"));
     if (want_tun) {
         const cidr_base = identity_mod.parseCidrBase(rt.config.vpn.cidrStr());
         if (vpn_tun.VpnEngine.initLive(allocator, rt.config.vpn.interface, id.overlay_ipv4, cidr_base.prefix)) |ve| {
@@ -593,15 +660,16 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
             };
             defer allocator.free(req);
 
-            const promoted = tryHandleStreamOpen(allocator, &mgr, &disp, cfd, &bridged_streams, req) catch |err| blk: {
-                const emsg = std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
-                defer if (emsg.len > 12) allocator.free(emsg);
-                wire.writeFrameFd(cfd, emsg) catch {};
-                break :blk false;
-            };
-            if (promoted) {
-                _ = ipc_clients.orderedRemove(i);
-                continue;
+            switch (tryHandleStreamOpen(allocator, &mgr, &disp, cfd, &bridged_streams, req)) {
+                .promoted => {
+                    _ = ipc_clients.orderedRemove(i);
+                    continue;
+                },
+                .errored => {
+                    i += 1;
+                    continue;
+                },
+                .not_stream_open => {},
             }
 
             const resp = dispatchIpcRequest(allocator, &mgr, &disp, &rt, &event_log, sock_path, userspace, ephemeral, if (vpn_engine != null) &vpn_engine.? else null, req) catch |err|
@@ -956,7 +1024,10 @@ pub fn dispatchIpcRequest(
         const cmd = getStr(obj, "cmd") orelse return error.MissingCmd;
         const cd = getStr(obj, "cd") orelse "";
         const timeout_ms: u32 = blk: {
-            if (obj.get("timeout_ms")) |tv| if (tv == .integer and tv.integer > 0) break :blk @intCast(tv.integer);
+            if (obj.get("timeout_ms")) |tv| if (tv == .integer and tv.integer > 0) {
+                const clamped = @min(@max(tv.integer, 100), 60_000);
+                break :blk @intCast(clamped);
+            };
             break :blk 15_000;
         };
 
@@ -1154,20 +1225,29 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer roster.deinit();
 
     if (parsed.hasFlag("json")) {
-        compat.printStdout(allocator,
-            \\{{"daemon":"stopped","name":"{s}","role":"{s}","node_id":"{s}","did":"{s}","pq_pin":"{s}","crypto":"{s}","overlay_ipv4":"{s}","overlay_ipv6":"{s}","roster_peers":{d}}}
-            \\
-        , .{
-            rt.config.node_name,
-            rt.config.node_role.asStr(),
-            id.node_id_hex,
-            id.did,
-            id.pq_pin_b64,
-            identity_mod.PQ_SUITE_NAME,
-            id.overlayIpv4Str(),
-            id.overlayIpv6Str(),
-            roster.peers.items.len,
-        });
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        var nbuf: [32]u8 = undefined;
+        try out.appendSlice(allocator, "{\"daemon\":\"stopped\",\"name\":");
+        try wire.jsonEscapeAppend(allocator, &out, rt.config.node_name);
+        try out.appendSlice(allocator, ",\"role\":");
+        try wire.jsonEscapeAppend(allocator, &out, rt.config.node_role.asStr());
+        try out.appendSlice(allocator, ",\"node_id\":");
+        try wire.jsonEscapeAppend(allocator, &out, &id.node_id_hex);
+        try out.appendSlice(allocator, ",\"did\":");
+        try wire.jsonEscapeAppend(allocator, &out, id.did);
+        try out.appendSlice(allocator, ",\"pq_pin\":");
+        try wire.jsonEscapeAppend(allocator, &out, id.pq_pin_b64);
+        try out.appendSlice(allocator, ",\"crypto\":");
+        try wire.jsonEscapeAppend(allocator, &out, identity_mod.PQ_SUITE_NAME);
+        try out.appendSlice(allocator, ",\"overlay_ipv4\":");
+        try wire.jsonEscapeAppend(allocator, &out, id.overlayIpv4Str());
+        try out.appendSlice(allocator, ",\"overlay_ipv6\":");
+        try wire.jsonEscapeAppend(allocator, &out, id.overlayIpv6Str());
+        try out.appendSlice(allocator, ",\"roster_peers\":");
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{roster.peers.items.len}));
+        try out.appendSlice(allocator, "}\n");
+        compat.writeStdout(out.items);
         return;
     }
     const role_s = rt.config.node_role.asStr();

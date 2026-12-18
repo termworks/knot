@@ -12,8 +12,11 @@ pub const DropIdentity = struct {
 pub fn dropPrivilegesInChild(target: ?DropIdentity) !void {
     const t = target orelse return;
     if (compat.getUid() != 0) return;
+    const empty_gids: [1]linux.gid_t = .{0};
+    if (linux.errno(linux.setgroups(0, &empty_gids)) != .SUCCESS) return error.SetgroupsFailed;
     if (linux.errno(linux.setgid(t.gid)) != .SUCCESS) return error.SetgidFailed;
     if (linux.errno(linux.setuid(t.uid)) != .SUCCESS) return error.SetuidFailed;
+    if (compat.getUid() == 0) return error.DropPrivilegesFailed;
 }
 
 /// Resolve the user-session socket path when bridging from system daemon mode.

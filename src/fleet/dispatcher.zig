@@ -43,6 +43,10 @@ pub const StreamDispatcher = struct {
         };
     }
 
+    pub const MAX_SSH_STREAMS: usize = 32;
+    pub const MAX_PIPE_STREAMS: usize = 32;
+    pub const MAX_PROXY_STREAMS: usize = 64;
+
     pub fn deinit(self: *StreamDispatcher) void {
         if (self.mgr_ref) |m| {
             m.hook_ctx = null;
@@ -52,6 +56,7 @@ pub const StreamDispatcher = struct {
             m.on_session_closed = null;
             m.on_session_opened = null;
             m.on_peer_joined = null;
+            m.on_roster_changed = null;
             m.on_pump_relays = null;
             m.is_relay_local_port = null;
         }
@@ -77,8 +82,16 @@ pub const StreamDispatcher = struct {
         mgr.on_session_closed = onSessionClosedCallback;
         mgr.on_session_opened = onSessionOpenedCallback;
         mgr.on_peer_joined = onPeerJoinedCallback;
+        mgr.on_roster_changed = onRosterChangedCallback;
         mgr.on_pump_relays = onPumpRelaysCallback;
         mgr.is_relay_local_port = isRelayLocalPortCallback;
+    }
+
+    fn onRosterChangedCallback(ctx: ?*anyopaque) void {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        if (self.vpn_engine) |ve| {
+            if (self.mgr_ref) |m| ve.syncRoutes(m.roster, m.identity.did) catch {};
+        }
     }
 
     fn onPumpRelaysCallback(ctx: ?*anyopaque, mgr: *peer_mgr.PeerManager) void {
@@ -132,8 +145,9 @@ pub const StreamDispatcher = struct {
     fn onDatagramCallback(ctx: ?*anyopaque, session: *qs.PeerSession, kind: wire.DatagramKind, payload: []const u8) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
         if (kind == .vpn) {
-            if (self.vpn_engine) |ve| {
-                if (self.mgr_ref) |m| ve.handleInboundPacket(m, session, payload);
+            if (self.mgr_ref) |m| {
+                if (m.config.node_role == .relay) return;
+                if (self.vpn_engine) |ve| ve.handleInboundPacket(m, session, payload);
             }
         }
     }
@@ -162,14 +176,26 @@ pub const StreamDispatcher = struct {
         }
         switch (kind) {
             .ssh => {
+                if (self.ssh_streams.items.len >= MAX_SSH_STREAMS) {
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                }
                 const s = link.ActiveSshStream.init(self.allocator, session, stream_id) catch return;
                 self.ssh_streams.append(self.allocator, s) catch s.deinit();
             },
             .pipe => {
+                if (self.pipe_streams.items.len >= MAX_PIPE_STREAMS) {
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                }
                 const p = pipe.ActivePipeStream.init(self.allocator, session, stream_id) catch return;
                 self.pipe_streams.append(self.allocator, p) catch p.deinit();
             },
             .proxy => {
+                if (self.proxy_streams.items.len >= MAX_PROXY_STREAMS) {
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                }
                 const px = forward.ActiveProxyStream.init(self.allocator, session, stream_id) catch return;
                 self.proxy_streams.append(self.allocator, px) catch px.deinit();
             },
@@ -178,11 +204,25 @@ pub const StreamDispatcher = struct {
                 if (is_relay_node) {
                     self.relay_service.acceptStream(session, stream_id);
                 } else {
+                    const from_relay = if (self.mgr_ref) |m| blk: {
+                        if (m.roster.findPeerByDid(session.peer_did)) |p| {
+                            if (p.role == .relay and p.isActive(compat.nowSec())) break :blk true;
+                        }
+                        break :blk m.findRelaySession() == session;
+                    } else false;
+                    if (!from_relay) {
+                        session.transport.closeStream(stream_id) catch {};
+                        return;
+                    }
                     self.relay_client.acceptIncomingBridge(session, stream_id);
                 }
             },
             else => {
-                if (self.on_extra_stream) |cb| cb(self.extra_ctx, session, stream_id, kind);
+                if (self.on_extra_stream) |cb| {
+                    cb(self.extra_ctx, session, stream_id, kind);
+                } else {
+                    session.transport.closeStream(stream_id) catch {};
+                }
             },
         }
     }
@@ -321,9 +361,18 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
 
     var roster_srv = try roster_mod.Roster.init(allocator, id_srv.did);
     defer roster_srv.deinit();
+    var att_self = try roster_srv.issue(&id_srv, .{
+        .action = .trust,
+        .subject_did = id_srv.did,
+        .subject_pq_pub = id_srv.pq_pub_bytes,
+        .subject_name = "srv",
+        .role = .admin,
+    });
+    att_self.deinit(allocator);
     var att = try roster_srv.issue(&id_srv, .{
         .action = .trust,
         .subject_did = id_cli.did,
+        .subject_pq_pub = id_cli.pq_pub_bytes,
         .subject_name = "cli",
         .role = .admin,
     });
@@ -498,9 +547,18 @@ test "Slice 3 gate: L4 TCP port forward, expose, SOCKS5 CONNECT, and relay signa
 
     var roster_srv = try roster_mod.Roster.init(allocator, id_srv.did);
     defer roster_srv.deinit();
+    var att_self = try roster_srv.issue(&id_srv, .{
+        .action = .trust,
+        .subject_did = id_srv.did,
+        .subject_pq_pub = id_srv.pq_pub_bytes,
+        .subject_name = "exit-node",
+        .role = .admin,
+    });
+    att_self.deinit(allocator);
     var att = try roster_srv.issue(&id_srv, .{
         .action = .trust,
         .subject_did = id_cli.did,
+        .subject_pq_pub = id_cli.pq_pub_bytes,
         .subject_name = "laptop",
         .role = .admin,
     });
@@ -508,6 +566,11 @@ test "Slice 3 gate: L4 TCP port forward, expose, SOCKS5 CONNECT, and relay signa
 
     var roster_cli = try roster_mod.Roster.init(allocator, id_cli.did);
     defer roster_cli.deinit();
+    const rjson = try roster_srv.toJson(allocator);
+    defer allocator.free(rjson);
+    var mr = try roster_cli.mergeJson(rjson, true);
+    for (mr.revoked_dids.items) |d| allocator.free(d);
+    mr.revoked_dids.deinit(allocator);
     var inv_srv = invite_mod.InviteStore.init(allocator);
     defer inv_srv.deinit();
     var inv_cli = invite_mod.InviteStore.init(allocator);

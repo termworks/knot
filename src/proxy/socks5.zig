@@ -49,9 +49,20 @@ pub fn handshakeServer(allocator: std.mem.Allocator, fd: posix.socket_t) !Socks5
         0x03 => blk: {
             var dlen: [1]u8 = undefined;
             try readBlockingExact(fd, &dlen);
+            if (dlen[0] == 0) {
+                try sendReply(fd, 0x08);
+                return error.InvalidDomain;
+            }
             const dom = try allocator.alloc(u8, dlen[0]);
             errdefer allocator.free(dom);
             try readBlockingExact(fd, dom);
+            for (dom) |c| {
+                const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_';
+                if (!ok) {
+                    try sendReply(fd, 0x08);
+                    return error.InvalidDomain;
+                }
+            }
             break :blk dom;
         },
         else => {
@@ -100,8 +111,14 @@ pub const Socks5Server = struct {
         compat.closeFd(self.listen_fd);
     }
 
+    const MAX_SOCKS_CONNS: usize = 64;
+
     pub fn tick(self: *Socks5Server, mgr: *peer_mgr.PeerManager, sess: *qs.PeerSession) void {
         while (forward.acceptTcpNonblock(self.listen_fd)) |cfd| {
+            if (self.conns.items.len >= MAX_SOCKS_CONNS) {
+                compat.closeFd(cfd);
+                continue;
+            }
             var target = handshakeServer(self.allocator, cfd) catch {
                 compat.closeFd(cfd);
                 continue;
@@ -119,10 +136,14 @@ pub const Socks5Server = struct {
                 continue;
             };
             sendReply(cfd, 0x00) catch {
+                sess.transport.closeStream(sid) catch {};
                 compat.closeFd(cfd);
                 continue;
             };
-            self.conns.append(self.allocator, .{ .tcp_fd = cfd, .stream_id = sid }) catch compat.closeFd(cfd);
+            self.conns.append(self.allocator, .{ .tcp_fd = cfd, .stream_id = sid }) catch {
+                sess.transport.closeStream(sid) catch {};
+                compat.closeFd(cfd);
+            };
         }
 
         var i: usize = 0;

@@ -54,6 +54,7 @@ pub const ToolSpec = struct {
     name: []u8,
     transport: PipeTransport = .fd,
     enabled: bool = true,
+    allow_args: bool = false,
     local_cmd: std.ArrayList([]u8) = .empty,
     remote_cmd: std.ArrayList([]u8) = .empty,
     sandbox: SandboxSpec = .{},

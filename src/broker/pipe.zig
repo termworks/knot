@@ -36,33 +36,52 @@ pub const ActivePipeStream = struct {
 
     pub fn deinit(self: *ActivePipeStream) void {
         self.rx_buf.deinit(self.allocator);
-        if (self.child) |*c| c.closeAll();
+        if (self.child) |*c| c.terminateAndClose();
         self.allocator.destroy(self);
     }
+
+    const MAX_PIPE_HEADER_BYTES: usize = 256 * 1024;
 
     pub fn tick(self: *ActivePipeStream, mgr: *peer_mgr.PeerManager) bool {
         if (self.state == .done) return false;
 
         var tmp: [16384]u8 = undefined;
         var stream_eof = false;
-        while (true) {
+        var rounds: usize = 0;
+        while (rounds < 16) : (rounds += 1) {
             const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
                 if (err == error.StreamClosed) stream_eof = true;
                 break;
             };
             if (n == 0) break;
             if (self.state == .awaiting_header) {
-                self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
+                if (self.rx_buf.items.len + n > MAX_PIPE_HEADER_BYTES + 4) {
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.state = .done;
+                    return false;
+                }
+                self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                    self.state = .done;
+                    return false;
+                };
             } else if (self.state == .streaming) {
                 if (self.child) |*c| {
                     const wr_fd = if (self.transport == .fd) c.pipe_fd else c.stdin_fd;
-                    if (wr_fd >= 0) compat.writeAllFd(wr_fd, tmp[0..n]) catch {};
+                    if (wr_fd >= 0) writePipeWithRetry(wr_fd, tmp[0..n]) catch {
+                        self.state = .done;
+                        break;
+                    };
                 }
             }
         }
 
         if (self.state == .awaiting_header) {
-            if (wire.tryPopFrameFromBuffer(self.allocator, &self.rx_buf, 256 * 1024) catch null) |hdr_json| {
+            const maybe_hdr = wire.tryPopFrameFromBuffer(self.allocator, &self.rx_buf, MAX_PIPE_HEADER_BYTES) catch {
+                self.session.transport.closeStream(self.stream_id) catch {};
+                self.state = .done;
+                return false;
+            };
+            if (maybe_hdr) |hdr_json| {
                 defer self.allocator.free(hdr_json);
                 self.handleHeader(mgr, hdr_json) catch |err| {
                     const emsg = std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
@@ -76,10 +95,13 @@ pub const ActivePipeStream = struct {
                 if (self.rx_buf.items.len > 0) {
                     if (self.child) |*c| {
                         const wr_fd = if (self.transport == .fd) c.pipe_fd else c.stdin_fd;
-                        if (wr_fd >= 0) compat.writeAllFd(wr_fd, self.rx_buf.items) catch {};
+                        if (wr_fd >= 0) writePipeWithRetry(wr_fd, self.rx_buf.items) catch {};
                     }
                     self.rx_buf.clearRetainingCapacity();
                 }
+            } else if (stream_eof) {
+                self.state = .done;
+                return false;
             }
         }
 
@@ -96,9 +118,24 @@ pub const ActivePipeStream = struct {
                 }
             }
             if (self.child) |*c| {
+                // Drain child stderr in stdio mode.
+                if (self.transport == .stdio and c.stderr_fd >= 0) {
+                    var err_r: usize = 0;
+                    while (err_r < 8) : (err_r += 1) {
+                        const erc = linux.read(c.stderr_fd, &tmp, tmp.len);
+                        const ee = linux.errno(erc);
+                        if (ee == .AGAIN or ee == .INTR) break;
+                        if (ee != .SUCCESS or erc == 0) {
+                            compat.closeFd(c.stderr_fd);
+                            c.stderr_fd = -1;
+                            break;
+                        }
+                    }
+                }
                 const rd_fd_ptr = if (self.transport == .fd) &c.pipe_fd else &c.stdout_fd;
                 if (rd_fd_ptr.* >= 0) {
-                    while (true) {
+                    var rd_r: usize = 0;
+                    while (rd_r < 16) : (rd_r += 1) {
                         const rc = linux.read(rd_fd_ptr.*, &tmp, tmp.len);
                         const e = linux.errno(rc);
                         if (e == .AGAIN or e == .INTR) break;
@@ -112,7 +149,8 @@ pub const ActivePipeStream = struct {
                 }
                 if (c.pollExit() != null) {
                     if (rd_fd_ptr.* >= 0) {
-                        while (true) {
+                        var fin_r: usize = 0;
+                        while (fin_r < 64) : (fin_r += 1) {
                             const rc = linux.read(rd_fd_ptr.*, &tmp, tmp.len);
                             if (linux.errno(rc) != .SUCCESS or rc == 0) break;
                             self.session.transport.sendOnStream(self.stream_id, tmp[0..rc]) catch break;
@@ -129,6 +167,25 @@ pub const ActivePipeStream = struct {
         return self.state != .done;
     }
 
+    fn writePipeWithRetry(fd: posix.fd_t, data: []const u8) !void {
+        var off: usize = 0;
+        var retries: usize = 0;
+        while (off < data.len) {
+            const rc = linux.write(fd, data[off..].ptr, data.len - off);
+            const e = linux.errno(rc);
+            if (e == .INTR) continue;
+            if (e == .AGAIN) {
+                if (retries >= 50) return error.WriteFailed;
+                retries += 1;
+                var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+                _ = linux.poll(&fds, 1, 10);
+                continue;
+            }
+            if (e != .SUCCESS or rc == 0) return error.WriteFailed;
+            off += rc;
+        }
+    }
+
     fn handleHeader(self: *ActivePipeStream, mgr: *peer_mgr.PeerManager, raw: []const u8) !void {
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{});
         defer parsed.deinit();
@@ -137,29 +194,30 @@ pub const ActivePipeStream = struct {
 
         const tool_name = getJsonStr(obj, "tool") orelse return error.MissingToolName;
 
-        // Never execute arbitrary commands: only dispatch registered local tools + check ACL.
+        // Only dispatch registered local tools after fail-closed ACL authorization.
         const tool = mgr.config.findTool(tool_name) orelse return error.ToolNotRegistered;
         if (!tool.enabled or tool.remote_cmd.items.len == 0) return error.ToolDisabled;
 
         var cap_buf: [160]u8 = undefined;
         const cap = try std.fmt.bufPrint(&cap_buf, "pipe:{s}", .{tool_name});
-        if (mgr.roster.findPeerByDid(self.session.peer_did)) |peer| {
-            if (!peer.allowsCapability(mgr.config, cap)) return error.AccessDenied;
-        }
+        const peer = mgr.roster.findPeerByDid(self.session.peer_did) orelse return error.AccessDenied;
+        if (!peer.allowsCapability(mgr.config, cap)) return error.AccessDenied;
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.allocator);
         for (tool.remote_cmd.items) |part| try argv.append(self.allocator, part);
-        if (obj.get("args")) |a| if (a == .array) {
-            for (a.array.items) |it| if (it == .string) try argv.append(self.allocator, it.string);
+        if (obj.get("args")) |a| if (a == .array and a.array.items.len > 0) {
+            if (!tool.allow_args) return error.ArgsNotAllowed;
+            if (a.array.items.len > 32) return error.TooManyArgs;
+            for (a.array.items) |it| {
+                if (it != .string) return error.InvalidArg;
+                if (it.string.len > 256 or std.mem.indexOfScalar(u8, it.string, 0) != null) return error.InvalidArg;
+                try argv.append(self.allocator, it.string);
+            }
         };
 
-        var peer_tags_str: []u8 = try self.allocator.dupe(u8, "");
+        const peer_tags_str = try std.mem.join(self.allocator, ",", peer.tags.items);
         defer self.allocator.free(peer_tags_str);
-        if (mgr.roster.findPeerByDid(self.session.peer_did)) |peer| {
-            self.allocator.free(peer_tags_str);
-            peer_tags_str = try std.mem.join(self.allocator, ",", peer.tags.items);
-        }
 
         const env = [_]sandbox_mod.EnvPair{
             .{ .key = "KNOT_PROTO", .val = "knot-pipe/1" },

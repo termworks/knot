@@ -546,7 +546,11 @@ fn runShareGuest(
             },
         }
     } else if (tok.kind == .unix) {
-        const default_path = try std.fmt.allocPrint(allocator, "/tmp/knot-share-{s}.sock", .{tok.id});
+        if (!wire.isStrictHex(tok.id, 8, 64)) return error.InvalidShareToken;
+        var p = try paths_mod.Paths.resolve(allocator, false);
+        defer p.deinit();
+        try p.ensureRuntimeDir();
+        const default_path = try std.fmt.allocPrint(allocator, "{s}/share-{s}.sock", .{ p.runtime_dir, tok.id });
         defer allocator.free(default_path);
         const l = try forward.bindUnixListener(allocator, default_path);
         listen_fd = l.fd;

@@ -85,6 +85,7 @@ pub const ShareToken = struct {
     sig_b64: []u8,
 
     pub fn deinit(self: *ShareToken, allocator: std.mem.Allocator) void {
+        std.crypto.secureZero(u8, &self.secret);
         allocator.free(self.id);
         allocator.free(self.host_did);
         allocator.free(self.host_addr);
@@ -190,15 +191,24 @@ pub const ShareToken = struct {
 
     pub fn fromUri(allocator: std.mem.Allocator, raw_uri: []const u8) !ShareToken {
         const trimmed = std.mem.trim(u8, raw_uri, " \t\r\n'\"");
+        if (trimmed.len > 16 * 1024) return error.InvalidShareUri;
         if (!std.mem.startsWith(u8, trimmed, SHARE_URI_PREFIX)) return error.InvalidShareUri;
         const after_scheme = trimmed[SHARE_URI_PREFIX.len..];
         const slash = std.mem.indexOfScalar(u8, after_scheme, '/') orelse return error.InvalidShareUri;
+        const uri_host = after_scheme[0..slash];
         const b64 = after_scheme[slash + 1 ..];
         const dec_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(b64) catch return error.InvalidShareUri;
+        if (dec_len > 16 * 1024) return error.InvalidShareUri;
         const json = try allocator.alloc(u8, dec_len);
-        defer allocator.free(json);
+        defer {
+            std.crypto.secureZero(u8, json);
+            allocator.free(json);
+        }
         std.base64.url_safe_no_pad.Decoder.decode(json, b64) catch return error.InvalidShareUri;
-        return fromJson(allocator, json);
+        var tok = try fromJson(allocator, json);
+        errdefer tok.deinit(allocator);
+        if (!std.mem.eql(u8, uri_host, tok.host_addr)) return error.InvalidShareUri;
+        return tok;
     }
 
     pub fn fromJson(allocator: std.mem.Allocator, raw: []const u8) !ShareToken {
@@ -210,9 +220,11 @@ pub const ShareToken = struct {
         const v_val = obj.get("v") orelse return error.InvalidShareToken;
         if (v_val != .integer or v_val.integer != 2) return error.InvalidShareToken;
         const id_s = getStr(obj, "id") orelse return error.InvalidShareToken;
+        if (!wire.isStrictHex(id_s, 8, 64)) return error.InvalidShareToken;
         const host_did = getStr(obj, "host_did") orelse return error.InvalidShareToken;
         const pin_b64 = getStr(obj, "pq_pin") orelse return error.InvalidShareToken;
         const addr_s = getStr(obj, "addr") orelse return error.InvalidShareToken;
+        if (!wire.isSafeLabel(addr_s, 128)) return error.InvalidShareToken;
         const kind_s = getStr(obj, "kind") orelse return error.InvalidShareToken;
         const sec_b64 = getStr(obj, "secret") orelse return error.InvalidShareToken;
         const mac_s = getStr(obj, "mac") orelse return error.InvalidShareToken;
@@ -497,6 +509,10 @@ const ShareShellStream = struct {
     }
 
     fn deinit(self: *ShareShellStream) void {
+        if (self.child_pid > 0) {
+            compat.killAndReap(self.child_pid);
+            self.child_pid = -1;
+        }
         self.rx_buf.deinit(self.allocator);
         if (self.stdin_fd >= 0) compat.closeFd(self.stdin_fd);
         if (self.stdout_fd >= 0) compat.closeFd(self.stdout_fd);
@@ -505,21 +521,35 @@ const ShareShellStream = struct {
         self.allocator.destroy(self);
     }
 
+    const MAX_SHELL_RX_BUF: usize = 256 * 1024;
+
     fn tick(self: *ShareShellStream) bool {
         if (self.mode == .done) return false;
 
         var tmp: [8192]u8 = undefined;
         var stream_eof = false;
-        while (true) {
+        var iters: usize = 0;
+        while (iters < 32) : (iters += 1) {
             const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
                 if (err == error.StreamClosed) stream_eof = true;
                 break;
             };
             if (n == 0) break;
+            if (self.rx_buf.items.len + n > MAX_SHELL_RX_BUF) {
+                self.session.transport.closeStream(self.stream_id) catch {};
+                self.mode = .done;
+                return false;
+            }
             self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
         }
 
-        while (attached.tryPopFrame(self.allocator, &self.rx_buf) catch null) |fv| {
+        while (true) {
+            const maybe_frame = attached.tryPopFrame(self.allocator, &self.rx_buf) catch {
+                self.session.transport.closeStream(self.stream_id) catch {};
+                self.mode = .done;
+                return false;
+            };
+            const fv = maybe_frame orelse break;
             var frame = fv;
             defer frame.deinit(self.allocator);
             self.handleFrame(frame) catch |err| {
@@ -692,6 +722,9 @@ const ShareShellStream = struct {
     }
 };
 
+pub const MAX_SHARE_SESSIONS: usize = 32;
+pub const MAX_SHARE_STREAMS: usize = 16;
+
 // Standalone zero-roster PQ QUIC server bound to exactly one capability-scoped target.
 pub const ShareServer = struct {
     allocator: std.mem.Allocator,
@@ -705,6 +738,9 @@ pub const ShareServer = struct {
     sessions_accepted: usize = 0,
     sessions: std.AutoHashMap(u64, *qs.PeerSession),
     reassembler: wire.HandshakeReassembler,
+    handshake_rl: wire.RateLimiter = wire.RateLimiter.init(8, 500),
+    reject_rl: wire.RateLimiter = wire.RateLimiter.init(3, 1000),
+    replay_cache: wire.ReplayCache = .{},
     pipes: std.ArrayList(SharePipeStream) = .empty,
     shells: std.ArrayList(*ShareShellStream) = .empty,
     nc_stream: ?ShareNcStream = null,
@@ -724,6 +760,7 @@ pub const ShareServer = struct {
         errdefer owned_target.deinit(allocator);
 
         var seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
         compat.randomBytes(&seed);
         var id = try identity_mod.NodeIdentity.fromSeed(allocator, seed);
         errdefer id.deinit();
@@ -827,7 +864,13 @@ pub const ShareServer = struct {
                 for (frames.items) |f| self.allocator.free(f);
                 frames.deinit(self.allocator);
             }
-            sess.drainCtrlFrames(&frames) catch {};
+            sess.drainCtrlFrames(&frames) catch |err| {
+                if (err == error.FrameTooLarge) {
+                    sess.transport.sendClose() catch {};
+                    closed_keys.append(self.allocator, entry.key_ptr.*) catch {};
+                    continue;
+                }
+            };
             for (frames.items) |f| self.handleCtrlPingOnly(sess, f);
 
             while (sess.transport.acceptRemoteStream()) |sid| {
@@ -915,7 +958,7 @@ pub const ShareServer = struct {
     fn handleUdpPacket(self: *ShareServer, data: []const u8, src: posix.sockaddr.storage) void {
         const b0 = data[0];
         if (b0 == wire.PACKET_HANDSHAKE_FRAG) {
-            if (self.reassembler.feed(data) catch null) |full| {
+            if (self.reassembler.feed(data, src) catch null) |full| {
                 defer self.allocator.free(full);
                 if (full.len > 0 and full[0] == wire.PACKET_CLIENT_HELLO) {
                     self.handleClientHello(full, src);
@@ -937,33 +980,40 @@ pub const ShareServer = struct {
     }
 
     fn handleClientHello(self: *ShareServer, data: []const u8, src: posix.sockaddr.storage) void {
+        const now_ms = compat.nowMs();
+        if (!self.handshake_rl.allow(src, now_ms)) return;
+        if (!self.replay_cache.checkAndInsert(data, now_ms)) return;
+
+        // Pre-crypto filter: drop wrong mode or unknown share ID before ML-DSA-65 verify.
+        const meta = qs.ClientHello.peekMeta(data) catch return;
+        if (meta.mode != .share) return;
+        if (!std.mem.eql(u8, meta.invite_id, self.token.id)) return;
+        if (self.sessions.count() >= MAX_SHARE_SESSIONS) return;
+
         var ch = qs.ClientHello.decodeAndVerify(self.allocator, data) catch return;
         defer ch.deinit(self.allocator);
 
+        // Verify 256-bit share secret proof before responding.
+        const expected = computeShareProof(
+            self.token.secret,
+            self.token.id,
+            ch.client_did,
+            &ch.client_kem_pub,
+            &ch.client_pq_pub,
+            ch.client_nonce,
+        );
+        if (!std.crypto.timing_safe.eql([32]u8, expected, ch.invite_proof)) return;
+
         var status: qs.HandshakeStatus = .ok;
-        if (ch.mode != .share) {
-            status = .rejected_untrusted;
-        } else if (self.isExpired()) {
+        if (self.isExpired()) {
             status = .rejected_revoked;
         } else if (self.token.once and self.consumed) {
             status = .rejected_invite;
-        } else if (!std.mem.eql(u8, ch.invite_id, self.token.id)) {
-            status = .rejected_invite;
-        } else {
-            const expected = computeShareProof(
-                self.token.secret,
-                self.token.id,
-                ch.client_did,
-                &ch.client_kem_pub,
-                &ch.client_pq_pub,
-                ch.client_nonce,
-            );
-            if (!std.crypto.timing_safe.eql([32]u8, expected, ch.invite_proof)) {
-                status = .rejected_invite;
-            }
         }
+        if (status != .ok and !self.reject_rl.allow(src, now_ms)) return;
 
-        const enc = qs.encapsulateToClient(ch.client_kem_pub) catch return;
+        var enc = qs.encapsulateToClient(ch.client_kem_pub) catch return;
+        defer std.crypto.secureZero(u8, &enc.shared_secret);
         const srv_cid = qs.randomCid();
         var srv_nonce: [16]u8 = undefined;
         compat.randomBytes(&srv_nonce);
@@ -990,7 +1040,8 @@ pub const ShareServer = struct {
         if (self.token.once) self.consumed = true;
         self.sessions_accepted += 1;
 
-        const secrets = qs.deriveSecrets(enc.shared_secret, ch.raw_bytes, sh_raw);
+        var secrets = qs.deriveSecrets(enc.shared_secret, ch.raw_bytes, sh_raw);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
         const sess = qs.PeerSession.init(
             self.allocator,
             self.udp_fd,
@@ -1035,7 +1086,7 @@ pub const ShareServer = struct {
 
         switch (self.target) {
             .tcp => |t| {
-                if (op != OP_DATA) {
+                if (op != OP_DATA or self.pipes.items.len >= MAX_SHARE_STREAMS) {
                     sess.transport.closeStream(sid) catch {};
                     return;
                 }
@@ -1053,7 +1104,7 @@ pub const ShareServer = struct {
                 };
             },
             .unix => |u| {
-                if (op != OP_DATA) {
+                if (op != OP_DATA or self.pipes.items.len >= MAX_SHARE_STREAMS) {
                     sess.transport.closeStream(sid) catch {};
                     return;
                 }
@@ -1089,7 +1140,7 @@ pub const ShareServer = struct {
                 };
             },
             .sh => |sh_cfg| {
-                if (op != OP_SHELL) {
+                if (op != OP_SHELL or self.shells.items.len >= MAX_SHARE_STREAMS) {
                     sess.transport.closeStream(sid) catch {};
                     return;
                 }
@@ -1119,6 +1170,7 @@ pub const ShareClient = struct {
         }
 
         var seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
         compat.randomBytes(&seed);
         var id = try identity_mod.NodeIdentity.fromSeed(allocator, seed);
         errdefer id.deinit();
@@ -1183,7 +1235,7 @@ pub const ShareClient = struct {
                 var owned_full: ?[]u8 = null;
                 defer if (owned_full) |f| allocator.free(f);
                 const sh_bytes: []const u8 = if (buf[0] == wire.PACKET_HANDSHAKE_FRAG) blk: {
-                    owned_full = (reasm.feed(buf[0..pkt.len]) catch null) orelse continue;
+                    owned_full = (reasm.feed(buf[0..pkt.len], pkt.src) catch null) orelse continue;
                     break :blk owned_full.?;
                 } else if (buf[0] == wire.PACKET_SERVER_HELLO) buf[0..pkt.len] else continue;
 
@@ -1203,8 +1255,10 @@ pub const ShareClient = struct {
                     };
                 }
 
-                const shared = try qs.decapsulateFromServer(kp.secret_key, sh.server_kem_ct);
-                const secrets = qs.deriveSecrets(shared, ch_raw, sh.raw_bytes);
+                var shared = try qs.decapsulateFromServer(kp.secret_key, sh.server_kem_ct);
+                defer std.crypto.secureZero(u8, &shared);
+                var secrets = qs.deriveSecrets(shared, ch_raw, sh.raw_bytes);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
                 const sess = try qs.PeerSession.init(
                     allocator,
                     bound.fd,
@@ -1245,8 +1299,9 @@ pub const ShareClient = struct {
                 const pkt = wire.recvfromStorage(self.udp_fd, &buf, true) catch break;
                 if (pkt.len == 0) break;
                 if ((buf[0] & 0xC0) == 0x40 and pkt.len >= 1 + wire.CONN_ID_LEN + 1 + 16) {
-                    self.session.transport.feedPacket(buf[0..pkt.len], pkt.src) catch {};
-                    self.session.last_rx_ms = compat.nowMs();
+                    if (self.session.transport.feedPacket(buf[0..pkt.len], pkt.src)) |_| {
+                        self.session.last_rx_ms = compat.nowMs();
+                    } else |_| {}
                 }
             }
         }

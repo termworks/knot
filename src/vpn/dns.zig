@@ -30,13 +30,15 @@ pub const MagicDnsServer = struct {
     }
 
     pub fn tick(self: *MagicDnsServer, roster: *const roster_mod.Roster) void {
-        if (!wire.pollFdReadable(self.udp_fd, 0)) return;
         var req_buf: [512]u8 = undefined;
-        const pkt = wire.recvfromStorage(self.udp_fd, &req_buf, true) catch return;
-        if (pkt.len < 12) return;
         var resp_buf: [512]u8 = undefined;
-        const resp = buildDnsResponse(self.allocator, req_buf[0..pkt.len], self.domain, roster, &resp_buf) catch return;
-        _ = wire.sendtoStorage(self.udp_fd, resp, pkt.src) catch {};
+        var count: usize = 0;
+        while (count < 16 and wire.pollFdReadable(self.udp_fd, 0)) : (count += 1) {
+            const pkt = wire.recvfromStorage(self.udp_fd, &req_buf, true) catch break;
+            if (pkt.len < 12) continue;
+            const resp = buildDnsResponse(self.allocator, req_buf[0..pkt.len], self.domain, roster, &resp_buf) catch continue;
+            _ = wire.sendtoStorage(self.udp_fd, resp, pkt.src) catch {};
+        }
     }
 };
 
@@ -49,6 +51,12 @@ pub fn buildDnsResponse(
     out: []u8,
 ) ![]u8 {
     if (query.len < 12 or out.len < 512) return error.InvalidQuery;
+    const hdr_flags = std.mem.readInt(u16, query[2..4], .big);
+    // Reject DNS responses (QR=1) and non-standard opcodes.
+    if ((hdr_flags & 0x8000) != 0) return error.InvalidQuery;
+    if ((hdr_flags & 0x7800) != 0) return error.InvalidQuery;
+    const qdcount = std.mem.readInt(u16, query[4..6], .big);
+    if (qdcount != 1) return error.InvalidQuery;
 
     var name_buf: [256]u8 = undefined;
     var pos: usize = 12;
@@ -58,6 +66,7 @@ pub fn buildDnsResponse(
         const label_len = query[pos];
         pos += 1;
         if (label_len == 0) break;
+        if (label_len > 63) return error.InvalidQuery;
         if (pos + label_len > query.len or name_len + label_len + 1 >= name_buf.len) return error.InvalidQuery;
         if (name_len > 0) {
             name_buf[name_len] = '.';
@@ -71,6 +80,8 @@ pub fn buildDnsResponse(
     }
     if (pos + 4 > query.len) return error.InvalidQuery;
     const qtype = std.mem.readInt(u16, query[pos..][0..2], .big);
+    const qclass = std.mem.readInt(u16, query[pos + 2 ..][0..2], .big);
+    if (qclass != QCLASS_IN) return error.InvalidQuery;
     const qend = pos + 4;
     const qname = name_buf[0..name_len];
 
@@ -96,30 +107,37 @@ pub fn buildDnsResponse(
 
     // Header (12 bytes) + Question copy
     @memcpy(out[0..qend], query[0..qend]);
-    const rcode: u16 = if (matched_ips.items.len > 0) 0 else 3; // NOERROR or NXDOMAIN
-    const flags: u16 = 0x8400 | rcode; // QR=1, AA=1
-    std.mem.writeInt(u16, out[2..4], flags, .big);
-    std.mem.writeInt(u16, out[4..6], 1, .big); // QDCOUNT
-    const ancount: u16 = if (qtype == QTYPE_A) @intCast(matched_ips.items.len) else 0;
-    std.mem.writeInt(u16, out[6..8], ancount, .big);
-    std.mem.writeInt(u16, out[8..10], 0, .big);
-    std.mem.writeInt(u16, out[10..12], 0, .big);
 
     var wpos: usize = qend;
+    var written: u16 = 0;
+    var truncated = false;
     if (qtype == QTYPE_A) {
         for (matched_ips.items) |ip4| {
-            if (wpos + 16 > out.len) break;
+            if (wpos + 16 > out.len) {
+                truncated = true;
+                break;
+            }
             // Pointer to QNAME at offset 12 (0xC00C).
             out[wpos] = 0xC0;
             out[wpos + 1] = 0x0C;
             std.mem.writeInt(u16, out[wpos + 2 ..][0..2], QTYPE_A, .big);
             std.mem.writeInt(u16, out[wpos + 4 ..][0..2], QCLASS_IN, .big);
-            std.mem.writeInt(u32, out[wpos + 6 ..][0..4], 30, .big); // TTL 30s
-            std.mem.writeInt(u16, out[wpos + 10 ..][0..2], 4, .big); // RDLENGTH 4
+            std.mem.writeInt(u32, out[wpos + 6 ..][0..4], 30, .big);
+            std.mem.writeInt(u16, out[wpos + 10 ..][0..2], 4, .big);
             @memcpy(out[wpos + 12 ..][0..4], &ip4);
             wpos += 16;
+            written += 1;
         }
     }
+
+    const rcode: u16 = if (matched_ips.items.len > 0) 0 else 3;
+    const tc_bit: u16 = if (truncated) 0x0200 else 0;
+    const flags: u16 = 0x8400 | tc_bit | rcode;
+    std.mem.writeInt(u16, out[2..4], flags, .big);
+    std.mem.writeInt(u16, out[4..6], 1, .big);
+    std.mem.writeInt(u16, out[6..8], written, .big);
+    std.mem.writeInt(u16, out[8..10], 0, .big);
+    std.mem.writeInt(u16, out[10..12], 0, .big);
     return out[0..wpos];
 }
 

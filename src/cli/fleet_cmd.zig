@@ -563,9 +563,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const remote_path = src[colon + 1 ..];
         const start = compat.nowMs();
         if (recursive) {
-            const list_cmd = try std.fmt.allocPrint(allocator, "cd '{s}' && find . -type f | sed 's|^\\./||'", .{remote_path});
-            defer allocator.free(list_cmd);
-            if (tryDaemonExec(allocator, sock, peer_q, "", list_cmd, timeout_ms)) |list_val| {
+            if (tryDaemonExec(allocator, sock, peer_q, remote_path, "find . -type f | sed 's|^\\./||'", timeout_ms)) |list_val| {
                 var list_res = list_val;
                 defer list_res.deinit(allocator);
                 if (list_res.exit_code != 0) return error.RemoteCpFailed;
@@ -573,8 +571,9 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 var file_count: usize = 0;
                 var it = std.mem.splitScalar(u8, list_res.stdout, '\n');
                 while (it.next()) |raw_rel| {
+                    if (file_count >= 4096) return error.TooManyFiles;
                     const rel = std.mem.trim(u8, raw_rel, " \t\r");
-                    if (rel.len == 0 or std.mem.indexOf(u8, rel, "..") != null) continue;
+                    if (!isSafeRelativePath(rel)) continue;
                     const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
                     defer allocator.free(rpath);
                     const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, rel });
@@ -801,4 +800,15 @@ pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void
         try row_slices.append(allocator, &row_buf[i]);
     }
     ui.printTable(allocator, &.{ "NODE", "ARCH", "KERNEL", "CPU", "RAM", "UPTIME", "PATH" }, row_slices.items);
+}
+
+fn isSafeRelativePath(rel: []const u8) bool {
+    if (rel.len == 0 or rel.len > 1024) return false;
+    if (rel[0] == '/' or rel[0] == '\\') return false;
+    if (std.mem.indexOfScalar(u8, rel, 0) != null) return false;
+    var segs = std.mem.splitScalar(u8, rel, '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
 }

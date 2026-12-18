@@ -407,6 +407,29 @@ fn reportCliError(allocator: std.mem.Allocator, cmd: []const u8, err: anyerror) 
     }
 }
 
+fn auditFilePerms(allocator: std.mem.Allocator, st: ui.Style, label: []const u8, path: []const u8, expect_dir: bool, warnings: *usize) void {
+    const info = compat.lstatPath(path) orelse return;
+    if (info.isLink()) {
+        warnings.* += 1;
+        compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}symlink detected ({s}){s}\n", .{
+            st.warn(), st.reset(), label, st.warn(), path, st.reset(),
+        });
+        return;
+    }
+    const perm = info.perm();
+    if (expect_dir and (perm & 0o077) != 0) {
+        warnings.* += 1;
+        compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}mode {o:0>4} too open (expect 0700): {s}{s}\n", .{
+            st.warn(), st.reset(), label, st.warn(), perm, path, st.reset(),
+        });
+    } else if (!expect_dir and (perm & 0o077) != 0) {
+        warnings.* += 1;
+        compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}mode {o:0>4} too open (expect 0600): {s}{s}\n", .{
+            st.warn(), st.reset(), label, st.warn(), perm, path, st.reset(),
+        });
+    }
+}
+
 fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var parsed = try cli.parse(allocator, args, &.{"config"});
     defer parsed.deinit();
@@ -420,14 +443,28 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         "knot n doctor",
         if (is_system) "system" else "userspace",
         if (is_system) .warn else .info,
-        "node diagnostics",
+        "node & security diagnostics",
     );
     ui.printRule(allocator, 68);
 
     const st = ui.Style.init();
     var warnings: usize = 0;
 
-    if (identity.NodeIdentity.loadOrCreate(allocator, &p)) |id_val| {
+    if (compat.getUid() == 0) {
+        warnings += 1;
+        compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}running as root (prefer dedicated `knot` user or --userspace){s}\n", .{
+            st.warn(), st.reset(), "privilege", st.warn(), st.reset(),
+        });
+    }
+
+    const key_path = try p.nodeKeyFile();
+    defer allocator.free(key_path);
+    const has_key = compat.fileExists(key_path);
+    if (!has_key) {
+        compat.printStdout(allocator, "  {s}●{s} {s:<12} {s}not initialized yet{s}  {s}(created on first `knot n run`){s}\n", .{
+            st.info(), st.reset(), "identity", st.info(), st.reset(), st.mute(), st.reset(),
+        });
+    } else if (identity.NodeIdentity.loadOrCreate(allocator, &p)) |id_val| {
         var id = id_val;
         defer id.deinit();
         var did_buf: [40]u8 = undefined;
@@ -437,20 +474,40 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{s}{s}\n", .{
             st.ok(), st.reset(), "pq crypto", st.ok(), identity.PQ_SUITE_NAME, st.reset(),
         });
+        auditFilePerms(allocator, st, "key perms", key_path, false, &warnings);
 
         const rp = try p.rosterLockFile();
         defer allocator.free(rp);
+        auditFilePerms(allocator, st, "roster perm", rp, false, &warnings);
         if (roster.Roster.loadOrInit(allocator, rp, id.did)) |r_val| {
             var r = r_val;
             defer r.deinit();
-            var trusted: usize = 0;
+            const now_sec = compat.nowSec();
+            var active: usize = 0;
+            var expired: usize = 0;
             var revoked: usize = 0;
+            var admins: usize = 0;
+            var unpinned: usize = 0;
             for (r.peers.items) |peer| {
-                if (peer.status == .trusted) trusted += 1 else revoked += 1;
+                if (peer.status == .revoked) {
+                    revoked += 1;
+                } else if (peer.isExpired(now_sec)) {
+                    expired += 1;
+                } else {
+                    active += 1;
+                    if (peer.role == .admin) admins += 1;
+                    if (peer.pq_pub == null) unpinned += 1;
+                }
             }
-            compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{d} trusted{s}, {s}{d} revoked{s}\n", .{
-                st.ok(), st.reset(), "roster", st.ok(), trusted, st.reset(), st.mute(), revoked, st.reset(),
+            compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{d} active{s} ({d} admin), {s}{d} expired{s}, {s}{d} revoked{s}\n", .{
+                st.ok(), st.reset(), "roster", st.ok(), active, st.reset(), admins, st.warn(), expired, st.reset(), st.mute(), revoked, st.reset(),
             });
+            if (unpinned > 0) {
+                warnings += 1;
+                compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}{d} active peer(s) missing ML-DSA-65 pin (will fail closed){s}\n", .{
+                    st.warn(), st.reset(), "pq pinning", st.warn(), unpinned, st.reset(),
+                });
+            }
         } else |err| {
             warnings += 1;
             compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}unreadable ({s}){s}\n", .{
@@ -462,6 +519,22 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         compat.printStdout(allocator, "  {s}✗{s} {s:<12} {s}failed ({s}){s}\n", .{
             st.bad(), st.reset(), "identity", st.bad(), @errorName(err), st.reset(),
         });
+    }
+
+    const inv_path = try std.fmt.allocPrint(allocator, "{s}/invites.json", .{p.state_dir});
+    defer allocator.free(inv_path);
+    if (compat.fileExists(inv_path)) {
+        auditFilePerms(allocator, st, "invite perm", inv_path, false, &warnings);
+        if (invite.InviteStore.load(allocator, inv_path)) |iv_val| {
+            var iv = iv_val;
+            defer iv.deinit();
+            iv.pruneExpired();
+            if (iv.tokens.items.len > 0) {
+                compat.printStdout(allocator, "  {s}●{s} {s:<12} {s}{d} active unredeemed invite(s){s}\n", .{
+                    st.info(), st.reset(), "invites", st.info(), iv.tokens.items.len, st.reset(),
+                });
+            }
+        } else |_| {}
     }
 
     const cfg_path = try p.userConfigFile();
@@ -480,10 +553,39 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 st.info(), st.reset(), "config", st.info(), st.reset(), st.mute(), st.reset(),
             });
         }
+        if (rt.config.auto_trust) {
+            warnings += 1;
+            compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}knot.auto_trust = true (DISABLE on internet-exposed hosts!){s}\n", .{
+                st.bad(), st.reset(), "auto_trust", st.bad(), st.reset(),
+            });
+        }
+        if (rt.config.acls.items.len == 0 and rt.config.node_role != .relay) {
+            warnings += 1;
+            compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}no knot.acl rules configured (trusted peers allowed by default){s}\n", .{
+                st.warn(), st.reset(), "acl policy", st.warn(), st.reset(),
+            });
+        }
+        if (rt.config.node_role == .relay and (rt.config.vpn.enable or rt.config.vpn.dns_enable or rt.config.vpn.exit_node)) {
+            warnings += 1;
+            compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}relay has vpn/dns/exit_node enabled in config (forced off at runtime){s}\n", .{
+                st.warn(), st.reset(), "relay vpn", st.warn(), st.reset(),
+            });
+        }
     } else |err| {
         warnings += 1;
         compat.printStdout(allocator, "  {s}✗{s} {s:<12} {s}error loading Lua config ({s}){s}\n", .{
             st.bad(), st.reset(), "config", st.bad(), @errorName(err), st.reset(),
+        });
+    }
+
+    if (sandbox.landlockAvailable()) {
+        compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}Landlock LSM active (fail-closed pipe sandbox){s}\n", .{
+            st.ok(), st.reset(), "landlock", st.ok(), st.reset(),
+        });
+    } else {
+        warnings += 1;
+        compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}Landlock LSM unavailable on this kernel{s}\n", .{
+            st.warn(), st.reset(), "landlock", st.warn(), st.reset(),
         });
     }
 
@@ -494,6 +596,7 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}running{s}  {s}({s}){s}\n", .{
             st.ok(), st.reset(), "daemon", st.ok(), st.reset(), st.mute(), sock, st.reset(),
         });
+        auditFilePerms(allocator, st, "sock perms", sock, false, &warnings);
     } else |_| {
         warnings += 1;
         compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}stopped{s}  {s}(start with `knot n run --userspace`){s}\n", .{
@@ -511,13 +614,21 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
         });
     }
 
+    auditFilePerms(allocator, st, "state perms", p.state_dir, true, &warnings);
+    auditFilePerms(allocator, st, "run perms", p.runtime_dir, true, &warnings);
+    if (std.mem.startsWith(u8, p.runtime_dir, "/tmp/")) {
+        warnings += 1;
+        compat.printStdout(allocator, "  {s}!{s} {s:<12} {s}runtime_dir in /tmp (set XDG_RUNTIME_DIR){s}\n", .{
+            st.warn(), st.reset(), "runtime dir", st.warn(), st.reset(),
+        });
+    }
     compat.printStdout(allocator, "  {s}✓{s} {s:<12} {s}{s}{s}\n", .{
         st.ok(), st.reset(), "state dir", st.mute(), p.state_dir, st.reset(),
     });
 
     compat.writeStdout("\n");
     if (warnings == 0) {
-        ui.printOk(allocator, "all checks passed — knot is ready", .{});
+        ui.printOk(allocator, "all checks passed — knot is hardened and ready", .{});
     } else {
         ui.printHint(allocator, "{d} item(s) need attention — see notes above", .{warnings});
     }

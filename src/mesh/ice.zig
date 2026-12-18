@@ -94,6 +94,10 @@ pub const PunchResult = struct {
 };
 
 // Manages libdice STUN self-discovery, local/reflexive candidate gathering, and simultaneous UDP hole-punching.
+pub const MAX_ICE_CANDIDATES: usize = 16;
+pub const MAX_ICE_CHECKS: usize = 32;
+pub const MAX_PUNCH_ATTEMPTS: usize = 32;
+
 pub const IceManager = struct {
     allocator: std.mem.Allocator,
     local_ufrag: [8]u8,
@@ -108,6 +112,7 @@ pub const IceManager = struct {
     pending_stun: std.ArrayList(PendingStunProbe) = .empty,
     punches: std.ArrayList(*PunchAttempt) = .empty,
     extra_host_ip: ?[4]u8 = null,
+    stun_rl: wire.RateLimiter = wire.RateLimiter.init(12, 200),
 
     pub fn init(allocator: std.mem.Allocator, local_port: u16) !IceManager {
         var raw_ufrag: [4]u8 = undefined;
@@ -276,9 +281,14 @@ pub const IceManager = struct {
             }
         }.lessThan);
 
+        const allow_loopback = if (self.srflx_ip) |ip| ip[0] == 127 else true;
         for (sorted) |cand| {
+            if (p.checks.items.len >= MAX_ICE_CANDIDATES) break;
             switch (cand.address) {
                 .ipv4 => |v4| {
+                    if (v4.port == 0) continue;
+                    if (v4.ip[0] == 0 or (v4.ip[0] == 169 and v4.ip[1] == 254) or v4.ip[0] >= 224) continue;
+                    if (v4.ip[0] == 127 and !allow_loopback) continue;
                     const addr_str = try std.fmt.allocPrint(self.allocator, "{d}.{d}.{d}.{d}:{d}", .{
                         v4.ip[0], v4.ip[1], v4.ip[2], v4.ip[3], v4.port,
                     });
@@ -303,6 +313,11 @@ pub const IceManager = struct {
             }
         }
         if (p.checks.items.len == 0) return error.NoIceCandidates;
+        if (self.punches.items.len >= MAX_PUNCH_ATTEMPTS) {
+            const oldest = self.punches.orderedRemove(0);
+            oldest.deinit(self.allocator);
+            self.allocator.destroy(oldest);
+        }
         try self.punches.append(self.allocator, p);
     }
 
@@ -324,20 +339,19 @@ pub const IceManager = struct {
     }
 
     fn handleBindingRequest(self: *IceManager, udp_fd: posix.socket_t, view: libdice.StunMessageView, src: posix.sockaddr.storage) void {
+        if (!self.stun_rl.allow(src, compat.nowMs())) return;
         const mapped = storageToStunAddr(src) orelse return;
         const ice_info = libdice.stun_ice_parse_connectivity_check_request(view, null) catch null;
 
-        // If the request carries ICE USERNAME matching our local ufrag, treat as RFC 8445 connectivity check.
         if (ice_info) |info| {
             if (info.username) |uname| {
                 const colon = std.mem.indexOfScalar(u8, uname, ':');
                 const target_ufrag = if (colon) |c| uname[0..c] else uname;
                 if (std.mem.eql(u8, target_ufrag, &self.local_ufrag)) {
-                    // Verify integrity with our local_pwd when present.
-                    if (info.has_message_integrity) {
-                        const verified = libdice.stun_verify_embedded_message_integrity(view, &self.local_pwd) catch false;
-                        if (!verified) return;
-                    }
+                    // Require valid MESSAGE-INTEGRITY on ICE connectivity checks.
+                    if (!info.has_message_integrity) return;
+                    const verified = libdice.stun_verify_embedded_message_integrity(view, &self.local_pwd) catch false;
+                    if (!verified) return;
                     var resp_buf: [256]u8 = undefined;
                     const resp = libdice.stun_ice_build_connectivity_check_success_response(&resp_buf, view.header.transaction_id, .{
                         .xor_mapped_address = mapped,
@@ -347,7 +361,6 @@ pub const IceManager = struct {
                     }) catch return;
                     _ = wire.sendtoStorage(udp_fd, resp, src) catch {};
 
-                    // RFC 8445 triggered check: immediately punch back to the observed src (handles prflx ports!).
                     if (colon) |c| {
                         const remote_ufrag = uname[c + 1 ..];
                         self.triggerReverseCheck(udp_fd, remote_ufrag, src);
@@ -357,7 +370,7 @@ pub const IceManager = struct {
             }
         }
 
-        // Standard RFC 5389 STUN Binding Response (used when acting as a STUN/relay server like gate).
+        // Standard RFC 5389 STUN Binding Response (used when acting as a STUN/relay server).
         var resp_buf: [256]u8 = undefined;
         const resp = libdice.stun_build_binding_success_response(&resp_buf, view.header.transaction_id, .{
             .xor_mapped_address = mapped,
@@ -385,6 +398,10 @@ pub const IceManager = struct {
                 self.allocator.free(src_str);
                 self.sendIceCheck(udp_fd, p, &p.checks.items[fi], now);
             } else {
+                if (p.checks.items.len >= MAX_ICE_CHECKS) {
+                    self.allocator.free(src_str);
+                    return;
+                }
                 var tx_id: libdice.StunTransactionId = undefined;
                 compat.randomBytes(&tx_id);
                 p.checks.append(self.allocator, .{

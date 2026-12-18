@@ -95,6 +95,8 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     const invites_path = try std.fmt.allocPrint(allocator, "{s}/invites.json", .{p.state_dir});
     defer allocator.free(invites_path);
+    const inv_lock = compat.FileLock.acquire(allocator, invites_path);
+    defer if (inv_lock) |l| l.release();
     var store = try invite_mod.InviteStore.load(allocator, invites_path);
     defer store.deinit();
     try store.add(try tok.clone(allocator));
@@ -469,6 +471,8 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
     defer id.deinit();
     const rp = try p.rosterLockFile();
     defer allocator.free(rp);
+    const roster_lock = compat.FileLock.acquire(allocator, rp);
+    defer if (roster_lock) |l| l.release();
     var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
     defer roster.deinit();
 
@@ -587,6 +591,8 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer id.deinit();
     const rp = try p.rosterLockFile();
     defer allocator.free(rp);
+    const roster_lock = compat.FileLock.acquire(allocator, rp);
+    defer if (roster_lock) |l| l.release();
     var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
     defer roster.deinit();
 
@@ -903,6 +909,8 @@ fn runCheckOrPing(allocator: std.mem.Allocator, args: []const []const u8, is_pin
     defer id.deinit();
     const rp = try p.rosterLockFile();
     defer allocator.free(rp);
+    const roster_lock = compat.FileLock.acquire(allocator, rp);
+    defer if (roster_lock) |l| l.release();
     var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
     defer roster.deinit();
     var invites = invite_mod.InviteStore.init(allocator);
@@ -1028,6 +1036,8 @@ fn showPeerDetail(allocator: std.mem.Allocator, query: []const u8, is_system: bo
     defer id.deinit();
     const rp = try p.rosterLockFile();
     defer allocator.free(rp);
+    const roster_lock = compat.FileLock.acquire(allocator, rp);
+    defer if (roster_lock) |l| l.release();
     var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
     defer roster.deinit();
     const peer = roster.findPeer(query) orelse {

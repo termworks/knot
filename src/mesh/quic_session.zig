@@ -81,8 +81,43 @@ pub const ClientHello = struct {
         return buf.toOwnedSlice(allocator);
     }
 
+    pub const PeekMeta = struct {
+        mode: HandshakeMode,
+        did: []const u8,
+        name: []const u8,
+        invite_id: []const u8,
+    };
+
+    pub fn peekMeta(data: []const u8) !PeekMeta {
+        if (data.len < 4 + 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16 + 6 + 32 + HYBRID_SIG_LEN) return error.InvalidHandshake;
+        if (data.len > 16 * 1024) return error.InvalidHandshake;
+        if (data[0] != wire.PACKET_CLIENT_HELLO) return error.InvalidHandshake;
+        if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
+
+        const body = data[0 .. data.len - HYBRID_SIG_LEN];
+        var pos: usize = 4;
+        const mode = std.enums.fromInt(HandshakeMode, body[pos]) orelse return error.InvalidHandshake;
+        pos += 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16;
+
+        const did_slice = try readLenBytes(body, &pos);
+        const name_slice = try readLenBytes(body, &pos);
+        const invite_slice = try readLenBytes(body, &pos);
+        if (pos + 32 != body.len) return error.InvalidHandshake;
+        if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
+        if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
+        if (invite_slice.len > 64) return error.InvalidHandshake;
+
+        return .{
+            .mode = mode,
+            .did = did_slice,
+            .name = name_slice,
+            .invite_id = invite_slice,
+        };
+    }
+
     pub fn decodeAndVerify(allocator: std.mem.Allocator, data: []const u8) !ClientHello {
         if (data.len < 4 + 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16 + 6 + 32 + HYBRID_SIG_LEN) return error.InvalidHandshake;
+        if (data.len > 16 * 1024) return error.InvalidHandshake;
         if (data[0] != wire.PACKET_CLIENT_HELLO) return error.InvalidHandshake;
         if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
 
@@ -107,6 +142,9 @@ pub const ClientHello = struct {
         const name_slice = try readLenBytes(body, &pos);
         const invite_slice = try readLenBytes(body, &pos);
         if (pos + 32 != body.len) return error.InvalidHandshake;
+        if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
+        if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
+        if (invite_slice.len > 64) return error.InvalidHandshake;
         const invite_proof: [32]u8 = body[pos..][0..32].*;
 
         if (!identity_mod.verifyHybridSignature(allocator, did_slice, client_pq_pub, body, ed_sig, pq_sig)) {
@@ -212,6 +250,8 @@ pub const ServerHello = struct {
         const did_slice = try readLenBytes(body, &pos);
         const name_slice = try readLenBytes(body, &pos);
         if (pos != body.len) return error.InvalidHandshake;
+        if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
+        if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
 
         var sig_input: std.ArrayList(u8) = .empty;
         defer sig_input.deinit(allocator);
@@ -256,7 +296,8 @@ pub fn deriveSecrets(
     var transcript_hash: [32]u8 = undefined;
     hasher.final(&transcript_hash);
 
-    const prk = HkdfSha3.extract(&transcript_hash, &kem_shared);
+    var prk = HkdfSha3.extract(&transcript_hash, &kem_shared);
+    defer std.crypto.secureZero(u8, &prk);
     var client_secret: [32]u8 = undefined;
     var server_secret: [32]u8 = undefined;
     HkdfSha3.expand(&client_secret, "knot/2 pq client", prk);
@@ -269,6 +310,7 @@ pub fn deriveSecrets(
 
 pub fn generateKemKeyPair() !HybridKem.KeyPair {
     var seed: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
     compat.randomBytes(&seed);
     return HybridKem.KeyPair.generateDeterministic(seed);
 }
@@ -276,6 +318,7 @@ pub fn generateKemKeyPair() !HybridKem.KeyPair {
 pub fn encapsulateToClient(client_kem_pub: [KEM_PUB_LEN]u8) !HybridKem.EncapsulatedSecret {
     const pk = HybridKem.PublicKey.fromBytes(&client_kem_pub);
     var seed: [HybridKem.encaps_seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
     compat.randomBytes(&seed);
     return pk.encapsDeterministic(&seed);
 }
@@ -368,14 +411,21 @@ pub const PeerSession = struct {
         try wire.writeFrameQuic(&self.transport, 0, payload);
     }
 
+    pub const MAX_CTRL_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
     pub fn drainCtrlFrames(self: *PeerSession, out: *std.ArrayList([]u8)) !void {
         var tmp: [4096]u8 = undefined;
-        while (true) {
+        var iters: usize = 0;
+        while (iters < 64) : (iters += 1) {
             const n = self.transport.receiveFromStream(0, &tmp) catch break;
             if (n == 0) break;
+            if (self.ctrl_rx_buf.items.len + n > MAX_CTRL_FRAME_BYTES + 4) {
+                self.ctrl_rx_buf.clearRetainingCapacity();
+                return error.FrameTooLarge;
+            }
             try self.ctrl_rx_buf.appendSlice(self.allocator, tmp[0..n]);
         }
-        while (try wire.tryPopFrameFromBuffer(self.allocator, &self.ctrl_rx_buf, 4 * 1024 * 1024)) |frame| {
+        while (try wire.tryPopFrameFromBuffer(self.allocator, &self.ctrl_rx_buf, MAX_CTRL_FRAME_BYTES)) |frame| {
             try out.append(self.allocator, frame);
         }
     }

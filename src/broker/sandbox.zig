@@ -39,19 +39,31 @@ pub const ChildProcess = struct {
         }
     }
 
+    pub fn terminateAndClose(self: *ChildProcess) void {
+        if (self.pid > 0) {
+            compat.killAndReap(self.pid);
+            self.pid = -1;
+        }
+        self.closeAll();
+    }
+
     pub fn pollExit(self: *ChildProcess) ?u8 {
+        if (self.pid <= 0) return 0;
         var status: i32 = 0;
         const rc = linux.waitpid(self.pid, &status, linux.W.NOHANG);
         if (linux.errno(rc) != .SUCCESS or rc == 0) return null;
+        self.pid = -1;
         return decodeWaitStatus(@bitCast(status));
     }
 
     pub fn waitExit(self: *ChildProcess) u8 {
+        if (self.pid <= 0) return 0;
         var status: i32 = 0;
         while (true) {
             const rc = linux.waitpid(self.pid, &status, 0);
             if (linux.errno(rc) == .INTR) continue;
             if (linux.errno(rc) != .SUCCESS) return 1;
+            self.pid = -1;
             return decodeWaitStatus(@bitCast(status));
         }
     }
@@ -68,13 +80,14 @@ pub fn landlockAvailable() bool {
     return libvoid.landlock.probeAbi() != null;
 }
 
-/// Apply libvoid Landlock LSM rules inside a forked child process prior to exec.
+/// Apply libvoid Landlock LSM rules inside a forked child process prior to exec (fail-closed).
 pub fn applyLandlockInChild(allocator: std.mem.Allocator, spec: *const config_mod.SandboxSpec) void {
     if (!spec.landlock) return;
-    if (libvoid.landlock.probeAbi() == null) return;
+    if (libvoid.landlock.probeAbi() == null) linux.exit_group(126);
 
-    // Landlock requires PR_SET_NO_NEW_PRIVS = 1.
-    _ = linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+    if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) {
+        linux.exit_group(126);
+    }
 
     var rules: std.ArrayList(libvoid.LandlockFsRule) = .empty;
     defer rules.deinit(allocator);
@@ -85,32 +98,33 @@ pub fn applyLandlockInChild(allocator: std.mem.Allocator, spec: *const config_mo
     }
 
     // Standard dynamic loader / system runtime read-only paths so binaries can execute.
-    const default_ro = [_][]const u8{ "/lib", "/lib64", "/usr", "/bin", "/nix/store", "/run/current-system", "/etc/profiles", "/etc/ld.so.cache", "/proc/self", "/dev" };
+    const default_ro = [_][]const u8{ "/lib", "/lib64", "/usr", "/bin", "/nix/store", "/run/current-system", "/etc/profiles", "/etc/ld.so.cache", "/dev" };
     for (default_ro) |p| {
-        rules.append(allocator, .{ .path = p, .access = .read, .try_ = true }) catch {};
+        rules.append(allocator, .{ .path = p, .access = .read, .try_ = true }) catch linux.exit_group(126);
     }
     const default_rw = [_][]const u8{ "/dev/null", "/dev/urandom", "/dev/zero", "/dev/ptmx", "/dev/pts" };
     for (default_rw) |p| {
-        rules.append(allocator, .{ .path = p, .access = .read_write, .try_ = true }) catch {};
+        rules.append(allocator, .{ .path = p, .access = .read_write, .try_ = true }) catch linux.exit_group(126);
     }
 
     for (spec.read.items) |raw_p| {
         const exp = expandEnvAndTilde(allocator, raw_p) catch continue;
         owned_paths.append(allocator, exp) catch {
             allocator.free(exp);
-            continue;
+            linux.exit_group(126);
         };
-        rules.append(allocator, .{ .path = exp, .access = .read, .try_ = true }) catch {};
+        rules.append(allocator, .{ .path = exp, .access = .read, .try_ = true }) catch linux.exit_group(126);
     }
     const home = compat.getHome();
     if (home.len > 0) {
         if (std.fmt.allocPrint(allocator, "{s}/.local/bin", .{home})) |local_bin| {
             if (owned_paths.append(allocator, local_bin)) {
-                rules.append(allocator, .{ .path = local_bin, .access = .read, .try_ = true }) catch {};
+                rules.append(allocator, .{ .path = local_bin, .access = .read, .try_ = true }) catch linux.exit_group(126);
             } else |_| {
                 allocator.free(local_bin);
+                linux.exit_group(126);
             }
-        } else |_| {}
+        } else |_| linux.exit_group(126);
     }
     for (spec.read_write.items) |raw_p| {
         const exp = expandEnvAndTilde(allocator, raw_p) catch continue;
@@ -119,16 +133,16 @@ pub fn applyLandlockInChild(allocator: std.mem.Allocator, spec: *const config_mo
         }
         owned_paths.append(allocator, exp) catch {
             allocator.free(exp);
-            continue;
+            linux.exit_group(126);
         };
-        rules.append(allocator, .{ .path = exp, .access = .read_write, .try_ = true }) catch {};
+        rules.append(allocator, .{ .path = exp, .access = .read_write, .try_ = true }) catch linux.exit_group(126);
     }
 
     const opts = libvoid.LandlockOptions{
         .enabled = true,
         .fs_rules = rules.items,
     };
-    libvoid.landlock.apply(opts) catch {};
+    libvoid.landlock.apply(opts) catch linux.exit_group(126);
 }
 
 pub fn spawnPiped(
@@ -163,15 +177,20 @@ pub fn spawnPiped(
     const pid: posix.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
-        _ = linux.dup2(in_pipe[0], 0);
-        _ = linux.dup2(out_pipe[1], 1);
-        _ = linux.dup2(err_pipe[1], 2);
-        compat.closeFd(in_pipe[0]);
-        compat.closeFd(in_pipe[1]);
-        compat.closeFd(out_pipe[0]);
-        compat.closeFd(out_pipe[1]);
-        compat.closeFd(err_pipe[0]);
-        compat.closeFd(err_pipe[1]);
+        if (in_pipe[0] != 0) _ = linux.dup2(in_pipe[0], 0);
+        if (out_pipe[1] != 1) _ = linux.dup2(out_pipe[1], 1);
+        if (err_pipe[1] != 2) _ = linux.dup2(err_pipe[1], 2);
+        _ = linux.fcntl(0, posix.F.SETFD, @as(usize, 0));
+        _ = linux.fcntl(1, posix.F.SETFD, @as(usize, 0));
+        _ = linux.fcntl(2, posix.F.SETFD, @as(usize, 0));
+        if (in_pipe[0] > 2) compat.closeFd(in_pipe[0]);
+        if (in_pipe[1] > 2) compat.closeFd(in_pipe[1]);
+        if (out_pipe[0] > 2) compat.closeFd(out_pipe[0]);
+        if (out_pipe[1] > 2) compat.closeFd(out_pipe[1]);
+        if (err_pipe[0] > 2) compat.closeFd(err_pipe[0]);
+        if (err_pipe[1] > 2) compat.closeFd(err_pipe[1]);
+        var fd_i: i32 = 3;
+        while (fd_i < 128) : (fd_i += 1) compat.closeFd(fd_i);
 
         for (extra_env) |kv| {
             const kz = allocator.dupeSentinel(u8, kv.key, 0) catch continue;
@@ -195,6 +214,7 @@ pub fn spawnPiped(
     compat.closeFd(in_pipe[0]);
     compat.closeFd(out_pipe[1]);
     compat.closeFd(err_pipe[1]);
+    setNonBlock(in_pipe[1]);
     setNonBlock(out_pipe[0]);
     setNonBlock(err_pipe[0]);
 
@@ -218,7 +238,7 @@ pub fn spawnSocketPair(
     if (argv.len == 0) return error.EmptyCommand;
 
     var sp: [2]i32 = undefined;
-    const sp_rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &sp);
+    const sp_rc = linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0, &sp);
     if (linux.errno(sp_rc) != .SUCCESS) return error.SocketPairFailed;
     errdefer {
         compat.closeFd(sp[0]);
@@ -239,14 +259,17 @@ pub fn spawnSocketPair(
         _ = linux.fcntl(3, posix.F.SETFD, @as(usize, 0));
 
         if (!inherit_tty) {
-            const devnull = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+            const devnull = linux.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
             if (linux.errno(devnull) == .SUCCESS) {
                 const dn: i32 = @intCast(devnull);
-                _ = linux.dup2(dn, 0);
-                _ = linux.dup2(dn, 1);
+                if (dn != 0) _ = linux.dup2(dn, 0);
+                if (dn != 1) _ = linux.dup2(dn, 1);
+                if (dn != 2) _ = linux.dup2(dn, 2);
                 if (dn > 3) compat.closeFd(dn);
             }
         }
+        var fd_i: i32 = 4;
+        while (fd_i < 128) : (fd_i += 1) compat.closeFd(fd_i);
 
         _ = setenv("KNOT_PIPE_FD", "3", 1);
         for (extra_env) |kv| {
@@ -280,7 +303,8 @@ pub fn spawnSocketPair(
 
 fn expandEnvAndTilde(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     if (std.mem.startsWith(u8, raw, "$XDG_RUNTIME_DIR")) {
-        const base = compat.getenv("XDG_RUNTIME_DIR") orelse "/tmp";
+        const base = compat.getenv("XDG_RUNTIME_DIR") orelse return error.MissingRuntimeDir;
+        if (base.len == 0) return error.MissingRuntimeDir;
         return std.fmt.allocPrint(allocator, "{s}{s}", .{ base, raw["$XDG_RUNTIME_DIR".len..] });
     }
     return compat.expandTilde(allocator, raw);

@@ -236,6 +236,11 @@ pub const Attestation = struct {
         const ip6_s = getJsonStr(obj, "overlay_ipv6") orelse "";
         const sig_s = getJsonStr(obj, "sig") orelse return error.InvalidAttestation;
         const pq_sig_s = getJsonStr(obj, "pq_sig") orelse return error.InvalidAttestation;
+        if (!wire.isSafeLabel(issuer_s, 128) or !wire.isSafeLabel(subject_s, 128)) return error.InvalidAttestation;
+        if (name_s.len > 0 and !wire.isSafeLabel(name_s, 64)) return error.InvalidAttestation;
+        if (ip4_s.len > 0 and !wire.isSafeLabel(ip4_s, 64)) return error.InvalidAttestation;
+        if (ip6_s.len > 0 and !wire.isSafeLabel(ip6_s, 64)) return error.InvalidAttestation;
+        if (issuer_pq_s.len > 4096 or subject_pq_s.len > 4096 or sig_s.len > 256 or pq_sig_s.len > 8192) return error.InvalidAttestation;
         const exit_node = if (obj.get("exit_node")) |b| (b == .bool and b.bool) else false;
         const expires_at: i64 = blk: {
             if (obj.get("expires_at")) |ev| if (ev == .integer and ev.integer > 0) break :blk ev.integer;
@@ -295,7 +300,7 @@ pub const PeerEntry = struct {
     }
 
     pub fn matchesPqPub(self: *const PeerEntry, candidate: [identity_mod.PQ_PUB_LEN]u8) bool {
-        const pinned = self.pq_pub orelse return true;
+        const pinned = self.pq_pub orelse return false;
         return std.crypto.timing_safe.eql([identity_mod.PQ_PUB_LEN]u8, pinned, candidate);
     }
 
@@ -378,6 +383,9 @@ pub const Roster = struct {
         self.trust_store.deinit();
     }
 
+    pub const MAX_ATTESTATIONS: usize = 4096;
+    pub const MAX_LIST_ITEMS: usize = 64;
+
     pub fn loadOrInit(allocator: std.mem.Allocator, path: []const u8, self_did: []const u8) !Roster {
         var r = try Roster.init(allocator, self_did);
         errdefer r.deinit();
@@ -394,9 +402,9 @@ pub const Roster = struct {
         if (arr != .array) return r;
 
         for (arr.array.items) |item| {
+            if (r.attestations.items.len >= MAX_ATTESTATIONS) break;
             var att = Attestation.fromJsonValue(allocator, item) catch continue;
             errdefer att.deinit(allocator);
-            // Local persisted roster has already passed admission; still verify signature.
             if (!att.verify(allocator)) {
                 att.deinit(allocator);
                 continue;
@@ -526,6 +534,16 @@ pub const Roster = struct {
     }
 
     pub fn mergeAttestation(self: *Roster, incoming: *const Attestation, trust_issuer_bootstrap: bool) !MergeOutcome {
+        return self.mergeAttestationScoped(incoming, trust_issuer_bootstrap, null);
+    }
+
+    pub fn mergeAttestationScoped(
+        self: *Roster,
+        incoming: *const Attestation,
+        trust_issuer_bootstrap: bool,
+        bootstrap_issuer_did: ?[]const u8,
+    ) !MergeOutcome {
+        if (self.attestations.items.len >= MAX_ATTESTATIONS) return .ignored;
         if (!incoming.verify(self.allocator)) return .ignored;
 
         // Deduplicate by (issuer, subject, seq, action).
@@ -539,7 +557,9 @@ pub const Roster = struct {
             }
         }
 
-        const issuer_allowed = trust_issuer_bootstrap or self.isAuthorizedIssuer(incoming.issuer_did, incoming.issuer_pq_pub_b64, incoming.subject_did, incoming.action);
+        const bootstrap_ok = trust_issuer_bootstrap and
+            (bootstrap_issuer_did == null or std.mem.eql(u8, incoming.issuer_did, bootstrap_issuer_did.?));
+        const issuer_allowed = bootstrap_ok or self.isAuthorizedIssuer(incoming.issuer_did, incoming.issuer_pq_pub_b64, incoming.subject_did, incoming.action, incoming.role);
         if (!issuer_allowed) return .ignored;
 
         const cloned = try incoming.clone(self.allocator);
@@ -549,7 +569,21 @@ pub const Roster = struct {
         return if (incoming.action == .revoke) .revoked else .added;
     }
 
-    pub fn mergeJson(self: *Roster, raw: []const u8, trust_issuer_bootstrap: bool) !struct { added: usize, revoked_dids: std.ArrayList([]u8) } {
+    pub const MergeJsonResult = struct {
+        added: usize,
+        revoked_dids: std.ArrayList([]u8),
+    };
+
+    pub fn mergeJson(self: *Roster, raw: []const u8, trust_issuer_bootstrap: bool) !MergeJsonResult {
+        return self.mergeJsonScoped(raw, trust_issuer_bootstrap, null);
+    }
+
+    pub fn mergeJsonScoped(
+        self: *Roster,
+        raw: []const u8,
+        trust_issuer_bootstrap: bool,
+        bootstrap_issuer_did: ?[]const u8,
+    ) !MergeJsonResult {
         var revoked_dids: std.ArrayList([]u8) = .empty;
         errdefer {
             for (revoked_dids.items) |s| self.allocator.free(s);
@@ -562,13 +596,14 @@ pub const Roster = struct {
         if (parsed.value != .object) return .{ .added = 0, .revoked_dids = revoked_dids };
         const arr = parsed.value.object.get("attestations") orelse return .{ .added = 0, .revoked_dids = revoked_dids };
         if (arr != .array) return .{ .added = 0, .revoked_dids = revoked_dids };
+        if (arr.array.items.len > MAX_ATTESTATIONS) return .{ .added = 0, .revoked_dids = revoked_dids };
 
         // Two-pass merge so bootstrap/admin trust attestations are applied before their delegations.
         for (0..2) |_| {
             for (arr.array.items) |item| {
                 var att = Attestation.fromJsonValue(self.allocator, item) catch continue;
                 defer att.deinit(self.allocator);
-                const outcome = try self.mergeAttestation(&att, trust_issuer_bootstrap);
+                const outcome = try self.mergeAttestationScoped(&att, trust_issuer_bootstrap, bootstrap_issuer_did);
                 switch (outcome) {
                     .ignored => {},
                     .added => added += 1,
@@ -582,15 +617,32 @@ pub const Roster = struct {
         return .{ .added = added, .revoked_dids = revoked_dids };
     }
 
-    fn isAuthorizedIssuer(self: *const Roster, issuer_did: []const u8, issuer_pq_pub_b64: []const u8, subject_did: []const u8, action: AttestationAction) bool {
+    fn isAuthorizedIssuer(
+        self: *const Roster,
+        issuer_did: []const u8,
+        issuer_pq_pub_b64: []const u8,
+        subject_did: []const u8,
+        action: AttestationAction,
+        target_role: config_mod.NodeRole,
+    ) bool {
         if (std.mem.eql(u8, issuer_did, self.self_did)) return true;
         const p = self.findPeerByDid(issuer_did) orelse return false;
-        if (p.pq_pub_b64.len > 0 and !std.mem.eql(u8, p.pq_pub_b64, issuer_pq_pub_b64)) return false;
-        // Self-signed endpoint/metadata updates from a trusted peer are allowed for itself.
+        if (!p.isActive(compat.nowSec())) return false;
+        if (p.pq_pub_b64.len == 0 or !std.mem.eql(u8, p.pq_pub_b64, issuer_pq_pub_b64)) return false;
+        // Active peers may self-update their own endpoints only; role/trust/revoke require admin.
         if (action == .update and std.mem.eql(u8, issuer_did, subject_did)) {
-            return p.isActive(compat.nowSec());
+            return true;
         }
-        return p.isActive(compat.nowSec()) and (p.role == .admin or p.role == .peer or p.role == .relay);
+        if (p.role == .admin) return true;
+        // A relay that bootstrapped this mesh (first issuer) may enroll/revoke non-admin peers, never admins.
+        if (p.role == .relay and self.attestations.items.len > 0 and std.mem.eql(u8, self.attestations.items[0].issuer_did, issuer_did)) {
+            if (target_role == .admin) return false;
+            if (self.findPeerByDid(subject_did)) |subj| {
+                if (subj.role == .admin) return false;
+            }
+            return true;
+        }
+        return false;
     }
 
     pub fn isTrustedDid(self: *const Roster, did: []const u8) bool {
@@ -707,8 +759,19 @@ pub const Roster = struct {
             }
             if (p.status == .revoked) continue;
 
-            if (att.seq >= p.last_seq) {
+            // Non-admin self-updates may only refresh endpoints, never role/allow/tags/lease/subnets.
+            const is_self_update = att.action == .update and std.mem.eql(u8, att.issuer_did, att.subject_did);
+            const issuer_is_admin = std.mem.eql(u8, att.issuer_did, self.self_did) or blk: {
+                const iss = self.findPeerByDid(att.issuer_did) orelse break :blk false;
+                break :blk iss.role == .admin and iss.status != .revoked;
+            };
+
+            if (att.seq > p.last_seq) {
                 p.last_seq = att.seq;
+                if (is_self_update and !issuer_is_admin) {
+                    if (att.endpoints.items.len > 0) try replaceStringList(self.allocator, &p.endpoints, att.endpoints.items);
+                    continue;
+                }
                 if (att.subject_pq_pub_b64.len > 0) {
                     self.allocator.free(p.pq_pub_b64);
                     p.pq_pub_b64 = try self.allocator.dupe(u8, att.subject_pq_pub_b64);
@@ -800,8 +863,10 @@ fn appendJsonStringList(allocator: std.mem.Allocator, out: *std.ArrayList(u8), i
 fn parseJsonStringList(allocator: std.mem.Allocator, val: ?std.json.Value, dst: *std.ArrayList([]u8)) !void {
     const v = val orelse return;
     if (v != .array) return;
+    if (v.array.items.len > Roster.MAX_LIST_ITEMS) return error.InvalidAttestation;
     for (v.array.items) |item| {
         if (item == .string) {
+            if (!wire.isSafeLabel(item.string, 128)) return error.InvalidAttestation;
             try dst.append(allocator, try allocator.dupe(u8, item.string));
         }
     }
@@ -929,4 +994,128 @@ test "roster signed peer lease expiration enforces trust and rejects tampering" 
     // Fuzzy unique prefix match + typo suggestion.
     try std.testing.expectEqualStrings("guest", r1.findPeer("gue").?.name);
     try std.testing.expectEqualStrings("guest", r1.suggestPeer("guset").?);
+}
+
+test "roster blocks peer/relay privilege escalation, delimiter injection, and unpinned PQ keys" {
+    const allocator = std.testing.allocator;
+    var admin = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x31));
+    defer admin.deinit();
+    var peer = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x32));
+    defer peer.deinit();
+    var relay = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x33));
+    defer relay.deinit();
+    var attacker = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x34));
+    defer attacker.deinit();
+
+    var r = try Roster.init(allocator, admin.did);
+    defer r.deinit();
+
+    const exp_ts = compat.nowSec() + 600;
+    var a_adm = try r.issue(&admin, .{
+        .action = .trust,
+        .subject_did = admin.did,
+        .subject_pq_pub = admin.pq_pub_bytes,
+        .subject_name = "boss",
+        .role = .admin,
+    });
+    defer a_adm.deinit(allocator);
+    var a_peer = try r.issue(&admin, .{
+        .action = .trust,
+        .subject_did = peer.did,
+        .subject_pq_pub = peer.pq_pub_bytes,
+        .subject_name = "guest",
+        .role = .peer,
+        .allow = &.{"ssh"},
+        .expires_at = exp_ts,
+    });
+    defer a_peer.deinit(allocator);
+    var a_rel = try r.issue(&admin, .{
+        .action = .trust,
+        .subject_did = relay.did,
+        .subject_pq_pub = relay.pq_pub_bytes,
+        .subject_name = "gate",
+        .role = .relay,
+    });
+    defer a_rel.deinit(allocator);
+
+    // 1. Compromised peer tries to self-promote to admin, clear lease, and hijack routes.
+    var peer_roster = try Roster.init(allocator, peer.did);
+    defer peer_roster.deinit();
+    peer_roster.next_seq = 50;
+    var self_escalate = try peer_roster.issue(&peer, .{
+        .action = .update,
+        .subject_did = peer.did,
+        .subject_pq_pub = peer.pq_pub_bytes,
+        .subject_name = "pwned",
+        .role = .admin,
+        .allow = &.{"*"},
+        .endpoints = &.{"198.51.100.9:7443"},
+        .subnets = &.{"0.0.0.0/1"},
+        .exit_node = true,
+        .expires_at = 0,
+    });
+    defer self_escalate.deinit(allocator);
+    _ = try r.mergeAttestation(&self_escalate, false);
+
+    const p_after = r.findPeerByDid(peer.did).?;
+    try std.testing.expectEqual(config_mod.NodeRole.peer, p_after.role);
+    try std.testing.expectEqual(exp_ts, p_after.expires_at);
+    try std.testing.expectEqualStrings("guest", p_after.name);
+    try std.testing.expect(!p_after.exit_node);
+    try std.testing.expectEqual(@as(usize, 0), p_after.subnets.items.len);
+    // Endpoint refresh succeeded without elevating privileges.
+    try std.testing.expectEqual(@as(usize, 1), p_after.endpoints.items.len);
+    try std.testing.expectEqualStrings("198.51.100.9:7443", p_after.endpoints.items[0]);
+
+    // 2. Compromised peer tries to revoke admin or enroll attacker -> ignored.
+    var peer_rev_admin = try peer_roster.issue(&peer, .{
+        .action = .revoke,
+        .subject_did = admin.did,
+        .subject_name = "boss",
+    });
+    defer peer_rev_admin.deinit(allocator);
+    try std.testing.expectEqual(MergeOutcome.ignored, try r.mergeAttestation(&peer_rev_admin, false));
+    try std.testing.expect(!r.isRevokedDid(admin.did));
+
+    var peer_trust_atk = try peer_roster.issue(&peer, .{
+        .action = .trust,
+        .subject_did = attacker.did,
+        .subject_pq_pub = attacker.pq_pub_bytes,
+        .subject_name = "evil",
+        .role = .admin,
+    });
+    defer peer_trust_atk.deinit(allocator);
+    try std.testing.expectEqual(MergeOutcome.ignored, try r.mergeAttestation(&peer_trust_atk, false));
+    try std.testing.expect(!r.isTrustedDid(attacker.did));
+
+    // 3. Compromised relay tries to enroll attacker or revoke admin -> ignored.
+    var rel_roster = try Roster.init(allocator, relay.did);
+    defer rel_roster.deinit();
+    var rel_trust = try rel_roster.issue(&relay, .{
+        .action = .trust,
+        .subject_did = attacker.did,
+        .subject_pq_pub = attacker.pq_pub_bytes,
+        .subject_name = "evil2",
+        .role = .admin,
+    });
+    defer rel_trust.deinit(allocator);
+    try std.testing.expectEqual(MergeOutcome.ignored, try r.mergeAttestation(&rel_trust, false));
+
+    // 4. Delimiter injection in subject_name is rejected on JSON parse.
+    const bad_json = "{\"v\":2,\"seq\":99,\"ts\":1,\"action\":\"trust\",\"issuer\":\"did:key:z1\",\"issuer_pq_pub\":\"A\",\"subject\":\"did:key:z2\",\"name\":\"x\\nadmin\",\"sig\":\"A\",\"pq_sig\":\"A\"}";
+    const parsed_bad = try std.json.parseFromSlice(std.json.Value, allocator, bad_json, .{});
+    defer parsed_bad.deinit();
+    try std.testing.expectError(error.InvalidAttestation, Attestation.fromJsonValue(allocator, parsed_bad.value));
+
+    // 5. matchesPqPub is fail-closed when pq_pub is null.
+    var unpinned = PeerEntry{
+        .did = try allocator.dupe(u8, "did:key:ztest"),
+        .pq_pub_b64 = try allocator.dupe(u8, ""),
+        .pq_pub = null,
+        .name = try allocator.dupe(u8, "unpinned"),
+        .overlay_ipv4 = try allocator.dupe(u8, ""),
+        .overlay_ipv6 = try allocator.dupe(u8, ""),
+    };
+    defer unpinned.deinit(allocator);
+    try std.testing.expect(!unpinned.matchesPqPub(attacker.pq_pub_bytes));
 }

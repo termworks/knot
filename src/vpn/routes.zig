@@ -58,9 +58,10 @@ pub const RouteTable = struct {
                 });
             }
 
-            // Peer's signed advertised subnet CIDRs.
+            // Peer's signed advertised subnet CIDRs (rejecting catch-alls, martians, and overlay hijacks).
             for (peer.subnets.items) |cidr| {
                 const parsed = libvine.core.types.VinePrefix.parse(cidr) catch continue;
+                if (!isSafeSubnetPrefix(parsed)) continue;
                 try self.entries.append(self.allocator, .{
                     .prefix = parsed,
                     .peer_did = try self.allocator.dupe(u8, peer.did),
@@ -102,7 +103,27 @@ pub const RouteTable = struct {
         }
         return best_did;
     }
+    pub fn isAllowedSourceForPeer(self: *const RouteTable, src: [4]u8, peer_did: []const u8) bool {
+        const src_u32 = ipv4ToU32(src);
+        for (self.entries.items) |entry| {
+            if (!std.mem.eql(u8, entry.peer_did, peer_did)) continue;
+            if (prefixMatches(entry.prefix.network.octets, entry.prefix.prefix_len, src_u32)) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
+
+fn isSafeSubnetPrefix(p: libvine.core.types.VinePrefix) bool {
+    // Reject catch-all default/half-internet hijacks (< /8) and martian/overlay ranges.
+    if (p.prefix_len < 8 or p.prefix_len > 32) return false;
+    const ip = p.network.octets;
+    if (ip[0] == 0 or ip[0] == 127 or ip[0] >= 224) return false;
+    if (ip[0] == 169 and ip[1] == 254) return false;
+    if (ip[0] == 100 and ip[1] == 100) return false;
+    return true;
+}
 
 fn ipv4ToU32(ip: [4]u8) u32 {
     return (@as(u32, ip[0]) << 24) | (@as(u32, ip[1]) << 16) | (@as(u32, ip[2]) << 8) | @as(u32, ip[3]);
@@ -157,4 +178,12 @@ test "RouteTable longest-prefix-match for overlay, subnet, and exit node" {
     try std.testing.expectEqualStrings(id_lan.did, rt.lookupIpv4(.{ 192, 168, 10, 42 }).?);
     // Internet destination routes through exit node hive.
     try std.testing.expectEqualStrings(id_exit.did, rt.lookupIpv4(.{ 1, 1, 1, 1 }).?);
+
+    // Malicious /1 catch-all and loopback/metadata subnets are rejected.
+    try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("0.0.0.0/1")));
+    try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("128.0.0.0/1")));
+    try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("127.0.0.0/8")));
+    try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("169.254.0.0/16")));
+    try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("100.100.0.0/16")));
+    try std.testing.expect(isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("192.168.10.0/24")));
 }

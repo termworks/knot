@@ -22,6 +22,7 @@ pub const PendingDial = struct {
     rejected_status: ?qs.HandshakeStatus = null,
 
     pub fn deinit(self: *PendingDial, allocator: std.mem.Allocator) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.kem_sk));
         allocator.free(self.client_hello_raw);
         if (self.expected_did) |d| allocator.free(d);
     }
@@ -34,6 +35,8 @@ pub const SessionEventFn = *const fn (ctx: ?*anyopaque, session: *qs.PeerSession
 pub const PumpRelaysFn = *const fn (ctx: ?*anyopaque, mgr: *PeerManager) void;
 
 pub const SESSION_IDLE_TIMEOUT_MS: i64 = 25_000;
+pub const MAX_SESSIONS: usize = 128;
+pub const MAX_PEER_ENDPOINTS: usize = 16;
 
 pub const PeerManager = struct {
     allocator: std.mem.Allocator,
@@ -43,6 +46,9 @@ pub const PeerManager = struct {
     invites: *invite_mod.InviteStore,
     roster_path: ?[]const u8 = null,
     invites_path: ?[]const u8 = null,
+    invites_mtime_sec: i64 = 0,
+    invites_mtime_nsec: i64 = 0,
+    invites_size: u64 = 0,
 
     udp_fd: posix.socket_t,
     bound_port: u16,
@@ -51,6 +57,10 @@ pub const PeerManager = struct {
     sessions: std.AutoHashMap(u64, *qs.PeerSession),
     pending_dials: std.AutoHashMap(u64, *PendingDial),
     reassembler: wire.HandshakeReassembler,
+    handshake_rl: wire.RateLimiter = wire.RateLimiter.init(12, 250),
+    join_rl: wire.RateLimiter = wire.RateLimiter.init(4, 1500),
+    reject_rl: wire.RateLimiter = wire.RateLimiter.init(3, 1000),
+    replay_cache: wire.ReplayCache = .{},
     last_keepalive_ms: i64 = 0,
 
     // Extension hooks for streams, datagrams, STUN/relay, and lifecycle events.
@@ -61,6 +71,7 @@ pub const PeerManager = struct {
     on_session_closed: ?SessionEventFn = null,
     on_session_opened: ?SessionEventFn = null,
     on_peer_joined: ?SessionEventFn = null,
+    on_roster_changed: ?*const fn (ctx: ?*anyopaque) void = null,
     on_pump_relays: ?PumpRelaysFn = null,
     is_relay_local_port: ?*const fn (ctx: ?*anyopaque, port: u16) bool = null,
 
@@ -177,7 +188,11 @@ pub const PeerManager = struct {
         const dup = self.allocator.dupe(u8, endpoint) catch return;
         p.endpoints.insert(self.allocator, 0, dup) catch {
             self.allocator.free(dup);
+            return;
         };
+        while (p.endpoints.items.len > MAX_PEER_ENDPOINTS) {
+            if (p.endpoints.pop()) |old| self.allocator.free(old);
+        }
     }
 
     pub fn disconnectDid(self: *PeerManager, did: []const u8) void {
@@ -341,7 +356,13 @@ pub const PeerManager = struct {
                 for (frames.items) |f| self.allocator.free(f);
                 frames.deinit(self.allocator);
             }
-            sess.drainCtrlFrames(&frames) catch {};
+            sess.drainCtrlFrames(&frames) catch |err| {
+                if (err == error.FrameTooLarge) {
+                    sess.transport.sendClose() catch {};
+                    try closed_keys.append(self.allocator, entry.key_ptr.*);
+                    continue;
+                }
+            };
             for (frames.items) |f| {
                 const changed = self.handleCtrlFrame(sess, f, &newly_revoked) catch false;
                 if (changed) to_gossip = true;
@@ -354,7 +375,11 @@ pub const PeerManager = struct {
                 if (n == 1) {
                     if (wire.StreamKind.fromByte(kind_byte[0])) |kind| {
                         if (self.on_stream) |cb| cb(self.hook_ctx, sess, sid, kind);
+                    } else {
+                        sess.transport.closeStream(sid) catch {};
                     }
+                } else {
+                    sess.transport.closeStream(sid) catch {};
                 }
             }
 
@@ -390,6 +415,7 @@ pub const PeerManager = struct {
         if (to_gossip) {
             self.persistRoster();
             self.broadcastRoster();
+            if (self.on_roster_changed) |cb| cb(self.hook_ctx);
         }
     }
 
@@ -438,7 +464,7 @@ pub const PeerManager = struct {
     fn handleUdpPacket(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
         const b0 = data[0];
         if (b0 == wire.PACKET_HANDSHAKE_FRAG) {
-            if (self.reassembler.feed(data) catch null) |full| {
+            if (self.reassembler.feed(data, src) catch null) |full| {
                 defer self.allocator.free(full);
                 if (full.len > 0) {
                     if (full[0] == wire.PACKET_CLIENT_HELLO) {
@@ -474,7 +500,50 @@ pub const PeerManager = struct {
         }
     }
 
+    fn reloadInvitesIfChanged(self: *PeerManager) void {
+        const ip = self.invites_path orelse return;
+        const st = compat.statPath(ip) orelse return;
+        if (st.mtime_sec == self.invites_mtime_sec and st.mtime_nsec == self.invites_mtime_nsec and st.size == self.invites_size) {
+            return;
+        }
+        const lock = compat.FileLock.acquire(self.allocator, ip);
+        defer if (lock) |l| l.release();
+
+        if (invite_mod.InviteStore.load(self.allocator, ip)) |disk_store| {
+            var mutable_disk = disk_store;
+            defer mutable_disk.deinit();
+            self.invites.deinit();
+            self.invites.* = invite_mod.InviteStore.init(self.allocator);
+            for (mutable_disk.tokens.items) |dt| {
+                if (dt.clone(self.allocator)) |c| self.invites.add(c) catch {} else |_| {}
+            }
+            self.invites_mtime_sec = st.mtime_sec;
+            self.invites_mtime_nsec = st.mtime_nsec;
+            self.invites_size = st.size;
+        } else |_| {}
+    }
+
     fn handleClientHello(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
+        const now_ms = compat.nowMs();
+        if (!self.handshake_rl.allow(src, now_ms)) return;
+        if (!self.replay_cache.checkAndInsert(data, now_ms)) return;
+
+        // Pre-crypto filter: drop unknown internet callers before expensive PQ signature verification.
+        const meta = qs.ClientHello.peekMeta(data) catch return;
+        if (meta.mode == .share) return;
+        if (meta.mode == .join) {
+            if (!self.join_rl.allow(src, now_ms)) return;
+        } else {
+            if (!self.config.auto_trust and
+                !self.roster.isTrustedDid(meta.did) and
+                !self.roster.isRevokedDid(meta.did) and
+                !self.roster.isExpiredDid(meta.did))
+            {
+                return;
+            }
+        }
+        if (self.sessions.count() >= MAX_SESSIONS and self.findSessionByDid(meta.did) == null) return;
+
         var ch = qs.ClientHello.decodeAndVerify(self.allocator, data) catch return;
         defer ch.deinit(self.allocator);
 
@@ -484,43 +553,37 @@ pub const PeerManager = struct {
 
         if (self.roster.isRevokedDid(ch.client_did)) {
             status = .rejected_revoked;
-        } else if (ch.mode == .share) {
-            status = .rejected_untrusted;
         } else if (ch.mode == .join) {
-            // Reload invite store from disk if an invite was minted via CLI while daemon runs.
-            if (self.invites_path) |ip| {
-                if (invite_mod.InviteStore.load(self.allocator, ip)) |disk_store| {
-                    var mutable_disk = disk_store;
-                    defer mutable_disk.deinit();
-                    for (mutable_disk.tokens.items) |dt| {
-                        var exists = false;
-                        for (self.invites.tokens.items) |lt| {
-                            if (std.mem.eql(u8, lt.id, dt.id)) {
-                                exists = true;
-                                break;
-                            }
-                        }
-                        if (!exists) {
-                            if (dt.clone(self.allocator)) |c| self.invites.add(c) catch {} else |_| {}
-                        }
-                    }
-                } else |_| {}
-            }
+            self.reloadInvitesIfChanged();
+            const inv_lock = if (self.invites_path) |ip| compat.FileLock.acquire(self.allocator, ip) else null;
+            defer if (inv_lock) |l| l.release();
             redeemed_invite = self.invites.redeem(ch.invite_id, ch.client_did, &ch.client_kem_pub, &ch.client_pq_pub, ch.client_nonce, ch.invite_proof);
             if (redeemed_invite == null) {
-                status = .rejected_invite;
+                return;
+            }
+            // Persist single-use invite consumption before transmitting ServerHello.
+            self.persistInvites();
+            if (self.invites_path) |ip| {
+                if (compat.statPath(ip)) |st| {
+                    self.invites_mtime_sec = st.mtime_sec;
+                    self.invites_mtime_nsec = st.mtime_nsec;
+                    self.invites_size = st.size;
+                }
             }
         } else {
             if (self.roster.isExpiredDid(ch.client_did)) {
                 status = .rejected_revoked;
             } else if (!self.roster.isTrustedDid(ch.client_did) and !self.config.auto_trust) {
-                status = .rejected_untrusted;
+                return;
             } else if (self.roster.findPeerByDid(ch.client_did)) |peer| {
-                if (!peer.matchesPqPub(ch.client_pq_pub)) status = .rejected_bad_sig;
+                if (!peer.matchesPqPub(ch.client_pq_pub)) return;
             }
         }
 
-        const enc = qs.encapsulateToClient(ch.client_kem_pub) catch return;
+        if (status != .ok and !self.reject_rl.allow(src, now_ms)) return;
+
+        var enc = qs.encapsulateToClient(ch.client_kem_pub) catch return;
+        defer std.crypto.secureZero(u8, &enc.shared_secret);
         const srv_cid = qs.randomCid();
         var srv_nonce: [16]u8 = undefined;
         compat.randomBytes(&srv_nonce);
@@ -551,7 +614,6 @@ pub const PeerManager = struct {
             defer if (ep_str) |s| self.allocator.free(s);
             const eps: []const []const u8 = if (ep_str) |s| &.{s} else &.{};
 
-            // Ensure self is represented in the roster so the joiner learns our name/role/endpoint/PQ key.
             if (self.roster.findPeerByDid(self.identity.did) == null) {
                 const self_ep: []const []const u8 = if (inv.inviter_addr.len > 0) &.{inv.inviter_addr} else &.{};
                 if (self.roster.issue(self.identity, .{
@@ -589,10 +651,10 @@ pub const PeerManager = struct {
             } else |_| {}
 
             self.persistRoster();
-            self.persistInvites();
         }
 
-        const secrets = qs.deriveSecrets(enc.shared_secret, ch.raw_bytes, sh_raw);
+        var secrets = qs.deriveSecrets(enc.shared_secret, ch.raw_bytes, sh_raw);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
 
         // Replace any stale session for the same DID before registering the new one.
         self.disconnectDid(ch.client_did);
@@ -664,6 +726,10 @@ pub const PeerManager = struct {
                 pd.rejected_status = .rejected_revoked;
                 return;
             }
+            if (!self.roster.isTrustedDid(sh.server_did) and !self.config.auto_trust) {
+                pd.rejected_status = .rejected_untrusted;
+                return;
+            }
             if (self.roster.findPeerByDid(sh.server_did)) |peer| {
                 if (!peer.matchesPqPub(sh.server_pq_pub)) {
                     pd.rejected_status = .rejected_bad_sig;
@@ -672,8 +738,10 @@ pub const PeerManager = struct {
             }
         }
 
-        const shared = qs.decapsulateFromServer(pd.kem_sk, sh.server_kem_ct) catch return;
-        const secrets = qs.deriveSecrets(shared, pd.client_hello_raw, sh.raw_bytes);
+        var shared = qs.decapsulateFromServer(pd.kem_sk, sh.server_kem_ct) catch return;
+        defer std.crypto.secureZero(u8, &shared);
+        var secrets = qs.deriveSecrets(shared, pd.client_hello_raw, sh.raw_bytes);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
 
         // Replace any existing session with this peer DID.
         self.disconnectDid(sh.server_did);
@@ -746,9 +814,9 @@ pub const PeerManager = struct {
             const r_str = std.json.Stringify.valueAlloc(self.allocator, r_val, .{}) catch return false;
             defer self.allocator.free(r_str);
 
-            // During initial join (empty roster) we accept the inviter's signed bootstrap roster.
+            // During initial join (empty roster) accept attestations issued by our authenticated inviter.
             const bootstrap = self.roster.attestations.items.len == 0;
-            var res = try self.roster.mergeJson(r_str, bootstrap);
+            var res = try self.roster.mergeJsonScoped(r_str, bootstrap, if (bootstrap) sess.peer_did else null);
             defer {
                 for (res.revoked_dids.items) |d| self.allocator.free(d);
                 res.revoked_dids.deinit(self.allocator);

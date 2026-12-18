@@ -13,6 +13,7 @@
 - [Hybrid Post-Quantum Cryptography](security/post-quantum.md)
 - [Identity, Signed Roster & Zero-Trust ACLs](security/identity-and-roster.md)
 - [Expiring Trust Leases & Ephemeral Mode](security/leases-and-ephemeral.md)
+- [Internet-Facing & Relay Hardening](security/hardening.md)
 
 # Networking & Mesh
 
