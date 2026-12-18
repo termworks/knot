@@ -56,7 +56,6 @@ pub const ToolSpec = struct {
     enabled: bool = true,
     local_cmd: std.ArrayList([]u8) = .empty,
     remote_cmd: std.ArrayList([]u8) = .empty,
-    scopes: std.ArrayList([]u8) = .empty,
     sandbox: SandboxSpec = .{},
 
     pub fn deinit(self: *ToolSpec, allocator: std.mem.Allocator) void {
@@ -65,8 +64,6 @@ pub const ToolSpec = struct {
         self.local_cmd.deinit(allocator);
         for (self.remote_cmd.items) |s| allocator.free(s);
         self.remote_cmd.deinit(allocator);
-        for (self.scopes.items) |s| allocator.free(s);
-        self.scopes.deinit(allocator);
         self.sandbox.deinit(allocator);
     }
 };

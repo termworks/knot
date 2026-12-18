@@ -136,9 +136,6 @@ pub const ActivePipeStream = struct {
         const obj = parsed.value.object;
 
         const tool_name = getJsonStr(obj, "tool") orelse return error.MissingToolName;
-        const direction = getJsonStr(obj, "direction") orelse "both";
-        const dry_run = if (obj.get("dry_run")) |v| (v == .bool and v.bool) else false;
-        const scopes_s = getJsonStr(obj, "scopes") orelse "";
 
         // Never execute arbitrary commands: only dispatch registered local tools + check ACL.
         const tool = mgr.config.findTool(tool_name) orelse return error.ToolNotRegistered;
@@ -174,9 +171,6 @@ pub const ActivePipeStream = struct {
             .{ .key = "KNOT_PEER_DID", .val = self.session.peer_did },
             .{ .key = "KNOT_PEER_NAME", .val = self.session.peer_name },
             .{ .key = "KNOT_PEER_TAGS", .val = peer_tags_str },
-            .{ .key = "KNOT_SCOPES", .val = scopes_s },
-            .{ .key = "KNOT_DIRECTION", .val = direction },
-            .{ .key = "KNOT_DRY_RUN", .val = if (dry_run) "1" else "0" },
         };
 
         self.transport = tool.transport;
@@ -191,9 +185,6 @@ pub const ActivePipeStream = struct {
 
 pub const PipeClientOpts = struct {
     tool: []const u8,
-    scopes: []const u8 = "",
-    direction: []const u8 = "both",
-    dry_run: bool = false,
     args: []const []const u8 = &.{},
     timeout_ms: u32 = 15_000,
 };
@@ -262,9 +253,6 @@ pub fn clientPipeLocalCmd(
         .{ .key = "KNOT_SELF_ROLE", .val = mgr.config.node_role.asStr() },
         .{ .key = "KNOT_PEER_DID", .val = sess.peer_did },
         .{ .key = "KNOT_PEER_NAME", .val = sess.peer_name },
-        .{ .key = "KNOT_SCOPES", .val = opts.scopes },
-        .{ .key = "KNOT_DIRECTION", .val = opts.direction },
-        .{ .key = "KNOT_DRY_RUN", .val = if (opts.dry_run) "1" else "0" },
     };
 
     var child = if (transport == .fd)
@@ -348,12 +336,6 @@ pub fn openPipeStream(
     defer hdr.deinit(allocator);
     try hdr.appendSlice(allocator, "{\"tool\":");
     try wire.jsonEscapeAppend(allocator, &hdr, opts.tool);
-    try hdr.appendSlice(allocator, ",\"scopes\":");
-    try wire.jsonEscapeAppend(allocator, &hdr, opts.scopes);
-    try hdr.appendSlice(allocator, ",\"direction\":");
-    try wire.jsonEscapeAppend(allocator, &hdr, opts.direction);
-    try hdr.appendSlice(allocator, ",\"dry_run\":");
-    try hdr.appendSlice(allocator, if (opts.dry_run) "true" else "false");
     try hdr.appendSlice(allocator, ",\"args\":[");
     for (opts.args, 0..) |a, i| {
         if (i > 0) try hdr.append(allocator, ',');
@@ -402,12 +384,6 @@ pub fn openPipeOverFd(allocator: std.mem.Allocator, stream_fd: posix.socket_t, o
     defer hdr.deinit(allocator);
     try hdr.appendSlice(allocator, "{\"tool\":");
     try wire.jsonEscapeAppend(allocator, &hdr, opts.tool);
-    try hdr.appendSlice(allocator, ",\"scopes\":");
-    try wire.jsonEscapeAppend(allocator, &hdr, opts.scopes);
-    try hdr.appendSlice(allocator, ",\"direction\":");
-    try wire.jsonEscapeAppend(allocator, &hdr, opts.direction);
-    try hdr.appendSlice(allocator, ",\"dry_run\":");
-    try hdr.appendSlice(allocator, if (opts.dry_run) "true" else "false");
     try hdr.appendSlice(allocator, ",\"args\":[");
     for (opts.args, 0..) |a, i| {
         if (i > 0) try hdr.append(allocator, ',');
@@ -453,9 +429,6 @@ pub fn clientPipeLocalCmdOverFd(
         .{ .key = "KNOT_SELF_ROLE", .val = self_role },
         .{ .key = "KNOT_PEER_DID", .val = peer_did },
         .{ .key = "KNOT_PEER_NAME", .val = peer_name },
-        .{ .key = "KNOT_SCOPES", .val = opts.scopes },
-        .{ .key = "KNOT_DIRECTION", .val = opts.direction },
-        .{ .key = "KNOT_DRY_RUN", .val = if (opts.dry_run) "1" else "0" },
     };
 
     var child = if (transport == .fd)

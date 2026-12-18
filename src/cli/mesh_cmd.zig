@@ -19,7 +19,7 @@ const top_cmd = @import("top_cmd.zig");
 
 var g_ping_stop = std.atomic.Value(bool).init(false);
 
-fn handlePingSig(_: linux.SIG) callconv(.c) void {
+fn handlePingSig(_: posix.SIG) callconv(.c) void {
     g_ping_stop.store(true, .release);
 }
 
@@ -171,11 +171,11 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
     }
     compat.printStdout(allocator, "\n  {s}{s}{s}{s}\n\n", .{ st.ok(), st.bold(), uri, st.reset() });
     if (peer_ttl_sec > 0) {
-        ui.printHint(allocator, "zero-trace guest join: knot join '{s}' --ephemeral", .{uri});
-        ui.printHint(allocator, "standard join:         knot join '{s}'", .{uri});
+        ui.printHint(allocator, "zero-trace guest join: knot m join '{s}' --ephemeral", .{uri});
+        ui.printHint(allocator, "standard join:         knot m join '{s}'", .{uri});
     } else {
-        ui.printHint(allocator, "run on the new machine: knot join '{s}'", .{uri});
-        ui.printHint(allocator, "zero-trace guest join:  knot join '{s}' --ephemeral", .{uri});
+        ui.printHint(allocator, "run on the new machine: knot m join '{s}'", .{uri});
+        ui.printHint(allocator, "zero-trace guest join:  knot m join '{s}' --ephemeral", .{uri});
     }
     ui.printHint(allocator, "tip: pass --copy (-c), --qr, or --raw for scripts", .{});
 }
@@ -211,20 +211,20 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
             }
             allocator.free(clip);
         }
-        ui.printErr(allocator, "usage: knot join [knot://...] [--ephemeral]", .{});
+        ui.printErr(allocator, "usage: knot m join [knot://...] [--ephemeral]", .{});
         ui.printHintStderr(allocator, "pass a URI, pipe it via stdin, or copy it to clipboard first", .{});
         std.process.exit(2);
     };
     if (std.mem.startsWith(u8, std.mem.trim(u8, uri, " \t\r\n'\""), "knot-share://")) {
         ui.printErr(allocator, "that URI is a zero-roster share token, not a mesh invite", .{});
-        ui.printHintStderr(allocator, "connect with `knot share '<uri>'` or pipe raw stdio with `knot nc '<uri>'`", .{});
+        ui.printHintStderr(allocator, "connect with `knot p share connect '<uri>'` or pipe raw stdio with `knot p nc '<uri>'`", .{});
         std.process.exit(2);
     }
     var tok = try invite_mod.InviteToken.fromUri(allocator, uri);
     defer tok.deinit(allocator);
     if (!tok.verify(allocator)) {
         ui.printErr(allocator, "invite token signature invalid or expired", .{});
-        ui.printHintStderr(allocator, "ask the inviter to mint a fresh token with `knot invite`", .{});
+        ui.printHintStderr(allocator, "ask the inviter to mint a fresh token with `knot m invite`", .{});
         std.process.exit(1);
     }
 
@@ -284,7 +284,7 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
             std.process.exit(1);
         }
         ui.printOk(allocator, "joined mesh via daemon ({s}{s}{s})", .{ st.info(), tok.inviter_addr, st.reset() });
-        ui.printHint(allocator, "run `knot peers` to inspect the mesh", .{});
+        ui.printHint(allocator, "run `knot m ls` to inspect the mesh", .{});
         return;
     } else |_| {}
 
@@ -363,7 +363,7 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                     );
                     compat.writeStdout("\n");
                     if (visible_count == 0) {
-                        ui.printHint(allocator, "no peers yet — run `knot invite` or `knot join <uri>`", .{});
+                        ui.printHint(allocator, "no peers yet — run `knot m invite` or `knot m join <uri>`", .{});
                         return;
                     }
 
@@ -498,7 +498,7 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
 
     if (visible == 0) {
         ui.printHint(allocator, "no peers in roster yet", .{});
-        ui.printHint(allocator, "mint an invite with `knot invite` or join with `knot join <knot://...>`", .{});
+        ui.printHint(allocator, "mint an invite with `knot m invite` or join with `knot m join <knot://...>`", .{});
         return;
     }
 
@@ -534,7 +534,7 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
     }
     ui.printTable(allocator, &.{ "NODE", "ROLE", "STATE", "OVERLAY", "DID" }, row_slices.items);
     compat.writeStdout("\n");
-    ui.printHint(allocator, "start the daemon (`knot daemon --userspace`) to see live QUIC paths & RTT", .{});
+    ui.printHint(allocator, "start the daemon (`knot n run --userspace`) to see live QUIC paths & RTT", .{});
 }
 
 pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -542,8 +542,8 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer parsed.deinit();
 
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot revoke <peer|did> [--yes]", .{});
-        ui.printHintStderr(allocator, "run `knot peers` to see peer names and DIDs", .{});
+        ui.printErr(allocator, "usage: knot m revoke <peer|did> [--yes]", .{});
+        ui.printHintStderr(allocator, "run `knot m ls` to see peer names and DIDs", .{});
         std.process.exit(2);
     }
     const target = parsed.positionals.items[0];
@@ -592,7 +592,7 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     const found = roster.findPeer(target) orelse {
         ui.printErr(allocator, "peer not found: {s}", .{target});
-        ui.printHintStderr(allocator, "run `knot peers --all` to list all known peers", .{});
+        ui.printHintStderr(allocator, "run `knot m ls --all` to list all known peers", .{});
         std.process.exit(1);
     };
     const did_copy = try allocator.dupe(u8, found.did);
@@ -614,7 +614,7 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
 }
 
 pub fn handleAcl(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    const sub = if (args.len > 0) args[0] else "list";
+    const sub = if (args.len > 0) args[0] else "ls";
     const rest = if (args.len > 0) args[1..] else args;
 
     var parsed = try cli.parse(allocator, rest, &.{"config"});
@@ -626,11 +626,11 @@ pub fn handleAcl(allocator: std.mem.Allocator, args: []const []const u8) !void {
     defer rt.deinit();
     const st = ui.Style.init();
 
-    if (std.mem.eql(u8, sub, "list")) {
+    if (std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "list")) {
         var cbuf: [24]u8 = undefined;
         ui.printHeadingBadge(
             allocator,
-            "knot acl",
+            "knot m acl",
             std.fmt.bufPrint(&cbuf, "{d} rules", .{rt.config.acls.items.len}) catch "rules",
             .accent,
             "zero-trust capability rules",
@@ -668,8 +668,8 @@ pub fn handleAcl(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     if (std.mem.eql(u8, sub, "check")) {
         if (parsed.positionals.items.len < 2) {
-            ui.printErr(allocator, "usage: knot acl check <peer> <capability>", .{});
-            ui.printHintStderr(allocator, "example: knot acl check core ssh", .{});
+            ui.printErr(allocator, "usage: knot m acl check <peer> <capability>", .{});
+            ui.printHintStderr(allocator, "example: knot m acl check nova ssh", .{});
             std.process.exit(2);
         }
         const peer_q = parsed.positionals.items[0];
@@ -702,7 +702,7 @@ pub fn handleAcl(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 
     ui.printErr(allocator, "unknown acl subcommand: {s}", .{sub});
-    ui.printHintStderr(allocator, "valid subcommands: list, check", .{});
+    ui.printHintStderr(allocator, "valid subcommands: ls, check", .{});
     std.process.exit(2);
 }
 
@@ -737,15 +737,15 @@ fn runCheckOrPing(allocator: std.mem.Allocator, args: []const []const u8, is_pin
         const peer_q = target_q.?;
         const max_count = count_opt orelse 0;
         g_ping_stop.store(false, .release);
-        var sa: linux.Sigaction = .{
+        const sa = posix.Sigaction{
             .handler = .{ .handler = handlePingSig },
-            .mask = linux.sigemptyset(),
+            .mask = posix.sigemptyset(),
             .flags = 0,
         };
-        _ = linux.sigaction(linux.SIG.INT, &sa, null);
-        _ = linux.sigaction(linux.SIG.TERM, &sa, null);
+        posix.sigaction(posix.SIG.INT, &sa, null);
+        posix.sigaction(posix.SIG.TERM, &sa, null);
 
-        ui.printHeadingBadge(allocator, "knot ping", peer_q, .accent, "PQ QUIC latency probe");
+        ui.printHeadingBadge(allocator, "knot m ping", peer_q, .accent, "PQ QUIC latency probe");
         ui.printRule(allocator, 64);
 
         var sent: usize = 0;
@@ -826,7 +826,7 @@ fn runCheckOrPing(allocator: std.mem.Allocator, args: []const []const u8, is_pin
         const j = try std.json.parseFromSlice(std.json.Value, allocator, peers_resp, .{});
         defer j.deinit();
         if (j.value == .object) if (j.value.object.get("result")) |rv| if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .array) {
-            ui.printHeadingBadge(allocator, "knot check", "PQ QUIC", .accent, "peer reachability probe");
+            ui.printHeadingBadge(allocator, "knot m ping", "PQ QUIC", .accent, "peer reachability probe");
             ui.printRule(allocator, 64);
 
             var checked: usize = 0;
@@ -912,7 +912,7 @@ fn runCheckOrPing(allocator: std.mem.Allocator, args: []const []const u8, is_pin
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
 
-    ui.printHeadingBadge(allocator, "knot check", "QUIC", .accent, "peer reachability probe (offline)");
+    ui.printHeadingBadge(allocator, "knot m ping", "QUIC", .accent, "peer reachability probe (offline)");
     ui.printRule(allocator, 64);
 
     var checked: usize = 0;
@@ -945,7 +945,7 @@ fn runCheckOrPing(allocator: std.mem.Allocator, args: []const []const u8, is_pin
     }
     if (checked == 0) {
         ui.printHint(allocator, "no peer endpoints found in roster", .{});
-        ui.printHint(allocator, "run `knot peers` or join a peer first with `knot join <uri>`", .{});
+        ui.printHint(allocator, "run `knot m ls` or join a peer first with `knot m join <uri>`", .{});
         return;
     }
     compat.writeStdout("\n");

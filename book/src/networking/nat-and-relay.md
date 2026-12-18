@@ -7,7 +7,7 @@
 Any machine with a public IPv4 address and UDP port `7443` open can act as a mesh relay:
 
 ```sh
-knot daemon --userspace --relay --listen 0.0.0.0:7443
+knot n run --userspace --relay --listen 0.0.0.0:7443
 ```
 
 A relay performs three jobs on the single UDP port `7443`:
@@ -20,7 +20,7 @@ A relay performs three jobs on the single UDP port `7443`:
 
 `knot` continuously optimizes paths in the background:
 
-- **Automatic `relay → direct` upgrade**: every 30 seconds, peers currently using a `◐ relay` path re-attempt simultaneous `libdice` ICE hole-punching. The moment a direct UDP path succeeds, the session transparently switches to `● direct` (visible live in `knot events` and `knot top`).
+- **Automatic `relay → direct` upgrade**: every 30 seconds, peers currently using a `◐ relay` path re-attempt simultaneous `libdice` ICE hole-punching. The moment a direct UDP path succeeds, the session transparently switches to `● direct` (visible live in `knot n logs` and `knot m top`).
 - **LAN + WAN candidates**: `IceManager` gathers both local RFC 1918 interface candidates (giving `0–1ms` LAN direct connections between peers on the same Wi-Fi/switch) and public STUN reflexive candidates.
 - **Sleep/wake & Wi-Fi roaming**: the daemon detects clock stalls (>5 s) and refreshes local network interfaces every 30 s, re-probing STUN and reconnecting relays automatically without restarting the daemon.
 - **Dead-session reaping**: 5-second Stream 0 keepalive pings and a 25-second idle timeout cleanly reap stale half-open sessions when a peer drops offline.
@@ -29,19 +29,19 @@ A relay performs three jobs on the single UDP port `7443`:
 
 For hostile networks where outbound UDP `7443` is blocked entirely, `knot` bundles `libflux` HTTP/3 WebTransport capsule framing (`knot.fallback.http3 = true`).
 
-## NAT-Aware Latency Probing (`knot ping` & `knot check`)
+## NAT-Aware Latency Probing (`knot m ping`)
 
-Both `knot ping` and `knot check` route through the live daemon's `"ping"` RPC first (triggering ICE punch or relay bridge if needed, then measuring real Stream 0 RTT):
+`knot m ping` routes through the live daemon's `"ping"` RPC first (triggering ICE punch or relay bridge if needed, then measuring real Stream 0 RTT):
 
 ```sh
 # Continuous PQ QUIC ping with Ctrl+C min/avg/max summary
-knot ping nova
+knot m ping nova
 
 # Send 5 probes and exit with stats
-knot ping nova -c 5
+knot m ping nova -c 5
 
 # One-shot reachability & RTT probe across all active peers
-knot check
+knot m ping
 ```
 
 Example output:

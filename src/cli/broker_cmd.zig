@@ -16,12 +16,12 @@ const lua_rpc = @import("../core/lua/rpc.zig");
 const client = @import("client.zig");
 
 pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "scopes", "direction", "timeout" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "timeout" });
     defer parsed.deinit();
 
     if (parsed.positionals.items.len < 2) {
-        ui.printErr(allocator, "usage: knot pipe <peer> <tool> [--stdio] [-- ARGS...]", .{});
-        ui.printHintStderr(allocator, "run `knot pipe -h` or `knot tools` to see available tools", .{});
+        ui.printErr(allocator, "usage: knot p open <peer> <tool> [--stdio] [--timeout MS] [-- ARGS...]", .{});
+        ui.printHintStderr(allocator, "run `knot p ls` to list registered pipe tools", .{});
         std.process.exit(2);
     }
     const peer_q = parsed.positionals.items[0];
@@ -43,9 +43,6 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
 
     const opts = pipe.PipeClientOpts{
         .tool = tool_name,
-        .scopes = parsed.getValue("scopes") orelse "",
-        .direction = parsed.getValue("direction") orelse "both",
-        .dry_run = parsed.hasFlag("dry-run"),
         .args = parsed.passthrough.items,
         .timeout_ms = timeout_ms,
     };
@@ -151,155 +148,63 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
     if (code != 0) std.process.exit(code);
 }
 
-pub fn handleSync(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "only", "timeout" });
+pub fn handlePipeList(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{"config"});
     defer parsed.deinit();
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
-    try p.ensureStateDirs();
 
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
-    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
-    defer id.deinit();
-    const rp = try p.rosterLockFile();
-    defer allocator.free(rp);
-    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
-    defer roster.deinit();
-    var invites = invite_mod.InviteStore.init(allocator);
-    defer invites.deinit();
-
-    const allow_pull = !parsed.hasFlag("push") or parsed.hasFlag("pull");
-    const allow_push = !parsed.hasFlag("pull") or parsed.hasFlag("push");
-    const dry_run = parsed.hasFlag("dry-run");
-    const only_scope = parsed.getValue("only");
-
-    // Determine target tools and peers from positionals.
-    var tools_to_sync: std.ArrayList([]const u8) = .empty;
-    defer tools_to_sync.deinit(allocator);
-    var peer_query: ?[]const u8 = null;
-
-    for (parsed.positionals.items) |arg| {
-        if (rt.config.findTool(arg) != null) {
-            try tools_to_sync.append(allocator, arg);
-        } else {
-            peer_query = arg;
-        }
-    }
-    if (tools_to_sync.items.len == 0) {
-        for (rt.config.tools.items) |t| {
-            if (t.enabled and !std.mem.eql(u8, t.name, "hexe")) {
-                try tools_to_sync.append(allocator, t.name);
-            }
-        }
-    }
-
-    var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
-    defer mgr.deinit();
 
     const st = ui.Style.init();
-    ui.printHeadingBadge(
-        allocator,
-        "knot sync",
-        if (dry_run) "DRY RUN" else "QUIC",
-        if (dry_run) .warn else .pink,
-        "peer tool synchronization",
-    );
-    ui.printRule(allocator, 64);
+    var count_buf: [24]u8 = undefined;
+    const count_str = std.fmt.bufPrint(&count_buf, "{d} tools", .{rt.config.tools.items.len}) catch "";
+    ui.printHeadingBadge(allocator, "knot p ls", count_str, .pink, "registered QUIC pipe tools");
+    compat.writeStdout("\n");
 
-    const sock = try p.socketFile();
-    defer allocator.free(sock);
-
-    var synced_peers: usize = 0;
-    for (roster.peers.items) |peer| {
-        if (peer.status != .trusted or std.mem.eql(u8, peer.did, id.did)) continue;
-        if (peer.role == .relay and peer_query == null) continue;
-        if (peer_query) |q| {
-            if (!std.mem.eql(u8, peer.name, q) and !std.mem.eql(u8, peer.did, q)) continue;
-        }
-
-        // Try daemon-bridged NAT-punched QUIC pipes first!
-        var used_daemon = false;
-        for (tools_to_sync.items) |tname| {
-            const tool = rt.config.findTool(tname) orelse continue;
-            if (tool.local_cmd.items.len == 0) continue;
-            if (client.openDaemonStream(allocator, sock, peer.name, .pipe)) |ds_val| {
-                var ds = ds_val;
-                defer ds.deinit(allocator);
-                used_daemon = true;
-                const code = pipe.clientPipeLocalCmdOverFd(
-                    allocator,
-                    ds.fd,
-                    id.did,
-                    rt.config.node_name,
-                    rt.config.node_role.asStr(),
-                    peer.did,
-                    peer.name,
-                    .{
-                        .tool = tname,
-                        .scopes = only_scope orelse "",
-                        .direction = if (allow_pull and allow_push) "both" else if (allow_pull) "pull" else "push",
-                        .dry_run = dry_run,
-                    },
-                    tool.local_cmd.items,
-                    tool.transport,
-                ) catch |err| {
-                    ui.printErr(allocator, "{s} {s}: {s}", .{ peer.name, tname, @errorName(err) });
-                    continue;
-                };
-                if (code == 0) {
-                    ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}synced{s}", .{
-                        st.bold(), peer.name,  st.reset(),
-                        st.pink(), tname,      st.reset(),
-                        st.ok(),   st.reset(),
-                    });
-                } else {
-                    ui.printErr(allocator, "{s} {s}: exit {d}", .{ peer.name, tname, code });
-                }
-            } else |_| {}
-        }
-        if (used_daemon) {
-            synced_peers += 1;
-            continue;
-        }
-
-        if (peer.endpoints.items.len == 0) continue;
-
-        const sess = mgr.dial(peer.endpoints.items[0], null, 4000) catch |err| {
-            ui.printErr(allocator, "{s}: dial failed ({s})", .{ peer.name, @errorName(err) });
-            continue;
-        };
-        synced_peers += 1;
-
-        for (tools_to_sync.items) |tname| {
-            const tool = rt.config.findTool(tname) orelse continue;
-            if (tool.local_cmd.items.len == 0) continue;
-            const code = pipe.clientPipeLocalCmd(allocator, &mgr, sess, .{
-                .tool = tname,
-                .scopes = only_scope orelse "",
-                .direction = if (allow_pull and allow_push) "both" else if (allow_pull) "pull" else "push",
-                .dry_run = dry_run,
-            }, tool.local_cmd.items, tool.transport) catch |err| {
-                ui.printErr(allocator, "{s} {s}: {s}", .{ peer.name, tname, @errorName(err) });
-                continue;
-            };
-            if (code == 0) {
-                ui.printOk(allocator, "{s}{s}{s} {s}{s}{s}  {s}synced{s}", .{
-                    st.bold(), peer.name,  st.reset(),
-                    st.pink(), tname,      st.reset(),
-                    st.ok(),   st.reset(),
-                });
-            } else {
-                ui.printErr(allocator, "{s} {s}: exit {d}", .{ peer.name, tname, code });
-            }
-        }
+    if (rt.config.tools.items.len == 0) {
+        ui.printHint(allocator, "no pipe tools registered — add knot.tool[\"<name>\"] in ~/.config/knot/init.lua", .{});
+        return;
     }
 
-    if (synced_peers == 0) {
-        ui.printHint(allocator, "no online peers matched for sync", .{});
-        ui.printHint(allocator, "run `knot peers` to inspect roster or `knot join <uri>` to add a peer", .{});
+    var owned_cells: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_cells.items) |c| allocator.free(c);
+        owned_cells.deinit(allocator);
     }
+    var row_slices: std.ArrayList([]const []const u8) = .empty;
+    defer row_slices.deinit(allocator);
+    var rows_storage = try allocator.alloc([4][]const u8, rt.config.tools.items.len);
+    defer allocator.free(rows_storage);
+
+    for (rt.config.tools.items, 0..) |t, idx| {
+        const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), t.name, st.reset() });
+        try owned_cells.append(allocator, name_c);
+
+        const transport_c = try ui.badge(allocator, st, t.transport.asStr(), .info);
+        try owned_cells.append(allocator, transport_c);
+
+        const sb_c = if (t.sandbox.landlock)
+            try ui.paint(allocator, st, st.ok(), "✓ landlock")
+        else
+            try ui.paint(allocator, st, st.warn(), "! unsandboxed");
+        try owned_cells.append(allocator, sb_c);
+
+        const cmd_joined = if (t.remote_cmd.items.len > 0)
+            try std.mem.join(allocator, " ", t.remote_cmd.items)
+        else
+            try allocator.dupe(u8, "—");
+        defer allocator.free(cmd_joined);
+        const cmd_c = try ui.paint(allocator, st, st.mute(), cmd_joined);
+        try owned_cells.append(allocator, cmd_c);
+
+        rows_storage[idx] = .{ name_c, transport_c, sb_c, cmd_c };
+        try row_slices.append(allocator, &rows_storage[idx]);
+    }
+
+    ui.printTable(allocator, &.{ "TOOL", "TRANSPORT", "SANDBOX", "COMMAND" }, row_slices.items);
 }
 
 pub fn handleLuaApi(_: std.mem.Allocator, _: []const []const u8) !void {

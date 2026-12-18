@@ -96,7 +96,7 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
             compat.printStderr(allocator, "{s}\n", .{uri});
         } else {
             const st = ui.Style.init();
-            compat.printStderr(allocator, "{s}{s}◈ knot nc{s}  {s}rosterless PQ pipe listening on {s} (expires {s}){s}\n", .{
+            compat.printStderr(allocator, "{s}{s}◈ knot p nc{s}  {s}rosterless PQ pipe listening on {s} (expires {s}){s}\n", .{
                 st.accent(), st.bold(), st.reset(), st.mute(), srv.token.host_addr, ttl_label, st.reset(),
             });
             if (parsed.hasFlag("qr")) {
@@ -111,7 +111,7 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 } else |_| {}
             }
             compat.printStderr(allocator, "\n  {s}{s}{s}{s}\n\n", .{ st.ok(), st.bold(), uri, st.reset() });
-            compat.printStderr(allocator, "  {s}connect with:{s} knot nc '{s}'\n", .{ st.mute(), st.reset(), uri });
+            compat.printStderr(allocator, "  {s}connect with:{s} knot p nc '{s}'\n", .{ st.mute(), st.reset(), uri });
         }
 
         while (!g_share_stop.load(.acquire)) {
@@ -121,17 +121,17 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot nc <peer> <port|host:port|unix:/path>  |  knot nc -l  |  knot nc <knot-share://...>", .{});
-        ui.printHintStderr(allocator, "run `knot nc -h` for examples", .{});
+        ui.printErr(allocator, "usage: knot p nc <peer> <port|host:port|unix:/path>  |  knot p nc -l  |  knot p nc <knot-share://...>", .{});
+        ui.printHintStderr(allocator, "run `knot p nc -h` for examples", .{});
         std.process.exit(2);
     }
 
-    // Rosterless ad-hoc connector: `knot nc knot-share://...`
+    // Rosterless ad-hoc connector: `knot p nc knot-share://...`
     if (share_mod.ShareToken.isShareUri(parsed.positionals.items[0])) {
         var tok = try share_mod.ShareToken.fromUri(allocator, parsed.positionals.items[0]);
         defer tok.deinit(allocator);
         if (tok.kind == .sh) {
-            ui.printErr(allocator, "this share token is for a shell (`--sh`); connect with `knot share '<uri>'`", .{});
+            ui.printErr(allocator, "this share token is for a shell (`--sh`); connect with `knot p share connect '<uri>'`", .{});
             std.process.exit(2);
         }
         var sc = try share_mod.ShareClient.connect(allocator, &tok, timeout_ms);
@@ -140,10 +140,10 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
         return;
     }
 
-    // Mesh netcat: `knot nc <peer> <port|host:port|unix:/path|expose:name>`
+    // Mesh netcat: `knot p nc <peer> <port|host:port|unix:/path|expose:name>`
     if (parsed.positionals.items.len < 2) {
-        ui.printErr(allocator, "usage: knot nc <peer> <port|host:port|unix:/path.sock|expose:name>", .{});
-        ui.printHintStderr(allocator, "example: knot nc nova 5432  or  knot nc nova unix:/run/user/1000/hexe/daemon.sock", .{});
+        ui.printErr(allocator, "usage: knot p nc <peer> <port|host:port|unix:/path.sock|expose:name>", .{});
+        ui.printHintStderr(allocator, "example: knot p nc nova 5432  or  knot p nc nova unix:/run/user/1000/hexe/daemon.sock", .{});
         std.process.exit(2);
     }
 
@@ -282,29 +282,53 @@ fn pumpStdioOverFd(stream_fd: posix.socket_t) !void {
 }
 
 pub fn handleShare(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "for", "ttl", "listen", "bind", "addr", "cd", "timeout" });
+    if (args.len == 0) {
+        ui.printErr(allocator, "usage: knot p share <serve | connect> ...", .{});
+        ui.printHintStderr(allocator, "run `knot p share -h` for examples", .{});
+        std.process.exit(2);
+    }
+    const sub = args[0];
+    const rest = args[1..];
+    if (std.mem.eql(u8, sub, "serve")) return handleShareServe(allocator, rest);
+    if (std.mem.eql(u8, sub, "connect")) return handleShareConnect(allocator, rest);
+    ui.printErr(allocator, "unknown share subcommand: {s} (expected `serve` or `connect`)", .{sub});
+    ui.printHintStderr(allocator, "run `knot p share -h` for usage", .{});
+    std.process.exit(2);
+}
+
+pub fn handleShareConnect(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{ "config", "bind", "timeout" });
     defer parsed.deinit();
 
     installSignals();
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 10_000;
 
-    // Guest mode: explicit `knot-share://...` positional or clipboard auto-read when no target flags are given.
-    if (parsed.positionals.items.len > 0 and share_mod.ShareToken.isShareUri(parsed.positionals.items[0])) {
+    if (parsed.positionals.items.len > 0) {
         const bind_opt = parsed.getValue("bind") orelse if (parsed.positionals.items.len >= 2) parsed.positionals.items[1] else null;
         return runShareGuest(allocator, parsed.positionals.items[0], bind_opt, parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
     }
+    if (compat.readFromClipboard(allocator)) |clip| {
+        defer allocator.free(clip);
+        const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
+        if (share_mod.ShareToken.isShareUri(trimmed)) {
+            ui.printInfo(allocator, "read share URI from clipboard", .{});
+            return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
+        }
+    }
+    ui.printErr(allocator, "usage: knot p share connect [knot-share://...] [local_port|unix:/path.sock] [--stdio]", .{});
+    ui.printHintStderr(allocator, "pass a share URI or copy it to clipboard first", .{});
+    std.process.exit(2);
+}
+
+pub fn handleShareServe(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{ "config", "for", "ttl", "listen", "addr", "cd", "timeout" });
+    defer parsed.deinit();
+
+    installSignals();
 
     if (parsed.positionals.items.len == 0 and !parsed.hasFlag("sh")) {
-        if (compat.readFromClipboard(allocator)) |clip| {
-            defer allocator.free(clip);
-            const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
-            if (share_mod.ShareToken.isShareUri(trimmed)) {
-                ui.printInfo(allocator, "read share URI from clipboard", .{});
-                return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
-            }
-        }
-        ui.printErr(allocator, "usage: knot share <port|host:port|unix:/path.sock|--sh> [--for 1h] [--once] [--qr] [--copy]", .{});
-        ui.printHintStderr(allocator, "guest: knot share '<knot-share://...>' [local_port|unix:/path.sock]", .{});
+        ui.printErr(allocator, "usage: knot p share serve <port|host:port|unix:/path.sock|--sh> [--for 1h] [--once] [--qr] [-c]", .{});
+        ui.printHintStderr(allocator, "examples: knot p share serve 3000 --for 2h --qr  |  knot p share serve --sh --once", .{});
         std.process.exit(2);
     }
 
@@ -379,7 +403,7 @@ pub fn handleShare(allocator: std.mem.Allocator, args: []const []const u8) !void
         compat.printStdout(allocator, "{s}\n", .{uri});
     } else {
         const st = ui.Style.init();
-        ui.printHeadingBadge(allocator, "knot share", srv.token.kind.asStr(), .pink, "zero-roster PQ single-target share");
+        ui.printHeadingBadge(allocator, "knot p share", srv.token.kind.asStr(), .pink, "zero-roster PQ single-target share");
         ui.printRule(allocator, 68);
         ui.printFactColored(allocator, "target", .ok, target_display);
         ui.printFactColored(allocator, "address", .info, srv.token.host_addr);
@@ -401,9 +425,9 @@ pub fn handleShare(allocator: std.mem.Allocator, args: []const []const u8) !void
         }
 
         compat.printStdout(allocator, "\n  {s}{s}{s}{s}\n\n", .{ st.ok(), st.bold(), uri, st.reset() });
-        ui.printHint(allocator, "guest connect: knot share '{s}'", .{uri});
+        ui.printHint(allocator, "guest connect: knot p share connect '{s}'", .{uri});
         if (srv.token.kind != .sh) {
-            ui.printHint(allocator, "raw stdio:     knot nc '{s}'", .{uri});
+            ui.printHint(allocator, "raw stdio:     knot p nc '{s}'", .{uri});
         }
         compat.writeStdout("\n");
     }
@@ -543,7 +567,7 @@ fn runShareGuest(
     }
 
     const st = ui.Style.init();
-    ui.printHeadingBadge(allocator, "knot share", tok.kind.asStr(), .pink, "connected (zero-roster PQ)");
+    ui.printHeadingBadge(allocator, "knot p share", tok.kind.asStr(), .pink, "connected (zero-roster PQ)");
     ui.printRule(allocator, 64);
     ui.printFactColored(allocator, "listen", .ok, listen_display);
     compat.printStdout(allocator, "  {s}route{s}          {s}{s}{s} {s}→{s} {s}{s}{s} ({s}shared {s}{s})\n", .{

@@ -21,13 +21,13 @@
 
 # Fleet & Universal Pipes
 
-- [SSH-over-QUIC, Parallel Fleet Run & File Copy](fleet/ssh-run-cp.md)
+- [Direct Peer SSH, Parallel Fleet Exec & File Copy](fleet/ssh-run-cp.md)
 - [Universal QUIC Pipes & Landlock Sandboxing](fleet/universal-pipes.md)
-- [Raw Netcat (`knot nc`) & Zero-Roster Sharing (`knot share`)](fleet/nc-and-share.md)
+- [Raw Netcat (`knot p nc`) & Zero-Roster Sharing (`knot p share`)](fleet/nc-and-share.md)
 
 # Observability & TUI
 
-- [Live TUI (`knot top`) & Event Log (`knot events`)](observability/top-and-events.md)
+- [Live TUI (`knot m top`) & Event Log (`knot n logs`)](observability/top-and-events.md)
 
 # Configuration & Deployment
 

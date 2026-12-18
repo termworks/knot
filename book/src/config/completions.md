@@ -1,14 +1,15 @@
 # Dynamic Shell Completions
 
-`knot` generates dynamic, live peer-aware tab completions for **`oslo`**, **`bash`**, **`zsh`**, and **`fish`**.
+`knot` generates dynamic, live peer-aware tab completions for **`oslo`**, **`bash`**, **`zsh`**, and **`fish`** under `knot n config completions`.
 
-Instead of static hardcoded subcommand lists, completions call the fast built-in `knot _complete` helper (which queries the live daemon socket or local `roster.lock` in ~1 ms) to complete:
+Completions call the built-in `knot _complete` helper (which queries the live daemon socket or local `roster.lock` in ~1 ms) to complete:
 
-- **Top-level commands AND live peer names** (for direct `knot <peer>` shorthand).
-- **Peer names** for `ssh`, `sh`, `ping`, `check`, `peer`, `peers`, `ls`, `revoke`, `proxy`, `facts`, `run`, `exit`.
-- **`<peer>:` targets** for `knot cp`.
-- **Registered pipe tools** (`desk`, `oslo`, `hexe`, `besa`, custom tools) for `knot pipe <peer> <TAB>` and `knot sync <TAB>`.
-- **Configured tunnel names + peers** for `knot tunnel up <TAB>`.
+- **Top-level groups (`n`, `m`, `w`, `p`) AND live peer names** (for direct `knot <peer>` SSH).
+- **Group subcommands** for `knot n <TAB>`, `knot m <TAB>`, `knot w <TAB>`, and `knot p <TAB>`.
+- **Peer names** for `m ls`, `m revoke`, `m ping`, `m facts`, `m acl check`, `w vpn exit`, `w proxy`, `p open`, `p nc`.
+- **`<peer>:` targets** for `knot p cp`.
+- **Registered pipe tools** for `knot p open <peer> <TAB>`.
+- **Configured tunnel names + peers** for `knot w tun up <TAB>`.
 
 ## Installing Completions
 
@@ -16,37 +17,36 @@ Instead of static hardcoded subcommand lists, completions call the fast built-in
 
 ```sh
 mkdir -p ~/.config/oslo/completions
-knot completions oslo > ~/.config/oslo/completions/knot.lua
+knot n config completions oslo > ~/.config/oslo/completions/knot.lua
 ```
 
 ### bash
 
 ```sh
 # Add to ~/.bashrc
-eval "$(knot completions bash)"
+eval "$(knot n config completions bash)"
 ```
 
 ### zsh
 
 ```sh
 # Add to ~/.zshrc (after compinit)
-eval "$(knot completions zsh)"
+eval "$(knot n config completions zsh)"
 ```
 
 ### fish
 
 ```sh
-knot completions fish > ~/.config/fish/completions/knot.fish
+knot n config completions fish > ~/.config/fish/completions/knot.fish
 ```
 
 ## Underlying `_complete` Helper
 
-You can also call `knot _complete` directly in your own scripts, fzf pickers, or shell widgets:
-
 ```sh
-knot _complete commands     # all built-in subcommands
-knot _complete peers        # active trusted peer names (excluding self)
-knot _complete peers-colon  # active peers formatted as `<name>:`
-knot _complete tools        # registered QUIC pipe tools
-knot _complete tunnels      # configured tunnel names + active peers
+knot _complete groups         # n, m, w, p
+knot _complete subcommands m  # subcommands for a group
+knot _complete peers          # active trusted peer names (excluding self)
+knot _complete peers-colon    # active peers formatted as `<name>:`
+knot _complete tools          # registered QUIC pipe tools
+knot _complete tunnels        # configured tunnel names + active peers
 ```

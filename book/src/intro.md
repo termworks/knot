@@ -10,12 +10,12 @@ One static musl binary, one unified UDP port (`7443`), zero control plane server
 |---|---|
 | **Hybrid Post-Quantum Mesh** | X-Wing (`MlKem768X25519`) key exchange, `ML-DSA-65 + Ed25519` mutual authentication, `AES-256-GCM` QUIC transport, `SHA3-256` / `HKDF-SHA3-256`, and MTU-safe 1150B UDP handshake chunking. |
 | **Zero-Trust Decentralized Roster** | Append-only `tw-roster/2` signed attestations gossiped peer-to-peer over QUIC Stream 0. No central coordination server, instant mesh-wide revocation, and signed auto-expiring peer leases (`--for 3d`). |
-| **Zero-Trace Guest Access** | `knot join --ephemeral` runs entirely in RAM with a throwaway identity, writes zero files to disk, auto-disconnects when its lease expires, and deletes its runtime socket on exit. |
+| **Zero-Trace Guest Access** | `knot m join --ephemeral` runs entirely in RAM with a throwaway identity, writes zero files to disk, auto-disconnects when its lease expires, and deletes its runtime socket on exit. |
 | **NAT Traversal & Blind Relays** | Automatic `libdice` STUN/ICE hole-punching, blind E2E-encrypted QUIC relay fallback with automatic `relay → direct` upgrade, sleep/wake & Wi-Fi roam recovery, and `libflux` HTTP/3 fallback. |
-| **SSH-over-QUIC & Fleet Ops** | Direct peer shorthand (`knot nova`), interactive PTY with `SIGWINCH`, parallel `knot run --all`, formatted `knot facts --all`, and `knot cp` with `-r` recursion, progress bars, and `-` stdio streaming. |
-| **Split-Tunnel L3 VPN & L4 Proxies** | Optional `knot0` TUN interface (`100.100.0.0/16` by default, configurable `--cidr`), strictly opt-in `--dns` MagicDNS (never touches system DNS by default), L4 port forwards (`knot tun up nova 5432`), and SOCKS5 (`knot proxy nova`). |
-| **Universal QUIC Pipes** | Authenticated, Landlock-sandboxed full-duplex QUIC streams (`0x20`) exposed to sibling tools (`desk`, `oslo`, `hexe`, `besa`) via `KNOT_PIPE_FD=3` or `stdio`. |
-| **Everyday CLI & Live TUI** | Interactive `knot top` dashboard with RTT sparklines, `knot events -f` log streaming, `--qr` / `--copy` invites, fuzzy peer matching, and dynamic `oslo`/`bash`/`zsh`/`fish` completions. |
+| **SSH-over-QUIC & Fleet Ops** | Direct peer shorthand (`knot nova`), remote exec (`knot nova -- <cmd>`), parallel fleet exec (`knot -- <cmd>`), formatted `knot m facts`, and `knot p cp` with `-r` recursion, progress bars, and `-` stdio streaming. |
+| **Split-Tunnel L3 VPN & L4 Proxies** | Optional `knot0` TUN interface (`100.100.0.0/16` by default, configurable `--cidr`), strictly opt-in `--dns` MagicDNS (never touches system DNS by default), L4 TCP/Unix forwards (`knot w tun up nova 5432`), and SOCKS5 (`knot w proxy nova`). |
+| **Universal QUIC Pipes** | Authenticated, Landlock-sandboxed full-duplex QUIC streams (`0x20`) via `knot p open`, raw streams (`knot p nc`), zero-roster shares (`knot p share`), and `KNOT_PIPE_FD=3` / `stdio` for sibling tools. |
+| **Everyday CLI & Live TUI** | 4 single-letter pillars (`n`, `m`, `w`, `p`), interactive `knot m top` dashboard with RTT sparklines, `knot n logs -f` event streaming, `--qr` / `--copy` invites, fuzzy peer matching, and dynamic `oslo`/`bash`/`zsh`/`fish` completions. |
 
 ## Architecture at a Glance
 

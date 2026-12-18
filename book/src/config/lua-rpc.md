@@ -14,7 +14,7 @@ Any local sibling tool (`oslo`, `hexe`, `term`, `magi`, `desk`, or your own Lua 
 `knot` embeds a zero-dependency Lua client stub (`knot.lua`):
 
 ```sh
-knot lua-api > ~/.config/oslo/lua/knot.lua
+knot n config lua-api > ~/.config/oslo/lua/knot.lua
 ```
 
 Usage from another Lua host:

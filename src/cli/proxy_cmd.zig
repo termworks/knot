@@ -39,8 +39,12 @@ fn installTunnelSignals() void {
 }
 
 pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    const sub = if (args.len > 0) args[0] else "list";
+    const sub = if (args.len > 0) args[0] else "ls";
     const rest = if (args.len > 0) args[1..] else args;
+
+    if (std.mem.eql(u8, sub, "expose")) {
+        return handleExpose(allocator, rest);
+    }
 
     var parsed = try cli.parse(allocator, rest, &.{ "config", "peer", "spec" });
     defer parsed.deinit();
@@ -50,20 +54,20 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
 
-    if (std.mem.eql(u8, sub, "list")) {
+    if (std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "list")) {
         const st = ui.Style.init();
         var cbuf: [24]u8 = undefined;
         ui.printHeadingBadge(
             allocator,
-            "knot tunnels",
+            "knot w tun",
             std.fmt.bufPrint(&cbuf, "{d} tunnels", .{rt.config.tunnels.items.len}) catch "tunnels",
             .warn,
-            "configured L4 QUIC port forwards",
+            "configured L4 QUIC forwards",
         );
         compat.writeStdout("\n");
         if (rt.config.tunnels.items.len == 0) {
             ui.printHint(allocator, "no tunnels configured in ~/.config/knot/init.lua", .{});
-            ui.printHint(allocator, "ad-hoc forward: knot tunnel up <peer> <local_port:host:port>", .{});
+            ui.printHint(allocator, "ad-hoc forward: knot w tun up <peer> <port|local:remote|unix:/a:unix:/b>", .{});
             return;
         }
         var owned: std.ArrayList([]u8) = .empty;
@@ -107,7 +111,7 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
             peer_q = parsed.positionals.items[0];
             spec = parsed.positionals.items[1];
         } else {
-            ui.printErr(allocator, "usage: knot tunnel up <name> | knot tunnel up <peer> <local_port:target_host:target_port>", .{});
+            ui.printErr(allocator, "usage: knot w tun up <name> | knot w tun up <peer> <spec>", .{});
             std.process.exit(2);
         }
 
@@ -249,7 +253,7 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         return;
     }
 
-    ui.printErr(allocator, "unknown tunnel subcommand: {s}", .{sub});
+    ui.printErr(allocator, "unknown tunnel subcommand: {s} (expected ls, up, or expose)", .{sub});
     std.process.exit(2);
 }
 
@@ -257,15 +261,15 @@ pub fn handleExpose(allocator: std.mem.Allocator, args: []const []const u8) !voi
     var parsed = try cli.parse(allocator, args, &.{ "config", "as", "allow" });
     defer parsed.deinit();
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot expose <local_port|unix:/path.sock> --as <name> [--allow TAG]", .{});
-        ui.printHintStderr(allocator, "examples: knot expose 8080 --as api  |  knot expose unix:/run/app.sock --as app", .{});
+        ui.printErr(allocator, "usage: knot w tun expose <local_port|unix:/path.sock> --as <name> [--allow TAG]", .{});
+        ui.printHintStderr(allocator, "examples: knot w tun expose 8080 --as api  |  knot w tun expose unix:/run/app.sock --as app", .{});
         std.process.exit(2);
     }
     const raw_target = parsed.positionals.items[0];
     const name = parsed.getValue("as") orelse "svc";
     const allow = parsed.getValue("allow") orelse "*";
     const st = ui.Style.init();
-    ui.printHeadingBadge(allocator, "knot expose", name, .warn, "Lua configuration snippet");
+    ui.printHeadingBadge(allocator, "knot w tun expose", name, .warn, "Lua configuration snippet");
     ui.printRule(allocator, 64);
     if (forward.isUnixSpec(raw_target)) {
         const sock_path = forward.stripUnixPrefix(raw_target);
@@ -278,7 +282,7 @@ pub fn handleExpose(allocator: std.mem.Allocator, args: []const []const u8) !voi
             st.accent(), st.reset(), st.ok(), name, st.reset(), st.info(), port, st.reset(), st.pink(), allow, st.reset(),
         });
     }
-    ui.printHint(allocator, "add this line to ~/.config/knot/init.lua and verify with `knot config check`", .{});
+    ui.printHint(allocator, "add this line to ~/.config/knot/init.lua and verify with `knot n config check`", .{});
 }
 
 pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -287,8 +291,8 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
 
     const peer_q = parsed.getValue("via") orelse blk: {
         if (parsed.positionals.items.len > 0) break :blk parsed.positionals.items[0];
-        ui.printErr(allocator, "usage: knot proxy <peer> [port|addr]  |  knot proxy --via <peer> [--socks5 127.0.0.1:1080]", .{});
-        ui.printHintStderr(allocator, "example: knot proxy nova 1080", .{});
+        ui.printErr(allocator, "usage: knot w proxy <peer> [port|addr]  |  knot w proxy --via <peer> [--socks5 127.0.0.1:1080]", .{});
+        ui.printHintStderr(allocator, "example: knot w proxy nova 1080", .{});
         std.process.exit(2);
     };
     var listen_owned: ?[]u8 = null;
