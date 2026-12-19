@@ -180,6 +180,10 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
             }
             while (!g_tunnel_stop.load(.acquire)) {
                 while (forward.acceptNonblock(listen_fd)) |cfd| {
+                    if (active.items.len >= 64) {
+                        compat.closeFd(cfd);
+                        continue;
+                    }
                     var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
                         compat.closeFd(cfd);
                         continue;
@@ -234,6 +238,10 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         while (!g_tunnel_stop.load(.acquire)) {
             try mgr.tick(10);
             while (forward.acceptNonblock(listen_fd)) |cfd| {
+                if (active.items.len >= 64) {
+                    compat.closeFd(cfd);
+                    continue;
+                }
                 const sid = forward.openProxyStream(allocator, &mgr, sess, mapping.remote.kind, mapping.remote.target, 5000) catch {
                     compat.closeFd(cfd);
                     continue;
@@ -316,6 +324,7 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     const hp = try wire.parseHostPort(listen, 1080);
     var srv = try socks5.Socks5Server.bind(allocator, hp.host, hp.port);
     defer srv.deinit();
+    installTunnelSignals();
 
     const sock = try p.socketFile();
     defer allocator.free(sock);
@@ -344,8 +353,12 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
             }
             active.deinit(allocator);
         }
-        while (true) {
+        while (!g_tunnel_stop.load(.acquire)) {
             while (forward.acceptTcpNonblock(srv.listen_fd)) |cfd| {
+                if (active.items.len >= 64) {
+                    compat.closeFd(cfd);
+                    continue;
+                }
                 var target = socks5.handshakeServer(allocator, cfd) catch {
                     compat.closeFd(cfd);
                     continue;
@@ -411,7 +424,7 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     defer mgr.deinit();
     const sess = try mgr.dial(ep, null, 5000);
 
-    while (true) {
+    while (!g_tunnel_stop.load(.acquire)) {
         try mgr.tick(10);
         srv.tick(&mgr, sess);
     }

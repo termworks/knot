@@ -20,6 +20,8 @@ pub const RouteTable = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(RouteEntry) = .empty,
     exit_peer_did: ?[]u8 = null,
+    local_overlay_net: [4]u8 = .{ 100, 100, 0, 0 },
+    local_overlay_prefix: u8 = 16,
 
     pub fn init(allocator: std.mem.Allocator) RouteTable {
         return .{ .allocator = allocator };
@@ -61,7 +63,7 @@ pub const RouteTable = struct {
             // Peer's signed advertised subnet CIDRs (rejecting catch-alls, martians, and overlay hijacks).
             for (peer.subnets.items) |cidr| {
                 const parsed = libvine.core.types.VinePrefix.parse(cidr) catch continue;
-                if (!isSafeSubnetPrefix(parsed)) continue;
+                if (!isSafeSubnetPrefixForOverlay(parsed, self.local_overlay_net, self.local_overlay_prefix)) continue;
                 try self.entries.append(self.allocator, .{
                     .prefix = parsed,
                     .peer_did = try self.allocator.dupe(u8, peer.did),
@@ -103,26 +105,47 @@ pub const RouteTable = struct {
         }
         return best_did;
     }
+    // Strict longest-prefix-match reverse-path verification prevents coarser routes from spoofing /32 peers.
     pub fn isAllowedSourceForPeer(self: *const RouteTable, src: [4]u8, peer_did: []const u8) bool {
-        const src_u32 = ipv4ToU32(src);
-        for (self.entries.items) |entry| {
-            if (!std.mem.eql(u8, entry.peer_did, peer_did)) continue;
-            if (prefixMatches(entry.prefix.network.octets, entry.prefix.prefix_len, src_u32)) {
-                return true;
-            }
-        }
-        return false;
+        const owner = self.lookupIpv4(src) orelse return false;
+        return std.mem.eql(u8, owner, peer_did);
     }
 };
 
-fn isSafeSubnetPrefix(p: libvine.core.types.VinePrefix) bool {
-    // Reject catch-all default/half-internet hijacks (< /8) and martian/overlay ranges.
+fn prefixMask(prefix_len: u8) u32 {
+    if (prefix_len == 0) return 0;
+    if (prefix_len >= 32) return 0xFFFF_FFFF;
+    const shift: u5 = @intCast(32 - prefix_len);
+    return @as(u32, 0xFFFF_FFFF) << shift;
+}
+
+fn prefixesOverlap(a_net: [4]u8, a_len: u8, b_net: [4]u8, b_len: u8) bool {
+    const min_len = @min(a_len, b_len);
+    if (min_len == 0) return true;
+    const mask = prefixMask(min_len);
+    return (ipv4ToU32(a_net) & mask) == (ipv4ToU32(b_net) & mask);
+}
+
+pub fn isSafeSubnetPrefixForOverlay(p: libvine.core.types.VinePrefix, ov_net: [4]u8, ov_len: u8) bool {
     if (p.prefix_len < 8 or p.prefix_len > 32) return false;
     const ip = p.network.octets;
-    if (ip[0] == 0 or ip[0] == 127 or ip[0] >= 224) return false;
-    if (ip[0] == 169 and ip[1] == 254) return false;
-    if (ip[0] == 100 and ip[1] == 100) return false;
+    const reserved = [_]struct { net: [4]u8, len: u8 }{
+        .{ .net = .{ 0, 0, 0, 0 }, .len = 8 },
+        .{ .net = .{ 127, 0, 0, 0 }, .len = 8 },
+        .{ .net = .{ 169, 254, 0, 0 }, .len = 16 },
+        .{ .net = .{ 100, 64, 0, 0 }, .len = 10 },
+        .{ .net = .{ 224, 0, 0, 0 }, .len = 4 },
+        .{ .net = .{ 240, 0, 0, 0 }, .len = 4 },
+        .{ .net = ov_net, .len = ov_len },
+    };
+    for (reserved) |r| {
+        if (prefixesOverlap(ip, p.prefix_len, r.net, r.len)) return false;
+    }
     return true;
+}
+
+fn isSafeSubnetPrefix(p: libvine.core.types.VinePrefix) bool {
+    return isSafeSubnetPrefixForOverlay(p, .{ 100, 100, 0, 0 }, 16);
 }
 
 fn ipv4ToU32(ip: [4]u8) u32 {
@@ -179,11 +202,19 @@ test "RouteTable longest-prefix-match for overlay, subnet, and exit node" {
     // Internet destination routes through exit node hive.
     try std.testing.expectEqualStrings(id_exit.did, rt.lookupIpv4(.{ 1, 1, 1, 1 }).?);
 
-    // Malicious /1 catch-all and loopback/metadata subnets are rejected.
+    // Malicious /1 catch-all and loopback/metadata/overlapping CGNAT subnets are rejected.
     try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("0.0.0.0/1")));
     try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("128.0.0.0/1")));
     try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("127.0.0.0/8")));
     try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("169.254.0.0/16")));
+    try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("169.0.0.0/8")));
+    try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("100.0.0.0/8")));
     try std.testing.expect(!isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("100.100.0.0/16")));
     try std.testing.expect(isSafeSubnetPrefix(try libvine.core.types.VinePrefix.parse("192.168.10.0/24")));
+
+    // Strict LPM RPF: exit node (0.0.0.0/0) cannot spoof another peer's /32 overlay IP or /24 subnet.
+    try std.testing.expect(rt.isAllowedSourceForPeer(.{ 1, 1, 1, 1 }, id_exit.did));
+    try std.testing.expect(rt.isAllowedSourceForPeer(.{ 100, 100, 1, 10 }, id_lan.did));
+    try std.testing.expect(!rt.isAllowedSourceForPeer(.{ 100, 100, 1, 10 }, id_exit.did));
+    try std.testing.expect(!rt.isAllowedSourceForPeer(.{ 192, 168, 10, 42 }, id_exit.did));
 }

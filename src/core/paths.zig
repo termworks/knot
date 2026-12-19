@@ -105,7 +105,7 @@ pub const Paths = struct {
 
     pub fn ensureRuntimeDir(self: *const Paths) !void {
         try compat.mkdirp(self.runtime_dir);
-        compat.chmod(self.runtime_dir, 0o700);
+        compat.chmod(self.runtime_dir, if (self.system_mode) 0o750 else 0o700);
     }
 
     pub fn ensureStateDirs(self: *const Paths) !void {

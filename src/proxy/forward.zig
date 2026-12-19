@@ -230,10 +230,16 @@ const ProxyState = enum {
 };
 
 pub const ActiveProxyStream = struct {
+    pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+    const HEADER_TIMEOUT_MS: i64 = 10_000;
+    const IDLE_TIMEOUT_MS: i64 = 300_000;
+
     allocator: std.mem.Allocator,
     session: *qs.PeerSession,
     stream_id: u64,
     state: ProxyState = .awaiting_header,
+    created_ms: i64,
+    last_active_ms: i64,
     rx_buf: std.ArrayList(u8) = .empty,
     local_fd: posix.socket_t = -1,
     quic_eof: bool = false,
@@ -241,10 +247,13 @@ pub const ActiveProxyStream = struct {
 
     pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActiveProxyStream {
         const s = try allocator.create(ActiveProxyStream);
+        const now = compat.monoMs();
         s.* = .{
             .allocator = allocator,
             .session = session,
             .stream_id = stream_id,
+            .created_ms = now,
+            .last_active_ms = now,
         };
         return s;
     }
@@ -255,10 +264,19 @@ pub const ActiveProxyStream = struct {
         self.allocator.destroy(self);
     }
 
-    pub const MAX_HEADER_BYTES: usize = 64 * 1024;
-
     pub fn tick(self: *ActiveProxyStream, mgr: *peer_mgr.PeerManager) bool {
         if (self.state == .done) return false;
+        const now = compat.monoMs();
+        if (self.state == .awaiting_header and (now - self.created_ms) > HEADER_TIMEOUT_MS) {
+            self.session.transport.closeStream(self.stream_id) catch {};
+            self.state = .done;
+            return false;
+        }
+        if ((now - self.last_active_ms) > IDLE_TIMEOUT_MS) {
+            self.session.transport.closeStream(self.stream_id) catch {};
+            self.state = .done;
+            return false;
+        }
 
         var tmp: [16384]u8 = undefined;
         if (!self.quic_eof) {
@@ -269,6 +287,7 @@ pub const ActiveProxyStream = struct {
                     break;
                 };
                 if (n == 0) break;
+                self.last_active_ms = now;
                 if (self.state == .awaiting_header) {
                     if (self.rx_buf.items.len + n > MAX_HEADER_BYTES + 4) {
                         self.session.transport.closeStream(self.stream_id) catch {};
@@ -332,6 +351,7 @@ pub const ActiveProxyStream = struct {
                         self.session.transport.closeStream(self.stream_id) catch {};
                         break;
                     }
+                    self.last_active_ms = now;
                     self.session.transport.sendOnStream(self.stream_id, tmp[0..rc]) catch {
                         self.state = .done;
                         break;
@@ -480,19 +500,54 @@ pub fn isBlockedProxyIpv4(addr_be: u32) bool {
     return false;
 }
 
+fn isForbiddenUnixPath(path: []const u8) bool {
+    if (std.mem.endsWith(u8, path, "/knot.sock") or std.mem.eql(u8, path, "knot.sock")) return true;
+    if (std.mem.startsWith(u8, path, "/run/knot") or std.mem.indexOf(u8, path, "/run/knot/") != null) return true;
+    if (std.mem.indexOf(u8, path, "/knot/knot.sock") != null) return true;
+    var tmp_rt_buf: [48]u8 = undefined;
+    if (std.fmt.bufPrint(&tmp_rt_buf, "/tmp/knot-{d}", .{compat.getUid()})) |tmp_rt| {
+        if (std.mem.eql(u8, path, tmp_rt) or (path.len > tmp_rt.len and std.mem.startsWith(u8, path, tmp_rt) and path[tmp_rt.len] == '/')) return true;
+    } else |_| {}
+    if (std.mem.eql(u8, path, "/var/run/docker.sock") or std.mem.eql(u8, path, "/run/docker.sock")) return true;
+    if (std.mem.startsWith(u8, path, "/run/dbus/") or std.mem.startsWith(u8, path, "/var/run/dbus/")) return true;
+    if (std.mem.startsWith(u8, path, "/proc/")) return true;
+    if (compat.getenv("KNOT_RUNTIME_DIR")) |rd| {
+        if (rd.len > 0 and std.mem.startsWith(u8, path, rd)) return true;
+    }
+    if (compat.getenv("KNOT_SOCKET")) |ks| {
+        if (ks.len > 0 and std.mem.eql(u8, path, ks)) return true;
+    }
+    if (compat.getenv("SSH_AUTH_SOCK")) |sa| {
+        if (sa.len > 0 and std.mem.eql(u8, path, sa)) return true;
+    }
+    if (compat.getenv("XDG_RUNTIME_DIR")) |xr| {
+        if (xr.len > 0 and std.mem.startsWith(u8, path, xr)) {
+            const rel = path[xr.len..];
+            if (std.mem.startsWith(u8, rel, "/knot") or std.mem.eql(u8, rel, "/bus") or std.mem.startsWith(u8, rel, "/keyring")) return true;
+        }
+    }
+    return false;
+}
+
 pub fn isForbiddenUnixTarget(allocator: std.mem.Allocator, raw_path: []const u8) bool {
     if (raw_path.len == 0) return true;
     if (std.mem.indexOfScalar(u8, raw_path, 0) != null) return true;
     const expanded = compat.expandTilde(allocator, raw_path) catch return true;
     defer allocator.free(expanded);
-    if (std.mem.endsWith(u8, expanded, "/knot.sock") or std.mem.eql(u8, expanded, "knot.sock")) return true;
-    if (std.mem.indexOf(u8, expanded, "/run/knot/") != null) return true;
-    if (std.mem.indexOf(u8, expanded, "/knot/knot.sock") != null) return true;
-    if (compat.getenv("KNOT_RUNTIME_DIR")) |rd| {
-        if (rd.len > 0 and std.mem.startsWith(u8, expanded, rd)) return true;
+    if (isForbiddenUnixPath(expanded)) return true;
+    if (compat.lstatPath(expanded)) |lst| {
+        if (lst.isLink()) return true;
     }
-    if (compat.getenv("KNOT_SOCKET")) |ks| {
-        if (ks.len > 0 and std.mem.eql(u8, expanded, ks)) return true;
+    if (compat.realpathAlloc(allocator, expanded)) |real| {
+        defer allocator.free(real);
+        if (isForbiddenUnixPath(real)) return true;
+    } else if (std.fs.path.dirname(expanded)) |parent| {
+        if (compat.realpathAlloc(allocator, parent)) |real_parent| {
+            defer allocator.free(real_parent);
+            const full_real = std.fmt.allocPrint(allocator, "{s}/{s}", .{ real_parent, std.fs.path.basename(expanded) }) catch return true;
+            defer allocator.free(full_real);
+            if (isForbiddenUnixPath(full_real)) return true;
+        }
     }
     return false;
 }
@@ -508,7 +563,7 @@ fn connectTcpSockaddr(sin: posix.sockaddr.in) !posix.socket_t {
     if (err != .SUCCESS) {
         if (err != .INPROGRESS) return error.ConnectFailed;
         var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-        const prc = linux.poll(&fds, 1, 1500);
+        const prc = linux.poll(&fds, 1, 500);
         if (linux.errno(prc) != .SUCCESS or prc <= 0) return error.ConnectFailed;
         var so_err: c_int = 0;
         var optlen: posix.socklen_t = @sizeOf(c_int);
@@ -540,7 +595,7 @@ pub fn connectUnixSocket(allocator: std.mem.Allocator, raw_path: []const u8) !po
     }
     if (err == .INPROGRESS) {
         var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-        const prc = linux.poll(&fds, 1, 1500);
+        const prc = linux.poll(&fds, 1, 500);
         if (linux.errno(prc) != .SUCCESS or prc <= 0) return error.ConnectFailed;
         var so_err: c_int = 0;
         var optlen: posix.socklen_t = @sizeOf(c_int);
@@ -550,7 +605,7 @@ pub fn connectUnixSocket(allocator: std.mem.Allocator, raw_path: []const u8) !po
     return fd;
 }
 
-fn writeNonblockWithRetry(fd: posix.fd_t, data: []const u8) !void {
+pub fn writeNonblockWithRetry(fd: posix.fd_t, data: []const u8) !void {
     var off: usize = 0;
     var retries: usize = 0;
     while (off < data.len) {
@@ -558,10 +613,10 @@ fn writeNonblockWithRetry(fd: posix.fd_t, data: []const u8) !void {
         const e = linux.errno(rc);
         if (e == .INTR) continue;
         if (e == .AGAIN) {
-            if (retries >= 50) return error.WriteFailed;
+            if (retries >= 3) return error.WriteFailed;
             retries += 1;
             var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-            _ = linux.poll(&fds, 1, 10);
+            _ = linux.poll(&fds, 1, 5);
             continue;
         }
         if (e != .SUCCESS or rc == 0) return error.WriteFailed;
@@ -606,10 +661,10 @@ pub fn openProxyStream(
 
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
-    const deadline = compat.nowMs() + @as(i64, timeout_ms);
+    const deadline = compat.monoMs() + @as(i64, timeout_ms);
     var tmp: [4096]u8 = undefined;
 
-    while (compat.nowMs() < deadline) {
+    while (compat.monoMs() < deadline) {
         try mgr.tick(5);
         while (true) {
             const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
@@ -664,7 +719,7 @@ pub const QuicBridge = struct {
                     break;
                 };
                 if (n == 0) break;
-                compat.writeAllFd(self.local_fd, tmp[0..n]) catch return false;
+                writeNonblockWithRetry(self.local_fd, tmp[0..n]) catch return false;
             }
         }
         return !(self.local_eof and self.quic_eof);
@@ -690,7 +745,7 @@ pub const FdBridge = struct {
                     _ = linux.shutdown(self.stream_fd, posix.SHUT.WR);
                     break;
                 }
-                compat.writeAllFd(self.stream_fd, tmp[0..rc]) catch return false;
+                writeNonblockWithRetry(self.stream_fd, tmp[0..rc]) catch return false;
             }
         }
         if (!self.stream_eof) {
@@ -704,7 +759,7 @@ pub const FdBridge = struct {
                     _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
                     break;
                 }
-                compat.writeAllFd(self.local_fd, tmp[0..rc]) catch return false;
+                writeNonblockWithRetry(self.local_fd, tmp[0..rc]) catch return false;
             }
         }
         return !(self.local_eof and self.stream_eof);
@@ -989,4 +1044,19 @@ test "Unix domain socket proxy stream forwards bytes and half-closes cleanly ove
         if (n > 0) try out.appendSlice(allocator, rbuf[0..n]);
     }
     try std.testing.expectEqualStrings("echo:hello-unix", out.items);
+}
+
+test "isForbiddenUnixTarget blocks symlinks, knot.sock, docker.sock, and dbus" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/knot/knot.sock"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/var/run/docker.sock"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/dbus/system_bus_socket"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/proc/1/fd/3"));
+    try std.testing.expect(!isForbiddenUnixTarget(allocator, "/tmp/normal-app-test.sock"));
+
+    const sym = "/tmp/knot-test-evil-symlink.sock";
+    compat.deleteFile(sym);
+    defer compat.deleteFile(sym);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink("/run/knot/knot.sock", sym)));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, sym));
 }

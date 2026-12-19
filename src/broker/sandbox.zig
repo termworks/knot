@@ -6,7 +6,36 @@ const compat = @import("../core/compat.zig");
 const config_mod = @import("../core/lua/config.zig");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn clearenv() c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+
+fn closeFdsFrom(start_fd: i32) void {
+    const rc = linux.syscall3(.close_range, @intCast(start_fd), std.math.maxInt(u32), 0);
+    if (linux.errno(rc) == .SUCCESS) return;
+    var fd_i: i32 = start_fd;
+    while (fd_i < 1024) : (fd_i += 1) compat.closeFd(fd_i);
+}
+
+fn sanitizeChildEnv(allocator: std.mem.Allocator) void {
+    const allow = [_][:0]const u8{
+        "PATH",          "HOME",           "USER",           "LOGNAME",
+        "TERM",          "LANG",           "LC_ALL",         "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+        "TMPDIR",
+    };
+    var saved: [allow.len]?[:0]u8 = @splat(null);
+    for (allow, 0..) |k, i| {
+        if (compat.getenv(k)) |v| {
+            saved[i] = allocator.dupeSentinel(u8, v, 0) catch null;
+        }
+    }
+    _ = clearenv();
+    for (allow, 0..) |k, i| {
+        if (saved[i]) |vz| {
+            _ = setenv(k.ptr, vz.ptr, 1);
+        }
+    }
+}
 
 pub const EnvPair = struct {
     key: []const u8,
@@ -189,9 +218,12 @@ pub fn spawnPiped(
         if (out_pipe[1] > 2) compat.closeFd(out_pipe[1]);
         if (err_pipe[0] > 2) compat.closeFd(err_pipe[0]);
         if (err_pipe[1] > 2) compat.closeFd(err_pipe[1]);
-        var fd_i: i32 = 3;
-        while (fd_i < 128) : (fd_i += 1) compat.closeFd(fd_i);
+        closeFdsFrom(3);
 
+        if (sandbox != null) {
+            sanitizeChildEnv(allocator);
+            compat.dropAmbientCaps();
+        }
         for (extra_env) |kv| {
             const kz = allocator.dupeSentinel(u8, kv.key, 0) catch continue;
             const vz = allocator.dupeSentinel(u8, kv.val, 0) catch continue;
@@ -268,9 +300,12 @@ pub fn spawnSocketPair(
                 if (dn > 3) compat.closeFd(dn);
             }
         }
-        var fd_i: i32 = 4;
-        while (fd_i < 128) : (fd_i += 1) compat.closeFd(fd_i);
+        closeFdsFrom(4);
 
+        if (sandbox != null) {
+            sanitizeChildEnv(allocator);
+            compat.dropAmbientCaps();
+        }
         _ = setenv("KNOT_PIPE_FD", "3", 1);
         for (extra_env) |kv| {
             const kz = allocator.dupeSentinel(u8, kv.key, 0) catch continue;

@@ -85,21 +85,42 @@ pub fn buildDnsResponse(
     const qend = pos + 4;
     const qname = name_buf[0..name_len];
 
-    // Match `<label>.<domain>`.
-    const suffix = try std.fmt.allocPrint(allocator, ".{s}", .{domain});
+    // Match `<label>.<domain>` case-insensitively; refuse out-of-bailiwick queries.
+    const suffix = try allocator.alloc(u8, 1 + domain.len);
     defer allocator.free(suffix);
+    suffix[0] = '.';
+    for (domain, 0..) |ch, i| suffix[1 + i] = std.ascii.toLower(ch);
 
     var matched_ips: std.ArrayList([4]u8) = .empty;
     defer matched_ips.deinit(allocator);
 
-    if (std.mem.endsWith(u8, qname, suffix) and qname.len > suffix.len) {
+    const in_zone = std.mem.endsWith(u8, qname, suffix) and qname.len > suffix.len;
+    if (in_zone) {
         const label = qname[0 .. qname.len - suffix.len];
         const now_sec = compat.nowSec();
+        // Prefer exact peer-name matches before falling back to tag group matches.
         for (roster.peers.items) |peer| {
             if (!peer.isActive(now_sec)) continue;
-            if (std.ascii.eqlIgnoreCase(peer.name, label) or peer.hasTag(label)) {
+            if (std.ascii.eqlIgnoreCase(peer.name, label)) {
                 if (wire.parseIpv4Literal(peer.overlay_ipv4)) |ip4| {
                     try matched_ips.append(allocator, ip4);
+                }
+            }
+        }
+        if (matched_ips.items.len == 0) {
+            for (roster.peers.items) |peer| {
+                if (!peer.isActive(now_sec)) continue;
+                var tag_hit = false;
+                for (peer.tags.items) |t| {
+                    if (std.ascii.eqlIgnoreCase(t, label)) {
+                        tag_hit = true;
+                        break;
+                    }
+                }
+                if (tag_hit) {
+                    if (wire.parseIpv4Literal(peer.overlay_ipv4)) |ip4| {
+                        try matched_ips.append(allocator, ip4);
+                    }
                 }
             }
         }
@@ -111,7 +132,7 @@ pub fn buildDnsResponse(
     var wpos: usize = qend;
     var written: u16 = 0;
     var truncated = false;
-    if (qtype == QTYPE_A) {
+    if (in_zone and qtype == QTYPE_A) {
         for (matched_ips.items) |ip4| {
             if (wpos + 16 > out.len) {
                 truncated = true;
@@ -130,9 +151,11 @@ pub fn buildDnsResponse(
         }
     }
 
-    const rcode: u16 = if (matched_ips.items.len > 0) 0 else 3;
+    const rd_bit: u16 = hdr_flags & 0x0100;
+    const aa_bit: u16 = if (in_zone) 0x0400 else 0;
+    const rcode: u16 = if (!in_zone) 5 else if (matched_ips.items.len > 0) 0 else 3;
     const tc_bit: u16 = if (truncated) 0x0200 else 0;
-    const flags: u16 = 0x8400 | tc_bit | rcode;
+    const flags: u16 = 0x8000 | aa_bit | tc_bit | rd_bit | rcode;
     std.mem.writeInt(u16, out[2..4], flags, .big);
     std.mem.writeInt(u16, out[4..6], 1, .big);
     std.mem.writeInt(u16, out[6..8], written, .big);
@@ -205,4 +228,13 @@ test "Slice 4: MagicDNS resolves <peer>.knot, <tag>.knot, and NXDOMAIN for revok
     const resp3 = try buildDnsResponse(allocator, qbuf[0..qlen], "knot", &roster, &rbuf);
     try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, resp3[2..4], .big) & 0x0F);
     try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, resp3[6..8], .big));
+
+    // 4. Out-of-bailiwick query returns REFUSED (RCODE=5) with AA=0 and echoes RD=1.
+    const qlen4 = buildTestQuery("example.com", QTYPE_A, &qbuf);
+    qbuf[2] = 0x01; // RD=1
+    const resp4 = try buildDnsResponse(allocator, qbuf[0..qlen4], "knot", &roster, &rbuf);
+    const flags4 = std.mem.readInt(u16, resp4[2..4], .big);
+    try std.testing.expectEqual(@as(u16, 5), flags4 & 0x0F);
+    try std.testing.expectEqual(@as(u16, 0), flags4 & 0x0400); // AA=0
+    try std.testing.expectEqual(@as(u16, 0x0100), flags4 & 0x0100); // RD=1
 }

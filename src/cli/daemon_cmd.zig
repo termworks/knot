@@ -7,6 +7,7 @@ const cli = @import("../core/cli.zig");
 const ui = @import("../core/ui.zig");
 const lua_runtime = @import("../core/lua/runtime.zig");
 const lua_rpc = @import("../core/lua/rpc.zig");
+const config_mod = @import("../core/lua/config.zig");
 const identity_mod = @import("../mesh/identity.zig");
 const roster_mod = @import("../mesh/roster.zig");
 const invite_mod = @import("../mesh/invite.zig");
@@ -218,8 +219,8 @@ fn ensurePeerSession(
             if (mgr.dial(peer.endpoints.items[0], null, 2500)) |s| return s else |_| {}
         }
         if (disp.relay_client.triggerPunch(mgr, &disp.ice_mgr, peer.did)) |_| {
-            const deadline = compat.nowMs() + 3500;
-            while (compat.nowMs() < deadline) {
+            const deadline = compat.monoMs() + 3500;
+            while (compat.monoMs() < deadline) {
                 try mgr.tick(15);
                 disp.tick(mgr);
                 if (mgr.findSessionByDid(peer.did)) |s| return s;
@@ -227,8 +228,8 @@ fn ensurePeerSession(
         } else |_| {}
         // Direct ICE failed or timed out: fall back to blind E2E relay tunnel through gate.
         if (disp.relay_client.initiateBridge(mgr, peer.did)) |_| {
-            const rdl = compat.nowMs() + 4000;
-            while (compat.nowMs() < rdl) {
+            const rdl = compat.monoMs() + 4000;
+            while (compat.monoMs() < rdl) {
                 try mgr.tick(15);
                 disp.tick(mgr);
                 if (mgr.findSessionByDid(peer.did)) |s| return s;
@@ -474,6 +475,18 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     else
         invite_mod.InviteStore.init(allocator);
     defer invites.deinit();
+    defer {
+        if (roster_path) |rp| {
+            const rl = compat.FileLock.acquire(allocator, rp);
+            defer if (rl) |l| l.release();
+            roster.save(rp) catch {};
+        }
+        if (invites_path) |ip| {
+            const il = compat.FileLock.acquire(allocator, ip);
+            defer if (il) |l| l.release();
+            invites.save(ip) catch {};
+        }
+    }
 
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, parsed.getValue("listen"));
     defer mgr.deinit();
@@ -527,7 +540,7 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     const sock_path = try p.socketFile();
     defer allocator.free(sock_path);
-    const ipc_fd = try client.bindUnixSocket(sock_path);
+    const ipc_fd = try client.bindUnixSocketMode(sock_path, !userspace);
     defer {
         compat.closeFd(ipc_fd);
         compat.deleteFile(sock_path);
@@ -557,17 +570,31 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     }
     ui.printFact(allocator, "socket", sock_path);
 
-    // Optional startup --join <uri> (ideal for one-command --ephemeral guest sessions).
-    if (parsed.getValue("join")) |join_uri| {
+    // Optional startup --join <uri|-|env> (ideal for one-command --ephemeral guest sessions).
+    if (parsed.getValue("join")) |raw_join| {
+        var owned_join: ?[]u8 = null;
+        defer if (owned_join) |oj| {
+            std.crypto.secureZero(u8, oj);
+            allocator.free(oj);
+        };
+        const join_uri: []const u8 = if (std.mem.eql(u8, raw_join, "-")) blk: {
+            const raw = try compat.readAllFd(allocator, posix.STDIN_FILENO, 16 * 1024);
+            owned_join = raw;
+            break :blk std.mem.trim(u8, raw, " \t\r\n'\"");
+        } else if (std.mem.eql(u8, raw_join, "env")) blk: {
+            const ev = compat.getenv("KNOT_INVITE_URI") orelse return error.MissingInviteUri;
+            break :blk std.mem.trim(u8, ev, " \t\r\n'\"");
+        } else raw_join;
+
         var tok = try invite_mod.InviteToken.fromUri(allocator, join_uri);
         defer tok.deinit(allocator);
         if (!tok.verify(allocator)) {
             ui.printErr(allocator, "invite token signature invalid or expired", .{});
-            std.process.exit(1);
+            return error.InvalidInviteSignature;
         }
         const sess = mgr.dial(tok.inviter_addr, &tok, 5000) catch |err| {
             ui.printErr(allocator, "startup join failed ({s}): {s}", .{ tok.inviter_addr, @errorName(err) });
-            std.process.exit(1);
+            return err;
         };
         if (tok.peer_ttl_sec > 0) {
             var dbuf: [32]u8 = undefined;
@@ -596,12 +623,12 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         bridged_streams.deinit(allocator);
     }
 
-    var last_loop_ms = compat.nowMs();
+    var last_loop_ms = compat.monoMs();
     var last_relay_retry_ms = last_loop_ms;
     var last_iface_refresh_ms = last_loop_ms;
 
     while (!g_stop_requested.load(.acquire)) {
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         // Detect system sleep/wake jumps (>5s stall) and re-probe network immediately.
         if (now - last_loop_ms > 5_000) {
             disp.ice_mgr.refreshHostCandidates() catch {};
@@ -637,7 +664,7 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         }
 
         // Accept new local Unix-socket IPC clients (non-blocking, capped at 8).
-        while (client.acceptUnixVerified(ipc_fd, true) catch null) |cfd| {
+        while (client.acceptUnixVerifiedMode(ipc_fd, true, !userspace) catch null) |cfd| {
             if (ipc_clients.items.len >= 8) {
                 compat.closeFd(cfd);
                 continue;
@@ -685,8 +712,6 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         }
     }
 
-    if (roster_path) |rp| roster.save(rp) catch {};
-    if (invites_path) |ip| invites.save(ip) catch {};
     ui.printOk(allocator, "{s}", .{if (ephemeral) "ephemeral knot session closed (zero trace left on disk)" else "knot daemon stopped cleanly"});
 }
 
@@ -717,7 +742,7 @@ pub fn dispatchIpcRequest(
 
     // Check existing live daemon session or trigger ICE hole-punch when checking a peer.
     if (std.mem.eql(u8, call_name, "verbs")) {
-        return allocator.dupe(u8, "{\"ok\":true,\"n\":1,\"result\":[[\"verbs\",\"client\",\"session\",\"status\",\"id\",\"peers\",\"peer\",\"events\",\"ping\",\"routes\",\"tunnels\",\"tools\",\"admin.punch\",\"fleet.exec\"]]}");
+        return allocator.dupe(u8, "{\"ok\":true,\"n\":1,\"result\":[[\"verbs\",\"client\",\"session\",\"status\",\"id\",\"peers\",\"peer\",\"events\",\"ping\",\"routes\",\"tunnels\",\"tools\",\"admin.invite\",\"admin.punch\",\"fleet.exec\"]]}");
     }
     if (std.mem.eql(u8, call_name, "client")) {
         var out: std.ArrayList(u8) = .empty;
@@ -910,12 +935,12 @@ pub fn dispatchIpcRequest(
     if (std.mem.eql(u8, call_name, "ping")) {
         const query = if (arg_v) |a| (if (a == .string) a.string else if (a == .object) (getStr(a.object, "peer") orelse "") else "") else "";
         const sess = try ensurePeerSession(mgr, disp, query);
-        const start_ms = compat.nowMs();
+        const start_ms = compat.monoMs();
         var pbuf: [96]u8 = undefined;
         const ping_msg = try std.fmt.bufPrint(&pbuf, "{{\"type\":\"ping\",\"ts\":{d}}}", .{start_ms});
         try sess.sendCtrlJson(ping_msg);
         const deadline = start_ms + 2500;
-        while (compat.nowMs() < deadline) {
+        while (compat.monoMs() < deadline) {
             try mgr.tick(10);
             disp.tick(mgr);
             if (sess.last_pong_ms >= start_ms) break;
@@ -937,6 +962,85 @@ pub fn dispatchIpcRequest(
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{sess.rtt_ms}));
         try out.appendSlice(allocator, ",\"endpoint\":");
         try wire.jsonEscapeAppend(allocator, &out, ep_str);
+        try out.appendSlice(allocator, "}]}");
+        return out.toOwnedSlice(allocator);
+    }
+    if (std.mem.eql(u8, call_name, "admin.invite")) {
+        const obj = if (arg_v) |a| (if (a == .object) a.object else return error.InvalidArg) else return error.MissingArg;
+        const req_addr = getStr(obj, "addr") orelse "";
+        const req_name = getStr(obj, "name") orelse "";
+        const req_role = if (getStr(obj, "role")) |r| config_mod.NodeRole.parse(r) else .peer;
+        const ttl_sec: i64 = blk: {
+            if (obj.get("ttl_sec")) |v| if (v == .integer and v.integer > 0 and v.integer <= 365 * 86400 * 10) break :blk v.integer;
+            break :blk 15 * 60;
+        };
+        const peer_ttl_sec: i64 = blk: {
+            if (obj.get("peer_ttl_sec")) |v| if (v == .integer and v.integer > 0 and v.integer <= 365 * 86400 * 10) break :blk v.integer;
+            break :blk 0;
+        };
+
+        var tags_list: std.ArrayList([]const u8) = .empty;
+        defer tags_list.deinit(allocator);
+        if (obj.get("tags")) |tv| if (tv == .array) {
+            for (tv.array.items) |it| if (it == .string) try tags_list.append(allocator, it.string);
+        };
+        var allow_list: std.ArrayList([]const u8) = .empty;
+        defer allow_list.deinit(allocator);
+        if (obj.get("allow")) |av| if (av == .array) {
+            for (av.array.items) |it| if (it == .string) try allow_list.append(allocator, it.string);
+        };
+
+        var auto_addr: ?[]u8 = null;
+        defer if (auto_addr) |a| allocator.free(a);
+        const resolved_addr: []const u8 = if (req_addr.len > 0) req_addr else blk: {
+            if (disp.ice_mgr.srflx_str) |sr| if (sr.len > 0) break :blk sr;
+            if (rt.config.relays.items.len > 0) break :blk rt.config.relays.items[0];
+            const hp = try wire.parseHostPort(mgr.listen_addr, 7443);
+            const host = if (std.mem.eql(u8, hp.host, "0.0.0.0")) "127.0.0.1" else hp.host;
+            auto_addr = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, hp.port });
+            break :blk auto_addr.?;
+        };
+
+        var tok = try invite_mod.mintInvite(allocator, mgr.identity, .{
+            .inviter_addr = resolved_addr,
+            .name = req_name,
+            .role = req_role,
+            .tags = tags_list.items,
+            .allow = allow_list.items,
+            .ttl_sec = ttl_sec,
+            .peer_ttl_sec = peer_ttl_sec,
+        });
+        defer tok.deinit(allocator);
+
+        if (mgr.invites_path) |ip| {
+            const inv_lock = compat.FileLock.acquire(allocator, ip);
+            defer if (inv_lock) |l| l.release();
+            if (invite_mod.InviteStore.load(allocator, ip)) |fresh| {
+                mgr.invites.deinit();
+                mgr.invites.* = fresh;
+            } else |_| {}
+            try mgr.invites.add(try tok.clone(allocator));
+            try mgr.invites.save(ip);
+        } else {
+            try mgr.invites.add(try tok.clone(allocator));
+        }
+
+        const uri = try tok.toUri(allocator);
+        defer {
+            std.crypto.secureZero(u8, uri);
+            allocator.free(uri);
+        }
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var nbuf: [32]u8 = undefined;
+        try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[{\"id\":");
+        try wire.jsonEscapeAppend(allocator, &out, tok.id);
+        try out.appendSlice(allocator, ",\"uri\":");
+        try wire.jsonEscapeAppend(allocator, &out, uri);
+        try out.appendSlice(allocator, ",\"addr\":");
+        try wire.jsonEscapeAppend(allocator, &out, resolved_addr);
+        try out.appendSlice(allocator, ",\"peer_ttl\":");
+        try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{peer_ttl_sec}));
         try out.appendSlice(allocator, "}]}");
         return out.toOwnedSlice(allocator);
     }
@@ -997,8 +1101,8 @@ pub fn dispatchIpcRequest(
             return out.toOwnedSlice(allocator);
         }
         try disp.relay_client.triggerPunch(mgr, &disp.ice_mgr, peer.did);
-        const deadline = compat.nowMs() + 4500;
-        while (compat.nowMs() < deadline) {
+        const deadline = compat.monoMs() + 4500;
+        while (compat.monoMs() < deadline) {
             try mgr.tick(15);
             disp.tick(mgr);
             if (mgr.findSessionByDid(peer.did)) |sess| {

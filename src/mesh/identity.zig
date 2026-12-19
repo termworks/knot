@@ -118,9 +118,9 @@ pub const NodeIdentity = struct {
             short_hex[4..8],
         });
 
-        return .{
+        var out = NodeIdentity{
             .allocator = allocator,
-            .seed = seed,
+            .seed = @splat(0),
             .key_pair = kp,
             .mldsa_kp = mldsa_kp,
             .pq_pub_bytes = pq_pub_bytes,
@@ -137,6 +137,8 @@ pub const NodeIdentity = struct {
             .overlay_ipv6_str = ip6_buf,
             .overlay_ipv6_len = ip6_s.len,
         };
+        _ = &out;
+        return out;
     }
 
     pub fn deinit(self: *NodeIdentity) void {

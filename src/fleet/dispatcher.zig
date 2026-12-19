@@ -46,6 +46,9 @@ pub const StreamDispatcher = struct {
     pub const MAX_SSH_STREAMS: usize = 32;
     pub const MAX_PIPE_STREAMS: usize = 32;
     pub const MAX_PROXY_STREAMS: usize = 64;
+    pub const MAX_PER_PEER_SSH: usize = 8;
+    pub const MAX_PER_PEER_PIPE: usize = 8;
+    pub const MAX_PER_PEER_PROXY: usize = 16;
 
     pub fn deinit(self: *StreamDispatcher) void {
         if (self.mgr_ref) |m| {
@@ -74,6 +77,7 @@ pub const StreamDispatcher = struct {
     pub fn attach(self: *StreamDispatcher, mgr: *peer_mgr.PeerManager) void {
         self.mgr_ref = mgr;
         self.ice_mgr.local_port = mgr.bound_port;
+        self.ice_mgr.allow_public_stun = (mgr.config.node_role == .relay);
         self.ice_mgr.refreshHostCandidates() catch {};
         mgr.hook_ctx = self;
         mgr.on_stream = onStreamCallback;
@@ -176,7 +180,11 @@ pub const StreamDispatcher = struct {
         }
         switch (kind) {
             .ssh => {
-                if (self.ssh_streams.items.len >= MAX_SSH_STREAMS) {
+                var per_peer: usize = 0;
+                for (self.ssh_streams.items) |it| if (it.session == session) {
+                    per_peer += 1;
+                };
+                if (self.ssh_streams.items.len >= MAX_SSH_STREAMS or per_peer >= MAX_PER_PEER_SSH) {
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
@@ -184,7 +192,11 @@ pub const StreamDispatcher = struct {
                 self.ssh_streams.append(self.allocator, s) catch s.deinit();
             },
             .pipe => {
-                if (self.pipe_streams.items.len >= MAX_PIPE_STREAMS) {
+                var per_peer: usize = 0;
+                for (self.pipe_streams.items) |it| if (it.session == session) {
+                    per_peer += 1;
+                };
+                if (self.pipe_streams.items.len >= MAX_PIPE_STREAMS or per_peer >= MAX_PER_PEER_PIPE) {
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
@@ -192,7 +204,11 @@ pub const StreamDispatcher = struct {
                 self.pipe_streams.append(self.allocator, p) catch p.deinit();
             },
             .proxy => {
-                if (self.proxy_streams.items.len >= MAX_PROXY_STREAMS) {
+                var per_peer: usize = 0;
+                for (self.proxy_streams.items) |it| if (it.session == session) {
+                    per_peer += 1;
+                };
+                if (self.proxy_streams.items.len >= MAX_PROXY_STREAMS or per_peer >= MAX_PER_PEER_PROXY) {
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
@@ -710,12 +726,14 @@ test "3-node relay-signaled libdice STUN + ICE hole-punch establishes direct P2P
     var disp_tron = StreamDispatcher.init(allocator);
     defer disp_tron.deinit();
     disp_tron.attach(&mgr_tron);
+    disp_tron.ice_mgr.allow_loopback_ice = true;
 
     var mgr_nova = try peer_mgr.PeerManager.init(allocator, &id_nova, &cfg_nova, &r_nova, &inv_nova, "127.0.0.1:0");
     defer mgr_nova.deinit();
     var disp_nova = StreamDispatcher.init(allocator);
     defer disp_nova.deinit();
     disp_nova.attach(&mgr_nova);
+    disp_nova.ice_mgr.allow_loopback_ice = true;
 
     // Mint invites on gate for tron and nova.
     var tok_tron = try invite_mod.mintInvite(allocator, &id_gate, .{
@@ -891,8 +909,8 @@ test "3-node blind relay data-plane fallback bridges E2E encrypted QUIC exec whe
     _ = try mgr_b.dial(mgr_gate.listen_addr, &tok_b, 2000);
 
     // Prevent auto direct ICE punching in this test so we isolate pure blind relay data-plane tunneling.
-    disp_a.relay_client.last_auto_punch_ms = compat.nowMs() + 60_000;
-    disp_b.relay_client.last_auto_punch_ms = compat.nowMs() + 60_000;
+    disp_a.relay_client.last_auto_punch_ms = compat.monoMs() + 60_000;
+    disp_b.relay_client.last_auto_punch_ms = compat.monoMs() + 60_000;
 
     var b_ctx = LoopCtx{ .mgr = &mgr_b, .disp = &disp_b, .stop = &stop };
     const th_b = try std.Thread.spawn(.{}, LoopCtx.run, .{&b_ctx});

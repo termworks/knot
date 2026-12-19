@@ -58,6 +58,8 @@ pub const PeerManager = struct {
     pending_dials: std.AutoHashMap(u64, *PendingDial),
     reassembler: wire.HandshakeReassembler,
     handshake_rl: wire.RateLimiter = wire.RateLimiter.init(12, 250),
+    global_handshake_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(40, 25),
+    global_frag_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(256, 4),
     join_rl: wire.RateLimiter = wire.RateLimiter.init(4, 1500),
     reject_rl: wire.RateLimiter = wire.RateLimiter.init(3, 1000),
     replay_cache: wire.ReplayCache = .{},
@@ -104,7 +106,7 @@ pub const PeerManager = struct {
             .sessions = std.AutoHashMap(u64, *qs.PeerSession).init(allocator),
             .pending_dials = std.AutoHashMap(u64, *PendingDial).init(allocator),
             .reassembler = wire.HandshakeReassembler.init(allocator),
-            .last_keepalive_ms = compat.nowMs(),
+            .last_keepalive_ms = compat.monoMs(),
         };
     }
 
@@ -332,7 +334,7 @@ pub const PeerManager = struct {
             newly_revoked.deinit(self.allocator);
         }
 
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         const do_ping = (now - self.last_keepalive_ms) >= 5000;
         if (do_ping) self.last_keepalive_ms = now;
 
@@ -464,6 +466,7 @@ pub const PeerManager = struct {
     fn handleUdpPacket(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
         const b0 = data[0];
         if (b0 == wire.PACKET_HANDSHAKE_FRAG) {
+            if (!self.global_frag_rl.allow(compat.monoMs())) return;
             if (self.reassembler.feed(data, src) catch null) |full| {
                 defer self.allocator.free(full);
                 if (full.len > 0) {
@@ -490,7 +493,7 @@ pub const PeerManager = struct {
             const key = qs.cidToU64(dcid);
             if (self.sessions.get(key)) |sess| {
                 sess.transport.feedPacket(data, src) catch return;
-                sess.last_rx_ms = compat.nowMs();
+                sess.last_rx_ms = compat.monoMs();
             }
             return;
         }
@@ -500,15 +503,12 @@ pub const PeerManager = struct {
         }
     }
 
-    fn reloadInvitesIfChanged(self: *PeerManager) void {
+    fn reloadInvitesIfChangedUnlocked(self: *PeerManager) void {
         const ip = self.invites_path orelse return;
         const st = compat.statPath(ip) orelse return;
         if (st.mtime_sec == self.invites_mtime_sec and st.mtime_nsec == self.invites_mtime_nsec and st.size == self.invites_size) {
             return;
         }
-        const lock = compat.FileLock.acquire(self.allocator, ip);
-        defer if (lock) |l| l.release();
-
         if (invite_mod.InviteStore.load(self.allocator, ip)) |disk_store| {
             var mutable_disk = disk_store;
             defer mutable_disk.deinit();
@@ -523,16 +523,30 @@ pub const PeerManager = struct {
         } else |_| {}
     }
 
-    fn handleClientHello(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
-        const now_ms = compat.nowMs();
-        if (!self.handshake_rl.allow(src, now_ms)) return;
-        if (!self.replay_cache.checkAndInsert(data, now_ms)) return;
+    fn hasInviteId(self: *const PeerManager, id: []const u8) bool {
+        if (id.len == 0) return false;
+        for (self.invites.tokens.items) |t| {
+            if (std.mem.eql(u8, t.id, id)) return true;
+        }
+        return false;
+    }
 
-        // Pre-crypto filter: drop unknown internet callers before expensive PQ signature verification.
+    fn handleClientHello(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
+        const now_ms = compat.monoMs();
+        if (!self.global_handshake_rl.allow(now_ms)) return;
+        if (!self.handshake_rl.allow(src, now_ms)) return;
+
+        // Pre-crypto filter: check timestamp freshness and known DID/invite ID before PQ verification.
         const meta = qs.ClientHello.peekMeta(data) catch return;
         if (meta.mode == .share) return;
         if (meta.mode == .join) {
             if (!self.join_rl.allow(src, now_ms)) return;
+            if (self.invites_path) |ip| {
+                const lock = compat.FileLock.acquire(self.allocator, ip);
+                defer if (lock) |l| l.release();
+                self.reloadInvitesIfChangedUnlocked();
+            }
+            if (!self.hasInviteId(meta.invite_id)) return;
         } else {
             if (!self.config.auto_trust and
                 !self.roster.isTrustedDid(meta.did) and
@@ -554,16 +568,15 @@ pub const PeerManager = struct {
         if (self.roster.isRevokedDid(ch.client_did)) {
             status = .rejected_revoked;
         } else if (ch.mode == .join) {
-            self.reloadInvitesIfChanged();
             const inv_lock = if (self.invites_path) |ip| compat.FileLock.acquire(self.allocator, ip) else null;
             defer if (inv_lock) |l| l.release();
+            self.reloadInvitesIfChangedUnlocked();
             redeemed_invite = self.invites.redeem(ch.invite_id, ch.client_did, &ch.client_kem_pub, &ch.client_pq_pub, ch.client_nonce, ch.invite_proof);
             if (redeemed_invite == null) {
                 return;
             }
-            // Persist single-use invite consumption before transmitting ServerHello.
-            self.persistInvites();
             if (self.invites_path) |ip| {
+                self.invites.save(ip) catch return;
                 if (compat.statPath(ip)) |st| {
                     self.invites_mtime_sec = st.mtime_sec;
                     self.invites_mtime_nsec = st.mtime_nsec;
@@ -580,6 +593,8 @@ pub const PeerManager = struct {
             }
         }
 
+        // Insert into ReplayCache only after full cryptographic + trust/invite verification.
+        if (!self.replay_cache.checkAndInsert(data, now_ms)) return;
         if (status != .ok and !self.reject_rl.allow(src, now_ms)) return;
 
         var enc = qs.encapsulateToClient(ch.client_kem_pub) catch return;
@@ -706,36 +721,25 @@ pub const PeerManager = struct {
         defer sh.deinit(self.allocator);
 
         if (pd.expected_did) |exp| {
-            if (!std.mem.eql(u8, exp, sh.server_did)) {
-                pd.rejected_status = .rejected_bad_sig;
-                return;
-            }
+            // Silently ignore rogue ServerHello packets from unexpected DIDs.
+            if (!std.mem.eql(u8, exp, sh.server_did)) return;
         }
         if (pd.expected_pq_pin) |pin| {
-            if (!identity_mod.verifyPqPin(self.allocator, sh.server_did, &sh.server_pq_pub, pin)) {
-                pd.rejected_status = .rejected_bad_sig;
-                return;
-            }
-        }
-        if (sh.status != .ok) {
-            pd.rejected_status = sh.status;
-            return;
+            if (!identity_mod.verifyPqPin(self.allocator, sh.server_did, &sh.server_pq_pub, pin)) return;
         }
         if (!pd.is_join) {
             if (self.roster.isRevokedDid(sh.server_did) or self.roster.isExpiredDid(sh.server_did)) {
                 pd.rejected_status = .rejected_revoked;
                 return;
             }
-            if (!self.roster.isTrustedDid(sh.server_did) and !self.config.auto_trust) {
-                pd.rejected_status = .rejected_untrusted;
-                return;
-            }
+            if (!self.roster.isTrustedDid(sh.server_did) and !self.config.auto_trust) return;
             if (self.roster.findPeerByDid(sh.server_did)) |peer| {
-                if (!peer.matchesPqPub(sh.server_pq_pub)) {
-                    pd.rejected_status = .rejected_bad_sig;
-                    return;
-                }
+                if (!peer.matchesPqPub(sh.server_pq_pub)) return;
             }
+        }
+        if (sh.status != .ok) {
+            pd.rejected_status = sh.status;
+            return;
         }
 
         var shared = qs.decapsulateFromServer(pd.kem_sk, sh.server_kem_ct) catch return;
@@ -801,9 +805,12 @@ pub const PeerManager = struct {
         if (std.mem.eql(u8, t_val.string, "pong")) {
             if (parsed.value.object.get("ts")) |ts| {
                 if (ts == .integer) {
-                    const now_ms = compat.nowMs();
-                    const diff = now_ms - ts.integer;
-                    sess.rtt_ms = if (diff >= 0 and diff < 60_000) @intCast(diff) else 0;
+                    const now_ms = compat.monoMs();
+                    if (std.math.sub(i64, now_ms, ts.integer)) |diff| {
+                        sess.rtt_ms = if (diff >= 0 and diff < 60_000) @intCast(diff) else 0;
+                    } else |_| {
+                        sess.rtt_ms = 0;
+                    }
                     sess.last_pong_ms = now_ms;
                 }
             }

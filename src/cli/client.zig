@@ -15,6 +15,10 @@ fn isSharedDir(p: []const u8) bool {
 }
 
 pub fn bindUnixSocket(path: []const u8) !posix.socket_t {
+    return bindUnixSocketMode(path, false);
+}
+
+pub fn bindUnixSocketMode(path: []const u8, allow_group: bool) !posix.socket_t {
     if (std.fs.path.dirname(path)) |parent| {
         try compat.mkdirp(parent);
         const st = compat.lstatPath(parent) orelse return error.InvalidRuntimeDir;
@@ -22,7 +26,7 @@ pub fn bindUnixSocket(path: []const u8) !posix.socket_t {
         if (!isSharedDir(parent)) {
             const my_uid = compat.getUid();
             if (st.uid != my_uid and my_uid != 0) return error.InvalidRuntimeDir;
-            compat.chmod(parent, 0o700);
+            compat.chmod(parent, if (allow_group) 0o750 else 0o700);
         }
     }
     compat.deleteFile(path);
@@ -33,11 +37,11 @@ pub fn bindUnixSocket(path: []const u8) !posix.socket_t {
     errdefer compat.closeFd(fd);
 
     var addr = makeUnixAddr(path) catch return error.PathTooLong;
-    const old_mask = compat.setUmask(0o077);
+    const old_mask = compat.setUmask(if (allow_group) 0o017 else 0o077);
     const brc = linux.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
     _ = compat.setUmask(old_mask);
     if (linux.errno(brc) != .SUCCESS) return error.BindFailed;
-    try compat.chmodStrict(path, 0o600);
+    try compat.chmodStrict(path, if (allow_group) 0o660 else 0o600);
 
     const lrc = linux.listen(fd, 32);
     if (linux.errno(lrc) != .SUCCESS) return error.ListenFailed;
@@ -45,6 +49,10 @@ pub fn bindUnixSocket(path: []const u8) !posix.socket_t {
 }
 
 pub fn acceptUnixVerified(listen_fd: posix.socket_t, allow_root: bool) !?posix.socket_t {
+    return acceptUnixVerifiedMode(listen_fd, allow_root, false);
+}
+
+pub fn acceptUnixVerifiedMode(listen_fd: posix.socket_t, allow_root: bool, allow_group: bool) !?posix.socket_t {
     var addr: posix.sockaddr.un = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.un);
     const rc = linux.accept4(listen_fd, @ptrCast(&addr), &addr_len, posix.SOCK.CLOEXEC);
@@ -55,7 +63,7 @@ pub fn acceptUnixVerified(listen_fd: posix.socket_t, allow_root: bool) !?posix.s
     }
     const client_fd: posix.socket_t = @intCast(rc);
 
-    // Enforce SO_PEERCRED: only accept same UID (or root when allow_root is true), including when daemon runs as root.
+    // Enforce SO_PEERCRED: same UID, root (if allow_root), or same GID (if allow_group).
     var cred: UCred = std.mem.zeroes(UCred);
     var cred_len: posix.socklen_t = @sizeOf(UCred);
     const gopt = linux.getsockopt(client_fd, posix.SOL.SOCKET, posix.SO.PEERCRED, std.mem.asBytes(&cred).ptr, &cred_len);
@@ -64,7 +72,10 @@ pub fn acceptUnixVerified(listen_fd: posix.socket_t, allow_root: bool) !?posix.s
         return error.PeerCredFailed;
     }
     const my_uid = compat.getUid();
-    if (cred.uid != my_uid and !(allow_root and cred.uid == 0)) {
+    const my_gid = compat.getGid();
+    const uid_ok = (cred.uid == my_uid) or (allow_root and cred.uid == 0);
+    const gid_ok = allow_group and (cred.gid == my_gid);
+    if (!uid_ok and !gid_ok) {
         compat.closeFd(client_fd);
         return error.PeerUnauthorized;
     }

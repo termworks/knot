@@ -30,7 +30,7 @@ pub fn handshakeServer(allocator: std.mem.Allocator, fd: posix.socket_t) !Socks5
     if (greet[1] > 0) try readBlockingExact(fd, methods[0..greet[1]]);
 
     // Reply: VER=5, METHOD=0x00 (no auth).
-    try compat.writeAllFd(fd, &[_]u8{ 0x05, 0x00 });
+    try forward.writeNonblockWithRetry(fd, &[_]u8{ 0x05, 0x00 });
 
     // 2. Request: VER CMD RSV ATYP DST.ADDR DST.PORT
     var req_hdr: [4]u8 = undefined;
@@ -81,7 +81,7 @@ pub fn handshakeServer(allocator: std.mem.Allocator, fd: posix.socket_t) !Socks5
 
 pub fn sendReply(fd: posix.socket_t, rep: u8) !void {
     const reply = [_]u8{ 0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
-    try compat.writeAllFd(fd, &reply);
+    try forward.writeNonblockWithRetry(fd, &reply);
 }
 
 const ActiveSocksConn = struct {
@@ -161,12 +161,12 @@ pub const Socks5Server = struct {
 
 fn readBlockingExact(fd: posix.socket_t, buf: []u8) !void {
     var off: usize = 0;
-    const deadline = compat.nowMs() + 3000;
+    const deadline = compat.monoMs() + 3000;
     while (off < buf.len) {
         const rc = linux.read(fd, buf[off..].ptr, buf.len - off);
         const e = linux.errno(rc);
         if (e == .AGAIN) {
-            if (compat.nowMs() >= deadline) return error.Timeout;
+            if (compat.monoMs() >= deadline) return error.Timeout;
             _ = wire.pollFdReadable(fd, 10);
             continue;
         }

@@ -36,6 +36,7 @@ pub const ClientHello = struct {
     client_kem_pub: [KEM_PUB_LEN]u8,
     client_pq_pub: [PQ_PUB_LEN]u8,
     client_nonce: [16]u8,
+    client_ts: i64,
     client_did: []u8,
     client_name: []u8,
     invite_id: []u8,
@@ -70,6 +71,9 @@ pub const ClientHello = struct {
         try buf.appendSlice(allocator, &client_kem_pub);
         try buf.appendSlice(allocator, &id.pq_pub_bytes);
         try buf.appendSlice(allocator, &client_nonce);
+        var ts_buf: [8]u8 = undefined;
+        std.mem.writeInt(i64, &ts_buf, compat.nowSec(), .big);
+        try buf.appendSlice(allocator, &ts_buf);
         try appendLenBytes(allocator, &buf, id.did);
         try appendLenBytes(allocator, &buf, node_name);
         try appendLenBytes(allocator, &buf, invite_id);
@@ -83,13 +87,16 @@ pub const ClientHello = struct {
 
     pub const PeekMeta = struct {
         mode: HandshakeMode,
+        client_ts: i64,
         did: []const u8,
         name: []const u8,
         invite_id: []const u8,
     };
 
+    pub const MAX_CLOCK_SKEW_SEC: i64 = 60;
+
     pub fn peekMeta(data: []const u8) !PeekMeta {
-        if (data.len < 4 + 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16 + 6 + 32 + HYBRID_SIG_LEN) return error.InvalidHandshake;
+        if (data.len < 4 + 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16 + 8 + 6 + 32 + HYBRID_SIG_LEN) return error.InvalidHandshake;
         if (data.len > 16 * 1024) return error.InvalidHandshake;
         if (data[0] != wire.PACKET_CLIENT_HELLO) return error.InvalidHandshake;
         if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
@@ -98,6 +105,12 @@ pub const ClientHello = struct {
         var pos: usize = 4;
         const mode = std.enums.fromInt(HandshakeMode, body[pos]) orelse return error.InvalidHandshake;
         pos += 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16;
+        const client_ts = std.mem.readInt(i64, body[pos..][0..8], .big);
+        pos += 8;
+
+        const now_sec = compat.nowSec();
+        const skew = if (now_sec >= client_ts) now_sec - client_ts else client_ts - now_sec;
+        if (skew > MAX_CLOCK_SKEW_SEC) return error.StaleHandshake;
 
         const did_slice = try readLenBytes(body, &pos);
         const name_slice = try readLenBytes(body, &pos);
@@ -109,6 +122,7 @@ pub const ClientHello = struct {
 
         return .{
             .mode = mode,
+            .client_ts = client_ts,
             .did = did_slice,
             .name = name_slice,
             .invite_id = invite_slice,
@@ -116,7 +130,7 @@ pub const ClientHello = struct {
     }
 
     pub fn decodeAndVerify(allocator: std.mem.Allocator, data: []const u8) !ClientHello {
-        if (data.len < 4 + 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16 + 6 + 32 + HYBRID_SIG_LEN) return error.InvalidHandshake;
+        if (data.len < 4 + 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16 + 8 + 6 + 32 + HYBRID_SIG_LEN) return error.InvalidHandshake;
         if (data.len > 16 * 1024) return error.InvalidHandshake;
         if (data[0] != wire.PACKET_CLIENT_HELLO) return error.InvalidHandshake;
         if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
@@ -137,6 +151,12 @@ pub const ClientHello = struct {
         pos += PQ_PUB_LEN;
         const client_nonce: [16]u8 = body[pos..][0..16].*;
         pos += 16;
+        const client_ts = std.mem.readInt(i64, body[pos..][0..8], .big);
+        pos += 8;
+
+        const now_sec = compat.nowSec();
+        const skew = if (now_sec >= client_ts) now_sec - client_ts else client_ts - now_sec;
+        if (skew > MAX_CLOCK_SKEW_SEC) return error.StaleHandshake;
 
         const did_slice = try readLenBytes(body, &pos);
         const name_slice = try readLenBytes(body, &pos);
@@ -151,17 +171,26 @@ pub const ClientHello = struct {
             return error.InvalidSignature;
         }
 
+        const did_copy = try allocator.dupe(u8, did_slice);
+        errdefer allocator.free(did_copy);
+        const name_copy = try allocator.dupe(u8, name_slice);
+        errdefer allocator.free(name_copy);
+        const inv_copy = try allocator.dupe(u8, invite_slice);
+        errdefer allocator.free(inv_copy);
+        const raw_copy = try allocator.dupe(u8, data);
+
         return .{
             .mode = mode,
             .client_cid = client_cid,
             .client_kem_pub = client_kem_pub,
             .client_pq_pub = client_pq_pub,
             .client_nonce = client_nonce,
-            .client_did = try allocator.dupe(u8, did_slice),
-            .client_name = try allocator.dupe(u8, name_slice),
-            .invite_id = try allocator.dupe(u8, invite_slice),
+            .client_ts = client_ts,
+            .client_did = did_copy,
+            .client_name = name_copy,
+            .invite_id = inv_copy,
             .invite_proof = invite_proof,
-            .raw_bytes = try allocator.dupe(u8, data),
+            .raw_bytes = raw_copy,
         };
     }
 };
@@ -225,6 +254,7 @@ pub const ServerHello = struct {
 
     pub fn decodeAndVerify(allocator: std.mem.Allocator, data: []const u8, client_hello_raw: []const u8) !ServerHello {
         if (data.len < 4 + 1 + 8 + 8 + KEM_CT_LEN + PQ_PUB_LEN + 16 + 4 + HYBRID_SIG_LEN) return error.InvalidHandshake;
+        if (data.len > 16 * 1024) return error.InvalidHandshake;
         if (data[0] != wire.PACKET_SERVER_HELLO) return error.InvalidHandshake;
         if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
 
@@ -368,7 +398,7 @@ pub const PeerSession = struct {
         const s = try allocator.create(PeerSession);
         errdefer allocator.destroy(s);
 
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         s.* = .{
             .allocator = allocator,
             .local_cid = local_cid,
@@ -510,4 +540,33 @@ test "quic_session hybrid PQ X-Wing + ML-DSA-65 mutual auth handshake and key ag
     const s_srv = deriveSecrets(enc.shared_secret, ch_raw, sh_raw);
     try std.testing.expectEqualSlices(u8, &s_cli.client_secret, &s_srv.client_secret);
     try std.testing.expectEqualSlices(u8, &s_cli.server_secret, &s_srv.server_secret);
+}
+
+test "ClientHello rejects stale timestamps before PQ signature verify" {
+    const allocator = std.testing.allocator;
+    var cli_id = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x45));
+    defer cli_id.deinit();
+
+    const cli_kp = try generateKemKeyPair();
+    const ch_raw = try ClientHello.encodeSigned(
+        allocator,
+        &cli_id,
+        "laptop",
+        .connect,
+        randomCid(),
+        cli_kp.public_key.toBytes(),
+        @splat(0x11),
+        "",
+        @splat(0),
+    );
+    defer allocator.free(ch_raw);
+
+    // Mutate the client_ts field (4B header + 1B mode + 8B cid + KEM + PQ pub + 16B nonce) to 120s in the past.
+    const ts_off = 4 + 1 + wire.CONN_ID_LEN + KEM_PUB_LEN + PQ_PUB_LEN + 16;
+    const stale_raw = try allocator.dupe(u8, ch_raw);
+    defer allocator.free(stale_raw);
+    std.mem.writeInt(i64, stale_raw[ts_off..][0..8], compat.nowSec() - 120, .big);
+
+    try std.testing.expectError(error.StaleHandshake, ClientHello.peekMeta(stale_raw));
+    try std.testing.expectError(error.StaleHandshake, ClientHello.decodeAndVerify(allocator, stale_raw));
 }

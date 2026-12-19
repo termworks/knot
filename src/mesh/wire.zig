@@ -348,6 +348,35 @@ pub const SrcKey = struct {
     }
 };
 
+pub const GlobalRateLimiter = struct {
+    burst: u32,
+    refill_ms: i64,
+    tokens: u32,
+    last_ms: i64 = 0,
+
+    pub fn init(burst: u32, refill_ms: i64) GlobalRateLimiter {
+        return .{ .burst = burst, .refill_ms = refill_ms, .tokens = burst };
+    }
+
+    pub fn allow(self: *GlobalRateLimiter, now_ms: i64) bool {
+        if (self.last_ms == 0) {
+            self.last_ms = now_ms;
+            self.tokens = if (self.burst > 0) self.burst - 1 else 0;
+            return self.burst > 0;
+        }
+        const elapsed = if (now_ms > self.last_ms) now_ms - self.last_ms else 0;
+        if (elapsed >= self.refill_ms and self.refill_ms > 0) {
+            const added: u64 = @intCast(@divTrunc(elapsed, self.refill_ms));
+            const next_tok = @min(@as(u64, self.burst), @as(u64, self.tokens) + added);
+            self.tokens = @intCast(next_tok);
+            self.last_ms = now_ms;
+        }
+        if (self.tokens == 0) return false;
+        self.tokens -= 1;
+        return true;
+    }
+};
+
 pub const RateLimiter = struct {
     const BUCKETS = 256;
 
@@ -355,6 +384,7 @@ pub const RateLimiter = struct {
         used: bool = false,
         family: u16 = 0,
         ip: [16]u8 = @splat(0),
+        port: u16 = 0,
         tokens: u32 = 0,
         last_ms: i64 = 0,
     };
@@ -367,8 +397,13 @@ pub const RateLimiter = struct {
         return .{ .burst = burst, .refill_ms = refill_ms };
     }
 
+    fn isLoopback(key: SrcKey) bool {
+        return key.family == posix.AF.INET and key.ip[0] == 127;
+    }
+
     pub fn allow(self: *RateLimiter, src: posix.sockaddr.storage, now_ms: i64) bool {
         const key = SrcKey.fromStorage(src);
+        const match_port = isLoopback(key);
         var match_idx: ?usize = null;
         var empty_idx: ?usize = null;
         var oldest_idx: usize = 0;
@@ -376,7 +411,7 @@ pub const RateLimiter = struct {
 
         for (&self.entries, 0..) |*e, i| {
             if (e.used) {
-                if (e.family == key.family and std.mem.eql(u8, &e.ip, &key.ip)) {
+                if (e.family == key.family and std.mem.eql(u8, &e.ip, &key.ip) and (!match_port or e.port == key.port)) {
                     match_idx = i;
                     break;
                 }
@@ -396,6 +431,7 @@ pub const RateLimiter = struct {
                 .used = true,
                 .family = key.family,
                 .ip = key.ip,
+                .port = if (match_port) key.port else 0,
                 .tokens = if (self.burst > 0) self.burst - 1 else 0,
                 .last_ms = now_ms,
             };
@@ -416,7 +452,7 @@ pub const RateLimiter = struct {
 };
 
 pub const ReplayCache = struct {
-    const SLOTS = 256;
+    const SLOTS = 1024;
 
     const Entry = struct {
         used: bool = false,
@@ -426,7 +462,7 @@ pub const ReplayCache = struct {
 
     entries: [SLOTS]Entry = @splat(.{}),
     next_idx: usize = 0,
-    ttl_ms: i64 = 60_000,
+    ttl_ms: i64 = 180_000,
 
     pub fn checkAndInsert(self: *ReplayCache, payload: []const u8, now_ms: i64) bool {
         var digest: [32]u8 = undefined;
@@ -449,7 +485,11 @@ pub const ReplayCache = struct {
 pub fn isSafeLabel(s: []const u8, max_len: usize) bool {
     if (s.len == 0 or s.len > max_len) return false;
     for (s) |c| {
-        if (c < 0x20 or c >= 0x7f or c == ',' or c == '\n' or c == '\r') return false;
+        if (c < 0x20 or c >= 0x7f) return false;
+        switch (c) {
+            ',', ';', '|', '$', '`', '\'', '"', '&', '(', ')', '<', '>', '\\' => return false,
+            else => {},
+        }
     }
     return true;
 }
@@ -520,7 +560,7 @@ pub const HandshakeReassembler = struct {
         if (total == 0 or total > MAX_ACTIVE_FRAGS or idx >= total) return null;
 
         const src_key = SrcKey.fromStorage(src);
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         var i: usize = 0;
         while (i < self.slots.items.len) {
             if (now - self.slots.items[i].created_ms > 6000) {
@@ -531,28 +571,40 @@ pub const HandshakeReassembler = struct {
             }
         }
 
+        const is_loopback = src_key.family == posix.AF.INET and src_key.ip[0] == 127;
         var slot_idx: ?usize = null;
-        var same_ip_count: usize = 0;
-        var oldest_same_ip: ?usize = null;
+        var same_src_count: usize = 0;
+        var oldest_same_src: ?usize = null;
         for (self.slots.items, 0..) |s, si| {
             if (s.src.eql(src_key) and s.msg_id == msg_id and s.total == total) {
                 slot_idx = si;
                 break;
             }
-            if (s.src.sameIp(src_key)) {
-                same_ip_count += 1;
-                if (oldest_same_ip == null) oldest_same_ip = si;
+            const same_bucket = if (is_loopback) s.src.eql(src_key) else s.src.sameIp(src_key);
+            if (same_bucket) {
+                same_src_count += 1;
+                if (oldest_same_src == null) oldest_same_src = si;
             }
         }
         if (slot_idx == null) {
-            if (same_ip_count >= MAX_SLOTS_PER_IP) {
-                if (oldest_same_ip) |oi| {
+            if (same_src_count >= MAX_SLOTS_PER_IP) {
+                if (oldest_same_src) |oi| {
                     self.slots.items[oi].deinit(self.allocator);
                     _ = self.slots.orderedRemove(oi);
                 }
             } else if (self.slots.items.len >= MAX_SLOTS) {
-                self.slots.items[0].deinit(self.allocator);
-                _ = self.slots.orderedRemove(0);
+                // Evict lowest-progress slot first so 1-chunk junk cannot starve nearly-complete handshakes.
+                var evict_idx: usize = 0;
+                var min_chunks: u32 = @popCount(self.slots.items[0].mask);
+                for (self.slots.items, 0..) |cand, ci| {
+                    const cnt: u32 = @popCount(cand.mask);
+                    if (cnt < min_chunks) {
+                        min_chunks = cnt;
+                        evict_idx = ci;
+                    }
+                }
+                self.slots.items[evict_idx].deinit(self.allocator);
+                _ = self.slots.orderedRemove(evict_idx);
             }
             try self.slots.append(self.allocator, .{
                 .src = src_key,
@@ -664,11 +716,13 @@ test "HandshakeReassembler isolates sources and RateLimiter/ReplayCache enforce 
     var rc: ReplayCache = .{};
     try std.testing.expect(rc.checkAndInsert("hello-1", 1000));
     try std.testing.expect(!rc.checkAndInsert("hello-1", 2000));
-    try std.testing.expect(rc.checkAndInsert("hello-1", 70_000));
+    try std.testing.expect(rc.checkAndInsert("hello-1", 200_000));
 
     try std.testing.expect(isSafeLabel("nova-01", 64));
     try std.testing.expect(!isSafeLabel("bad\nadmin", 64));
     try std.testing.expect(!isSafeLabel("bad,tag", 64));
+    try std.testing.expect(!isSafeLabel("bad;id", 64));
+    try std.testing.expect(!isSafeLabel("bad$(id)", 64));
     try std.testing.expect(isStrictHex("0123456789abcdef", 8, 64));
     try std.testing.expect(!isStrictHex("../../run/knot", 8, 64));
 }

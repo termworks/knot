@@ -30,6 +30,7 @@ pub const VpnEngine = struct {
     allocator: std.mem.Allocator,
     tun: libvine.linux.tun.TunDevice,
     routes: routes_mod.RouteTable,
+    local_ipv4: ?[4]u8 = null,
     active: bool = false,
     // Captured packets in stub mode for rootless unit/integration tests.
     stub_delivered: std.ArrayList([]u8) = .empty,
@@ -78,10 +79,18 @@ pub const VpnEngine = struct {
             _ = linux.fcntl(tun.fd, posix.F.SETFL, cur | 0o4000);
         }
 
+        // Drop ambient capabilities (CAP_NET_ADMIN) immediately after configuring the TUN device.
+        compat.dropAmbientCaps();
+
+        var routes = routes_mod.RouteTable.init(allocator);
+        routes.local_overlay_net = local_ipv4;
+        routes.local_overlay_prefix = prefix_len;
+
         return .{
             .allocator = allocator,
             .tun = tun,
-            .routes = routes_mod.RouteTable.init(allocator),
+            .routes = routes,
+            .local_ipv4 = local_ipv4,
             .active = true,
         };
     }
@@ -147,14 +156,21 @@ pub const VpnEngine = struct {
         const dst_ip: [4]u8 = valid[16..20].*;
         if (isMartianIpv4(src_ip) or isMartianIpv4(dst_ip)) return;
 
-        // Verify source IP belongs to the authenticated sender peer (overlay IP, allowed subnet, or selected exit node).
-        const peer_ip = wire.parseIpv4Literal(peer.overlay_ipv4);
-        const src_ok = (peer_ip != null and std.mem.eql(u8, &peer_ip.?, &src_ip)) or
-            self.routes.isAllowedSourceForPeer(src_ip, session.peer_did);
-        if (!src_ok) return;
+        const local_ip: [4]u8 = self.local_ipv4 orelse blk: {
+            if (mgr.roster.findPeerByDid(mgr.identity.did)) |me| {
+                if (wire.parseIpv4Literal(me.overlay_ipv4)) |lip| break :blk lip;
+            }
+            break :blk mgr.identity.overlay_ipv4;
+        };
+        if (std.mem.eql(u8, &src_ip, &local_ip)) return;
+        const allows_forwarding = mgr.config.vpn.exit_node or mgr.config.vpn.subnets.items.len > 0;
+        if (!allows_forwarding and !std.mem.eql(u8, &dst_ip, &local_ip)) return;
+
+        // Verify source IP owns the longest-prefix-match route for this authenticated peer.
+        if (!self.routes.isAllowedSourceForPeer(src_ip, session.peer_did)) return;
 
         if (self.tun.live and self.tun.fd >= 0) {
-            compat.writeAllFd(self.tun.fd, valid) catch {};
+            _ = linux.write(self.tun.fd, valid.ptr, valid.len);
         } else {
             if (self.allocator.dupe(u8, valid)) |copy| {
                 self.stub_delivered.append(self.allocator, copy) catch self.allocator.free(copy);

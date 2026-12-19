@@ -172,6 +172,12 @@ pub const LuaRuntime = struct {
         _ = lua.getField(-1, bucket_name);
         if (lua.typeOf(-1) != .table) return;
 
+        const hookLimit = struct {
+            fn inner(l: *Lua, _: zlua.Event, _: *zlua.DebugInfo) void {
+                l.raiseErrorStr("hook instruction limit exceeded", .{});
+            }
+        }.inner;
+
         const list_idx = lua.getTop();
         var idx: i64 = 1;
         while (true) : (idx += 1) {
@@ -186,6 +192,8 @@ pub const LuaRuntime = struct {
                     _ = lua.pushString(kv[1]);
                     lua.setField(-2, kv[0]);
                 }
+                lua.setHook(zlua.wrap(hookLimit), .{ .count = true }, 100_000);
+                defer lua.setHook(zlua.wrap(hookLimit), .{}, 0);
                 lua.protectedCall(.{ .args = 1, .results = 0 }) catch {
                     const msg = lua.toString(-1) catch "lua hook error";
                     compat.printStderr(self.allocator, "knot: hook {s}[{d}] failed: {s}\n", .{ bucket_name, idx, msg });
@@ -560,4 +568,12 @@ test "lua runtime loads registration-style init.lua and hooks" {
     _ = rt.lua.getGlobal("__hook_down");
     defer rt.lua.pop(1);
     try std.testing.expectEqualStrings("nova", try rt.lua.toString(-1));
+
+    // Infinite-loop Lua hook is cleanly aborted by the instruction-count limit.
+    var rt_inf = try LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.on.peer_up(function() while true do end end)
+    );
+    defer rt_inf.deinit();
+    rt_inf.fireHook("_peer_up", &.{.{ "name", "loop" }});
 }

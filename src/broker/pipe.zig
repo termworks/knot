@@ -15,10 +15,16 @@ const PipeState = enum {
 };
 
 pub const ActivePipeStream = struct {
+    const MAX_PIPE_HEADER_BYTES: usize = 256 * 1024;
+    const HEADER_TIMEOUT_MS: i64 = 10_000;
+    const IDLE_TIMEOUT_MS: i64 = 300_000;
+
     allocator: std.mem.Allocator,
     session: *qs.PeerSession,
     stream_id: u64,
     state: PipeState = .awaiting_header,
+    created_ms: i64,
+    last_active_ms: i64,
     transport: config_mod.PipeTransport = .stdio,
     rx_buf: std.ArrayList(u8) = .empty,
     child: ?sandbox_mod.ChildProcess = null,
@@ -26,10 +32,13 @@ pub const ActivePipeStream = struct {
 
     pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActivePipeStream {
         const s = try allocator.create(ActivePipeStream);
+        const now = compat.monoMs();
         s.* = .{
             .allocator = allocator,
             .session = session,
             .stream_id = stream_id,
+            .created_ms = now,
+            .last_active_ms = now,
         };
         return s;
     }
@@ -40,10 +49,19 @@ pub const ActivePipeStream = struct {
         self.allocator.destroy(self);
     }
 
-    const MAX_PIPE_HEADER_BYTES: usize = 256 * 1024;
-
     pub fn tick(self: *ActivePipeStream, mgr: *peer_mgr.PeerManager) bool {
         if (self.state == .done) return false;
+        const now = compat.monoMs();
+        if (self.state == .awaiting_header and (now - self.created_ms) > HEADER_TIMEOUT_MS) {
+            self.session.transport.closeStream(self.stream_id) catch {};
+            self.state = .done;
+            return false;
+        }
+        if ((now - self.last_active_ms) > IDLE_TIMEOUT_MS) {
+            self.session.transport.closeStream(self.stream_id) catch {};
+            self.state = .done;
+            return false;
+        }
 
         var tmp: [16384]u8 = undefined;
         var stream_eof = false;
@@ -54,6 +72,7 @@ pub const ActivePipeStream = struct {
                 break;
             };
             if (n == 0) break;
+            self.last_active_ms = now;
             if (self.state == .awaiting_header) {
                 if (self.rx_buf.items.len + n > MAX_PIPE_HEADER_BYTES + 4) {
                     self.session.transport.closeStream(self.stream_id) catch {};
@@ -144,6 +163,7 @@ pub const ActivePipeStream = struct {
                             rd_fd_ptr.* = -1;
                             break;
                         }
+                        self.last_active_ms = now;
                         self.session.transport.sendOnStream(self.stream_id, tmp[0..rc]) catch break;
                     }
                 }
@@ -153,6 +173,7 @@ pub const ActivePipeStream = struct {
                         while (fin_r < 64) : (fin_r += 1) {
                             const rc = linux.read(rd_fd_ptr.*, &tmp, tmp.len);
                             if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+                            self.last_active_ms = now;
                             self.session.transport.sendOnStream(self.stream_id, tmp[0..rc]) catch break;
                         }
                         compat.closeFd(rd_fd_ptr.*);
@@ -175,10 +196,10 @@ pub const ActivePipeStream = struct {
             const e = linux.errno(rc);
             if (e == .INTR) continue;
             if (e == .AGAIN) {
-                if (retries >= 50) return error.WriteFailed;
+                if (retries >= 3) return error.WriteFailed;
                 retries += 1;
                 var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-                _ = linux.poll(&fds, 1, 10);
+                _ = linux.poll(&fds, 1, 5);
                 continue;
             }
             if (e != .SUCCESS or rc == 0) return error.WriteFailed;
@@ -264,9 +285,9 @@ pub fn clientPipeExchange(
 
     var sent: usize = 0;
     var fin_sent = false;
-    const deadline = compat.nowMs() + @as(i64, opts.timeout_ms);
+    const deadline = compat.monoMs() + @as(i64, opts.timeout_ms);
 
-    while (compat.nowMs() < deadline) {
+    while (compat.monoMs() < deadline) {
         if (sent < input_data.len) {
             const chunk = @min(input_data.len - sent, 16 * 1024);
             try sess.transport.sendOnStream(sid, input_data[sent .. sent + chunk]);

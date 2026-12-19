@@ -303,20 +303,47 @@ pub fn handleShareConnect(allocator: std.mem.Allocator, args: []const []const u8
     installSignals();
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 10_000;
 
-    if (parsed.positionals.items.len > 0) {
+    if (parsed.positionals.items.len > 0 and !std.mem.eql(u8, parsed.positionals.items[0], "-")) {
         const bind_opt = parsed.getValue("bind") orelse if (parsed.positionals.items.len >= 2) parsed.positionals.items[1] else null;
         return runShareGuest(allocator, parsed.positionals.items[0], bind_opt, parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
     }
-    if (compat.readFromClipboard(allocator)) |clip| {
-        defer allocator.free(clip);
-        const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
-        if (share_mod.ShareToken.isShareUri(trimmed)) {
-            ui.printInfo(allocator, "read share URI from clipboard", .{});
-            return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
+    const explicit_stdin = parsed.positionals.items.len > 0 and std.mem.eql(u8, parsed.positionals.items[0], "-");
+    if (!explicit_stdin) {
+        if (compat.getenv("KNOT_SHARE_URI")) |ev| {
+            const trimmed = std.mem.trim(u8, ev, " \t\r\n'\"");
+            if (share_mod.ShareToken.isShareUri(trimmed)) {
+                return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
+            }
         }
     }
-    ui.printErr(allocator, "usage: knot p share connect [knot-share://...] [local_port|unix:/path.sock] [--stdio]", .{});
-    ui.printHintStderr(allocator, "pass a share URI or copy it to clipboard first", .{});
+    const stdin_tty = (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null;
+    if (explicit_stdin or (!stdin_tty and !parsed.hasFlag("stdio"))) {
+        if (compat.readAllFd(allocator, posix.STDIN_FILENO, 16 * 1024)) |raw| {
+            defer {
+                std.crypto.secureZero(u8, raw);
+                allocator.free(raw);
+            }
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n'\"");
+            if (share_mod.ShareToken.isShareUri(trimmed)) {
+                return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
+            }
+        } else |_| {}
+    }
+    if (!explicit_stdin) {
+        if (compat.readFromClipboard(allocator)) |clip| {
+            defer {
+                std.crypto.secureZero(u8, clip);
+                allocator.free(clip);
+            }
+            const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
+            if (share_mod.ShareToken.isShareUri(trimmed)) {
+                ui.printInfo(allocator, "read share URI from clipboard", .{});
+                return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
+            }
+        }
+    }
+    ui.printErr(allocator, "usage: knot p share connect [knot-share://...|-] [local_port|unix:/path.sock] [--stdio]", .{});
+    ui.printHintStderr(allocator, "pass a share URI, set KNOT_SHARE_URI, pipe via stdin, or copy to clipboard", .{});
     std.process.exit(2);
 }
 

@@ -185,15 +185,17 @@ in
         StateDirectory = "knot";
         StateDirectoryMode = "0700";
         RuntimeDirectory = "knot";
-        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryMode = "0750";
         UMask = "0077";
         AmbientCapabilities = lib.optionals vpnActive [ "CAP_NET_ADMIN" ];
-        CapabilityBoundingSet = lib.optionals vpnActive [ "CAP_NET_ADMIN" ];
+        CapabilityBoundingSet = if vpnActive then [ "CAP_NET_ADMIN" ] else [ "" ];
         NoNewPrivileges = true;
         PrivateTmp = true;
         PrivateDevices = !vpnActive;
         DevicePolicy = "closed";
-        DeviceAllow = lib.optionals vpnActive [ "/dev/net/tun rw" ];
+        DeviceAllow = lib.optionals vpnActive [ "/dev/net/tun rw" ]
+          ++ lib.optionals (cfg.role != "relay") [ "/dev/ptmx rw" "char-pts rw" ];
+        IPAddressDeny = lib.optionals (cfg.role == "relay") [ "link-local" ];
         ProtectSystem = "strict";
         ProtectHome = true;
         ProtectKernelTunables = true;

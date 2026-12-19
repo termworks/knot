@@ -18,6 +18,14 @@ pub fn nowMs() i64 {
     return @intCast(@divTrunc(nowNs(), std.time.ns_per_ms));
 }
 
+pub fn monoMs() i64 {
+    var ts: linux.timespec = undefined;
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) == .SUCCESS) {
+        return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    }
+    return nowMs();
+}
+
 pub fn nowSec() i64 {
     return @intCast(@divTrunc(nowNs(), std.time.ns_per_s));
 }
@@ -36,8 +44,44 @@ pub fn getenv(name: [:0]const u8) ?[]const u8 {
     return std.mem.span(raw);
 }
 
+const CPasswd = extern struct {
+    pw_name: ?[*:0]const u8,
+    pw_passwd: ?[*:0]const u8,
+    pw_uid: u32,
+    pw_gid: u32,
+    pw_gecos: ?[*:0]const u8,
+    pw_dir: ?[*:0]const u8,
+    pw_shell: ?[*:0]const u8,
+};
+extern "c" fn getpwuid(uid: u32) ?*const CPasswd;
+extern "c" fn realpath(path: [*:0]const u8, resolved: ?[*]u8) ?[*:0]u8;
+
 pub fn getHome() []const u8 {
-    return getenv("HOME") orelse "/tmp";
+    if (getenv("HOME")) |h| {
+        if (h.len > 0 and !std.mem.eql(u8, h, "/tmp")) return h;
+    }
+    if (getpwuid(getUid())) |pw| {
+        if (pw.pw_dir) |dir| {
+            const s = std.mem.span(dir);
+            if (s.len > 0 and !std.mem.eql(u8, s, "/tmp")) return s;
+        }
+    }
+    return "/nonexistent";
+}
+
+pub fn realpathAlloc(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    var in_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len == 0 or path.len >= in_buf.len) return null;
+    @memcpy(in_buf[0..path.len], path);
+    in_buf[path.len] = 0;
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const res = realpath(in_buf[0..path.len :0], &out_buf) orelse return null;
+    return allocator.dupe(u8, std.mem.span(res)) catch null;
+}
+
+pub fn dropAmbientCaps() void {
+    // PR_CAP_AMBIENT (47), PR_CAP_AMBIENT_CLEAR_ALL (4).
+    _ = linux.prctl(47, 4, 0, 0, 0);
 }
 
 pub fn getHostname(buf: []u8) []const u8 {
@@ -69,6 +113,10 @@ pub fn getPid() i32 {
 
 pub fn getUid() u32 {
     return linux.getuid();
+}
+
+pub fn getGid() u32 {
+    return linux.getgid();
 }
 
 pub fn mkdirp(path: []const u8) !void {

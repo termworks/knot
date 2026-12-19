@@ -44,35 +44,11 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
-    try p.ensureStateDirs();
-
-    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
-    defer rt.deinit();
-
-    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
-    defer id.deinit();
 
     const ttl_label = parsed.getValue("ttl") orelse "15m";
     const ttl_sec = try invite_mod.parseTtlSec(ttl_label);
     const lease_label = parsed.getValue("for") orelse parsed.getValue("expires") orelse parsed.getValue("lease");
     const peer_ttl_sec: i64 = if (lease_label) |ll| try invite_mod.parseTtlSec(ll) else 0;
-
-    const sock = try p.socketFile();
-    defer allocator.free(sock);
-    var auto_addr: ?[]u8 = null;
-    defer if (auto_addr) |a| allocator.free(a);
-    const addr = parsed.getValue("addr") orelse blk: {
-        if (detectDaemonPublicAddr(allocator, sock)) |pub_ep| {
-            auto_addr = pub_ep;
-            break :blk pub_ep;
-        }
-        if (rt.config.relays.items.len > 0) break :blk rt.config.relays.items[0];
-        const hp = try wire.parseHostPort(rt.config.listen, 7443);
-        const host = if (std.mem.eql(u8, hp.host, "0.0.0.0")) "127.0.0.1" else hp.host;
-        const built = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, hp.port });
-        auto_addr = built;
-        break :blk built;
-    };
 
     var tags = try splitCsv(allocator, parsed.getValue("tags"));
     defer freeSliceList(allocator, &tags);
@@ -81,35 +57,124 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     const role = if (parsed.getValue("role")) |r| config_mod.NodeRole.parse(r) else .peer;
     const invite_name = parsed.getValue("name") orelse "";
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
 
-    var tok = try invite_mod.mintInvite(allocator, &id, .{
-        .inviter_addr = addr,
-        .name = invite_name,
-        .role = role,
-        .tags = tags.items,
-        .allow = allow.items,
-        .ttl_sec = ttl_sec,
-        .peer_ttl_sec = peer_ttl_sec,
-    });
-    defer tok.deinit(allocator);
+    var tok_id_owned: []u8 = undefined;
+    var uri_owned: []u8 = undefined;
+    var addr_owned: []u8 = undefined;
 
-    const invites_path = try std.fmt.allocPrint(allocator, "{s}/invites.json", .{p.state_dir});
-    defer allocator.free(invites_path);
-    const inv_lock = compat.FileLock.acquire(allocator, invites_path);
-    defer if (inv_lock) |l| l.release();
-    var store = try invite_mod.InviteStore.load(allocator, invites_path);
-    defer store.deinit();
-    try store.add(try tok.clone(allocator));
-    try store.save(invites_path);
+    // Prefer minting via the live daemon so system-mode state ownership stays under the `knot` user.
+    const minted_via_daemon = blk: {
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        var nbuf: [32]u8 = undefined;
+        try req.appendSlice(allocator, "{\"call\":\"admin.invite\",\"arg\":{\"addr\":");
+        try wire.jsonEscapeAppend(allocator, &req, parsed.getValue("addr") orelse "");
+        try req.appendSlice(allocator, ",\"name\":");
+        try wire.jsonEscapeAppend(allocator, &req, invite_name);
+        try req.appendSlice(allocator, ",\"role\":");
+        try wire.jsonEscapeAppend(allocator, &req, role.asStr());
+        try req.appendSlice(allocator, ",\"ttl_sec\":");
+        try req.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{ttl_sec}));
+        try req.appendSlice(allocator, ",\"peer_ttl_sec\":");
+        try req.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{peer_ttl_sec}));
+        try req.appendSlice(allocator, ",\"tags\":[");
+        for (tags.items, 0..) |t, ti| {
+            if (ti > 0) try req.append(allocator, ',');
+            try wire.jsonEscapeAppend(allocator, &req, t);
+        }
+        try req.appendSlice(allocator, "],\"allow\":[");
+        for (allow.items, 0..) |a, ai| {
+            if (ai > 0) try req.append(allocator, ',');
+            try wire.jsonEscapeAppend(allocator, &req, a);
+        }
+        try req.appendSlice(allocator, "]}}");
 
-    const uri = try tok.toUri(allocator);
-    defer allocator.free(uri);
+        const resp = client.callDaemon(allocator, sock, req.items) catch break :blk false;
+        defer allocator.free(resp);
+        if (client.daemonReplyError(allocator, resp)) |err_msg| {
+            defer allocator.free(err_msg);
+            ui.printErr(allocator, "invite mint failed: {s}", .{err_msg});
+            std.process.exit(1);
+        }
+        const j = std.json.parseFromSlice(std.json.Value, allocator, resp, .{}) catch break :blk false;
+        defer j.deinit();
+        if (j.value != .object) break :blk false;
+        const res = j.value.object.get("result") orelse break :blk false;
+        if (res != .array or res.array.items.len == 0 or res.array.items[0] != .object) break :blk false;
+        const robj = res.array.items[0].object;
+        const rid = getStr(robj, "id") orelse break :blk false;
+        const ruri = getStr(robj, "uri") orelse break :blk false;
+        const raddr = getStr(robj, "addr") orelse "";
+        tok_id_owned = try allocator.dupe(u8, rid);
+        errdefer allocator.free(tok_id_owned);
+        uri_owned = try allocator.dupe(u8, ruri);
+        errdefer allocator.free(uri_owned);
+        addr_owned = try allocator.dupe(u8, raddr);
+        break :blk true;
+    };
+
+    if (!minted_via_daemon) {
+        try p.ensureStateDirs();
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+
+        const addr_res: []u8 = if (parsed.getValue("addr")) |av|
+            try allocator.dupe(u8, av)
+        else if (detectDaemonPublicAddr(allocator, sock)) |pub_ep|
+            pub_ep
+        else if (rt.config.relays.items.len > 0)
+            try allocator.dupe(u8, rt.config.relays.items[0])
+        else blk: {
+            const hp = try wire.parseHostPort(rt.config.listen, 7443);
+            const host = if (std.mem.eql(u8, hp.host, "0.0.0.0")) "127.0.0.1" else hp.host;
+            break :blk try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, hp.port });
+        };
+        errdefer allocator.free(addr_res);
+
+        var tok = try invite_mod.mintInvite(allocator, &id, .{
+            .inviter_addr = addr_res,
+            .name = invite_name,
+            .role = role,
+            .tags = tags.items,
+            .allow = allow.items,
+            .ttl_sec = ttl_sec,
+            .peer_ttl_sec = peer_ttl_sec,
+        });
+        defer tok.deinit(allocator);
+
+        const invites_path = try std.fmt.allocPrint(allocator, "{s}/invites.json", .{p.state_dir});
+        defer allocator.free(invites_path);
+        const inv_lock = compat.FileLock.acquire(allocator, invites_path);
+        defer if (inv_lock) |l| l.release();
+        var store = try invite_mod.InviteStore.load(allocator, invites_path);
+        defer store.deinit();
+        try store.add(try tok.clone(allocator));
+        try store.save(invites_path);
+
+        tok_id_owned = try allocator.dupe(u8, tok.id);
+        errdefer allocator.free(tok_id_owned);
+        uri_owned = try tok.toUri(allocator);
+        addr_owned = addr_res;
+    }
+    defer allocator.free(tok_id_owned);
+    defer {
+        std.crypto.secureZero(u8, uri_owned);
+        allocator.free(uri_owned);
+    }
+    defer allocator.free(addr_owned);
+
+    const uri = uri_owned;
+    const addr = addr_owned;
 
     if (parsed.hasFlag("json")) {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.appendSlice(allocator, "{\"id\":");
-        try wire.jsonEscapeAppend(allocator, &out, tok.id);
+        try wire.jsonEscapeAppend(allocator, &out, tok_id_owned);
         try out.appendSlice(allocator, ",\"uri\":");
         try wire.jsonEscapeAppend(allocator, &out, uri);
         if (peer_ttl_sec > 0) {
@@ -187,34 +252,48 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
     defer parsed.deinit();
 
     var owned_uri: ?[]u8 = null;
-    defer if (owned_uri) |u| allocator.free(u);
+    defer if (owned_uri) |u| {
+        std.crypto.secureZero(u8, u);
+        allocator.free(u);
+    };
 
-    const uri = if (parsed.positionals.items.len > 0)
+    const uri = if (parsed.positionals.items.len > 0 and !std.mem.eql(u8, parsed.positionals.items[0], "-"))
         parsed.positionals.items[0]
     else blk: {
-        // Read invite URI from piped stdin or clipboard when omitted.
+        const explicit_stdin = parsed.positionals.items.len > 0 and std.mem.eql(u8, parsed.positionals.items[0], "-");
+        if (!explicit_stdin) {
+            if (compat.getenv("KNOT_INVITE_URI")) |ev| {
+                const trimmed = std.mem.trim(u8, ev, " \t\r\n'\"");
+                if (std.mem.startsWith(u8, trimmed, "knot://")) break :blk trimmed;
+            }
+        }
+        // Read invite URI from piped stdin or clipboard when omitted or '-'.
         const stdin_tty = (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null;
-        if (!stdin_tty) {
+        if (explicit_stdin or !stdin_tty) {
             if (compat.readAllFd(allocator, posix.STDIN_FILENO, 16 * 1024)) |raw| {
                 const trimmed = std.mem.trim(u8, raw, " \t\r\n'\"");
                 if (std.mem.startsWith(u8, trimmed, "knot://")) {
                     owned_uri = raw;
                     break :blk trimmed;
                 }
+                std.crypto.secureZero(u8, raw);
                 allocator.free(raw);
             } else |_| {}
         }
-        if (compat.readFromClipboard(allocator)) |clip| {
-            const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
-            if (std.mem.startsWith(u8, trimmed, "knot://")) {
-                owned_uri = clip;
-                ui.printInfo(allocator, "read invite URI from clipboard", .{});
-                break :blk trimmed;
+        if (!explicit_stdin) {
+            if (compat.readFromClipboard(allocator)) |clip| {
+                const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
+                if (std.mem.startsWith(u8, trimmed, "knot://")) {
+                    owned_uri = clip;
+                    ui.printInfo(allocator, "read invite URI from clipboard", .{});
+                    break :blk trimmed;
+                }
+                std.crypto.secureZero(u8, clip);
+                allocator.free(clip);
             }
-            allocator.free(clip);
         }
-        ui.printErr(allocator, "usage: knot m join [knot://...] [--ephemeral]", .{});
-        ui.printHintStderr(allocator, "pass a URI, pipe it via stdin, or copy it to clipboard first", .{});
+        ui.printErr(allocator, "usage: knot m join [knot://...|-] [--ephemeral]", .{});
+        ui.printHintStderr(allocator, "pass a URI, set KNOT_INVITE_URI, pipe via stdin, or copy to clipboard", .{});
         std.process.exit(2);
     };
     if (std.mem.startsWith(u8, std.mem.trim(u8, uri, " \t\r\n'\""), "knot-share://")) {
