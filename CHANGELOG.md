@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.1] - 2026-12-20
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Round-3 adversarial hardening
+- Harden relay, mesh, IPC, and NixOS
+
+### Security
+
+- Round-2 adversarial hardening
+
+## [0.6.0] - 2026-12-18
+
 ## [0.6.0] - 2026-12-18
 
 ### <!-- 2 -->🚜 Refactor
