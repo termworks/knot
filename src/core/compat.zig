@@ -84,6 +84,27 @@ pub fn dropAmbientCaps() void {
     _ = linux.prctl(47, 4, 0, 0, 0);
 }
 
+pub fn dropAllCaps() void {
+    dropAmbientCaps();
+    const CapHeader = extern struct { version: u32, pid: i32 };
+    const CapData = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+    var hdr = CapHeader{ .version = 0x20080522, .pid = 0 };
+    var data = [2]CapData{
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+    };
+    _ = linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data));
+    // PR_CAPBSET_DROP (24) for CAP_NET_ADMIN (12).
+    _ = linux.prctl(24, 12, 0, 0, 0);
+}
+
+pub fn closeFdsFrom(start_fd: i32) void {
+    const rc = linux.syscall3(.close_range, @intCast(start_fd), std.math.maxInt(u32), 0);
+    if (linux.errno(rc) == .SUCCESS) return;
+    var fd_i: i32 = start_fd;
+    while (fd_i < 1024) : (fd_i += 1) closeFd(fd_i);
+}
+
 pub fn getHostname(buf: []u8) []const u8 {
     if (getenv("KNOT_NODE_NAME")) |override| {
         if (override.len > 0) {
@@ -184,6 +205,42 @@ pub fn statPath(path: []const u8) ?PathStat {
     return statxInternal(path, 0);
 }
 
+pub fn fstatFd(fd: posix.fd_t) ?PathStat {
+    var stx: linux.Statx = std.mem.zeroes(linux.Statx);
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &stx);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return .{
+        .mode = stx.mode,
+        .uid = stx.uid,
+        .size = stx.size,
+        .mtime_sec = stx.mtime.sec,
+        .mtime_nsec = @intCast(stx.mtime.nsec),
+    };
+}
+
+pub fn readRegularFileNoFollow(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len == 0 or path.len >= stack_buf.len) return error.NameTooLong;
+    @memcpy(stack_buf[0..path.len], path);
+    stack_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = stack_buf[0..path.len :0];
+    const rc = linux.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOENT => return error.FileNotFound,
+        .LOOP => return error.AccessDenied,
+        .ACCES, .PERM => return error.AccessDenied,
+        else => return error.OpenFailed,
+    }
+    const fd: posix.fd_t = @intCast(rc);
+    defer closeFd(fd);
+
+    const st = fstatFd(fd) orelse return error.OpenFailed;
+    if (!st.isReg()) return error.NotRegularFile;
+    if (st.size > max_bytes) return error.FileTooLarge;
+    return readAllFd(allocator, fd, max_bytes);
+}
+
 pub const FileLock = struct {
     const LOCK_EX: i32 = 2;
     const LOCK_UN: i32 = 8;
@@ -201,9 +258,15 @@ pub const FileLock = struct {
         const rc = linux.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
         if (linux.errno(rc) != .SUCCESS) return null;
         const fd: posix.fd_t = @intCast(rc);
-        if (linux.errno(linux.flock(fd, LOCK_EX)) != .SUCCESS) {
-            closeFd(fd);
-            return null;
+        while (true) {
+            const frc = linux.flock(fd, LOCK_EX);
+            const e = linux.errno(frc);
+            if (e == .INTR) continue;
+            if (e != .SUCCESS) {
+                closeFd(fd);
+                return null;
+            }
+            break;
         }
         return .{ .fd = fd };
     }
@@ -219,6 +282,7 @@ pub fn killAndReap(pid: posix.pid_t) void {
     var status: i32 = 0;
     const rc0 = linux.waitpid(pid, &status, linux.W.NOHANG);
     if (linux.errno(rc0) == .SUCCESS and rc0 == pid) return;
+    _ = linux.kill(-pid, posix.SIG.TERM);
     _ = linux.kill(pid, posix.SIG.TERM);
     var tries: usize = 0;
     while (tries < 5) : (tries += 1) {
@@ -226,6 +290,7 @@ pub fn killAndReap(pid: posix.pid_t) void {
         if (linux.errno(rc) == .SUCCESS and rc == pid) return;
         sleepMs(5);
     }
+    _ = linux.kill(-pid, posix.SIG.KILL);
     _ = linux.kill(pid, posix.SIG.KILL);
     _ = linux.waitpid(pid, &status, 0);
 }
@@ -261,6 +326,9 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: 
 
 pub fn writeFileAtomic(allocator: std.mem.Allocator, path: []const u8, data: []const u8, mode: u32) !void {
     const safe_mode = mode & 0o777;
+    if (lstatPath(path)) |existing| {
+        if (existing.isLink() or existing.isSock() or existing.isDir()) return error.AccessDenied;
+    }
     if (std.fs.path.dirname(path)) |parent| {
         try mkdirp(parent);
     }

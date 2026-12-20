@@ -234,7 +234,15 @@ pub const RelayService = struct {
             var eof = false;
             var drained: usize = 0;
             while (drained < MAX_TICK_BYTES) {
-                const n = s.session.transport.receiveFromStream(s.stream_id, &tmp) catch |err| {
+                var read_cap: usize = tmp.len;
+                if (s.bridging) {
+                    if (s.partner_sess) |ps| {
+                        const avail = ps.streamWritableBytes(s.partner_sid);
+                        if (avail == 0) break;
+                        read_cap = @min(read_cap, avail);
+                    }
+                }
+                const n = s.session.transport.receiveFromStream(s.stream_id, tmp[0..read_cap]) catch |err| {
                     if (err == error.StreamClosed) eof = true;
                     break;
                 };
@@ -243,7 +251,7 @@ pub const RelayService = struct {
                 s.last_active_ms = now;
                 if (s.bridging) {
                     if (s.partner_sess) |ps| {
-                        ps.transport.sendOnStream(s.partner_sid, tmp[0..n]) catch {
+                        ps.sendOnStreamNonblock(s.partner_sid, tmp[0..n]) catch {
                             self.markPartnerDone(s.partner_sess, s.partner_sid);
                             s.done = true;
                             break;
@@ -278,7 +286,7 @@ pub const RelayService = struct {
                     if (s.bridging) {
                         if (s.rx_buf.items.len > 0) {
                             if (s.partner_sess) |ps| {
-                                ps.transport.sendOnStream(s.partner_sid, s.rx_buf.items) catch {
+                                ps.sendOnStreamNonblock(s.partner_sid, s.rx_buf.items) catch {
                                     self.markPartnerDone(s.partner_sess, s.partner_sid);
                                     s.done = true;
                                 };
@@ -343,9 +351,7 @@ pub const RelayService = struct {
                     try wire.jsonEscapeAppend(self.allocator, &out, r.did);
                     try out.appendSlice(self.allocator, ",\"endpoint\":");
                     try wire.jsonEscapeAppend(self.allocator, &out, r.endpoint);
-                    try out.appendSlice(self.allocator, ",\"ice\":");
-                    try wire.jsonEscapeAppend(self.allocator, &out, r.ice_desc);
-                    try out.append(self.allocator, '}');
+                    try out.appendSlice(self.allocator, ",\"ice\":\"\"}");
                     try wire.writeFrameQuic(&s.session.transport, s.stream_id, out.items);
                     return;
                 }
@@ -531,6 +537,8 @@ pub const RelayClient = struct {
     tunnels: std.ArrayList(*RelayTunnel) = .empty,
     offer_rl: [32]OfferCooldown = @splat(.{}),
     offer_rl_next: usize = 0,
+    pending_offers: [32]OfferCooldown = @splat(.{}),
+    pending_offers_next: usize = 0,
     last_stun_ms: i64 = 0,
     last_register_ms: i64 = 0,
     last_poll_ms: i64 = 0,
@@ -788,8 +796,18 @@ pub const RelayClient = struct {
                     if (t.rx_buf.items.len < 2 + pkt_len) break;
                     const pkt_slice = t.rx_buf.items[2 .. 2 + pkt_len];
                     const b0 = pkt_slice[0];
-                    const is_quic_or_hs = ((b0 & 0xC0) == 0x40) or b0 == wire.PACKET_CLIENT_HELLO or b0 == wire.PACKET_SERVER_HELLO or b0 == wire.PACKET_HANDSHAKE_FRAG;
-                    if (is_quic_or_hs) {
+                    const is_quic_1rtt = (b0 & 0xC0) == 0x40 and pkt_slice.len >= 1 + wire.CONN_ID_LEN + 1 + 16;
+                    const is_hs = b0 == wire.PACKET_CLIENT_HELLO or b0 == wire.PACKET_SERVER_HELLO or b0 == wire.PACKET_HANDSHAKE_FRAG;
+                    if (is_quic_1rtt) {
+                        const dcid_key = qs.cidToU64(pkt_slice[1..][0..wire.CONN_ID_LEN].*);
+                        const dcid_ok = if (mgr.sessions.get(dcid_key)) |existing|
+                            std.mem.eql(u8, existing.peer_did, t.peer_did)
+                        else
+                            true;
+                        if (dcid_ok) {
+                            _ = wire.sendtoStorage(t.local_fd, pkt_slice, local_mgr_dest) catch {};
+                        }
+                    } else if (is_hs) {
                         _ = wire.sendtoStorage(t.local_fd, pkt_slice, local_mgr_dest) catch {};
                     }
                     const rem = t.rx_buf.items.len - (2 + pkt_len);
@@ -999,6 +1017,31 @@ pub const RelayClient = struct {
         try wire.jsonEscapeAppend(self.allocator, &frame, payload.items);
         try frame.append(self.allocator, '}');
         try wire.writeFrameQuic(&sess.transport, sid, frame.items);
+        if (std.mem.eql(u8, kind, "ice_offer")) {
+            self.recordPendingOffer(target_did, compat.monoMs());
+        }
+    }
+
+    fn recordPendingOffer(self: *RelayClient, target_did: []const u8, now_ms: i64) void {
+        const h = std.hash.Wyhash.hash(0, target_did);
+        for (&self.pending_offers) |*slot| {
+            if (slot.did_hash == h and slot.last_ms != 0) {
+                slot.last_ms = now_ms;
+                return;
+            }
+        }
+        self.pending_offers[self.pending_offers_next] = .{ .did_hash = h, .last_ms = now_ms };
+        self.pending_offers_next = (self.pending_offers_next + 1) % self.pending_offers.len;
+    }
+
+    fn hasRecentOffer(self: *const RelayClient, from_did: []const u8, now_ms: i64) bool {
+        const h = std.hash.Wyhash.hash(0, from_did);
+        for (self.pending_offers) |slot| {
+            if (slot.did_hash == h and slot.last_ms != 0 and (now_ms - slot.last_ms) <= 30_000) {
+                return true;
+            }
+        }
+        return false;
     }
 
     fn handleRelayMessage(
@@ -1037,6 +1080,10 @@ pub const RelayClient = struct {
             self.sendIceSignal(relay_sess, sid, ice, from_did, "ice_answer") catch {};
             ice.startPunch(mgr.identity.did, from_did, from_name, remote_ice) catch {};
         } else if (std.mem.eql(u8, kind, "ice_answer")) {
+            const now_ms = compat.monoMs();
+            if (!self.hasRecentOffer(from_did, now_ms)) return;
+            if (ice.hasActivePunch(from_did)) return;
+            if (!self.allowOffer(from_did, now_ms)) return;
             ice.startPunch(mgr.identity.did, from_did, from_name, remote_ice) catch {};
         }
     }

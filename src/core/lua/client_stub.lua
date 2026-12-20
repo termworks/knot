@@ -18,7 +18,9 @@ local function host_uid()
       if u ~= nil then return tostring(u) end
     end
   end
-  return os.getenv("UID") or "0"
+  local env_uid = os.getenv("UID")
+  if env_uid and env_uid:match("^%d+$") then return env_uid end
+  return nil
 end
 
 if not transport then
@@ -35,8 +37,10 @@ local function default_socket_path()
   local env_sock = os.getenv("KNOT_SOCKET")
   if env_sock and #env_sock > 0 then return env_sock end
   local xdg = os.getenv("XDG_RUNTIME_DIR")
-  if xdg and #xdg > 0 then return xdg .. "/knot/knot.sock" end
-  return "/tmp/knot-" .. host_uid() .. "/knot.sock"
+  if xdg and #xdg > 0 then return xdg:gsub("/+$", "") .. "/knot/knot.sock" end
+  local uid = host_uid()
+  if not uid then return nil end
+  return "/tmp/knot-" .. uid .. "/knot.sock"
 end
 
 local ESCAPES = {
@@ -208,6 +212,12 @@ local function exactly(handle, n)
 end
 
 local function send_request(sock_path, req_json, timeout_ms)
+  if type(sock_path) ~= "string" or #sock_path == 0 or sock_path:find("\0", 1, true) then
+    return nil, "invalid knot socket path"
+  end
+  if type(req_json) ~= "string" or req_json:find("\0", 1, true) then
+    return nil, "invalid knot rpc payload"
+  end
   local self_sock = _G.knot and _G.knot.__self_socket
   if self_sock and sock_path == self_sock then
     return nil, "refusing to connect to own socket"

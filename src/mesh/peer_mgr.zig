@@ -86,6 +86,7 @@ pub const PeerManager = struct {
         listen_override: ?[]const u8,
     ) !PeerManager {
         const spec = listen_override orelse cfg.listen;
+        roster.setSelfPqPub(id.pq_pub_b64) catch {};
         const hp = try wire.parseHostPort(spec, 7443);
         const bound = try wire.bindUdpSocket(hp.host, hp.port);
         const listen_str = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ hp.host, bound.bound_port });
@@ -223,6 +224,16 @@ pub const PeerManager = struct {
         join_token: ?*const invite_mod.InviteToken,
         timeout_ms: u32,
     ) !*qs.PeerSession {
+        return self.dialExpected(addr_spec, null, join_token, timeout_ms);
+    }
+
+    pub fn dialExpected(
+        self: *PeerManager,
+        addr_spec: []const u8,
+        expected_did: ?[]const u8,
+        join_token: ?*const invite_mod.InviteToken,
+        timeout_ms: u32,
+    ) !*qs.PeerSession {
         const hp = try wire.parseHostPort(addr_spec, 7443);
         const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
         const target_storage = wire.sockaddrToStorage(sin);
@@ -256,6 +267,7 @@ pub const PeerManager = struct {
             inv_proof,
         );
 
+        const exp_did_src: ?[]const u8 = if (join_token) |t| t.inviter_did else expected_did;
         const pd = try self.allocator.create(PendingDial);
         pd.* = .{
             .client_cid = cid,
@@ -263,10 +275,10 @@ pub const PeerManager = struct {
             .msg_id = msg_id,
             .client_hello_raw = ch_raw,
             .peer_addr = target_storage,
-            .expected_did = if (join_token) |t| try self.allocator.dupe(u8, t.inviter_did) else null,
+            .expected_did = if (exp_did_src) |d| try self.allocator.dupe(u8, d) else null,
             .expected_pq_pin = if (join_token) |t| t.inviter_pq_pin else null,
             .is_join = join_token != null,
-            .started_ms = compat.nowMs(),
+            .started_ms = compat.monoMs(),
         };
         try self.pending_dials.put(cid_key, pd);
         defer {
@@ -276,11 +288,11 @@ pub const PeerManager = struct {
             }
         }
 
-        const deadline = compat.nowMs() + @as(i64, timeout_ms);
+        const deadline = compat.monoMs() + @as(i64, timeout_ms);
         var last_send: i64 = 0;
 
-        while (compat.nowMs() < deadline) {
-            const now = compat.nowMs();
+        while (compat.monoMs() < deadline) {
+            const now = compat.monoMs();
             if (now - last_send >= 150) {
                 try wire.sendHandshakeChunked(self.udp_fd, pd.client_hello_raw, pd.msg_id, target_storage);
                 last_send = now;
@@ -294,14 +306,17 @@ pub const PeerManager = struct {
                     else => error.HandshakeRejected,
                 };
             }
-            if (pd.completed_session) |sess| {
-                // Exchange Stream 0 roster snapshot immediately.
-                try self.sendRosterSync(sess);
-                const sync_deadline = compat.nowMs() + @min(@as(i64, timeout_ms), 1500);
-                while (!sess.roster_synced and compat.nowMs() < sync_deadline) {
+            if (pd.completed_session != null) {
+                // Re-lookup session by cid_key across tick() boundaries to prevent UAF on disconnect.
+                const sess0 = self.sessions.get(cid_key) orelse return error.ConnectionClosed;
+                try self.sendRosterSync(sess0);
+                const sync_deadline = compat.monoMs() + @min(@as(i64, timeout_ms), 1500);
+                while (compat.monoMs() < sync_deadline) {
+                    const live = self.sessions.get(cid_key) orelse return error.ConnectionClosed;
+                    if (live.roster_synced) return live;
                     try self.tick(15);
                 }
-                return sess;
+                return self.sessions.get(cid_key) orelse return error.ConnectionClosed;
             }
         }
         return error.DialTimeout;
@@ -341,7 +356,7 @@ pub const PeerManager = struct {
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
             const sess = entry.value_ptr.*;
-            if (sess.transport.isRemoteClosed() or (now - sess.last_rx_ms) > SESSION_IDLE_TIMEOUT_MS) {
+            if (sess.transport.isRemoteClosed() or sess.isNearPnExhaustion() or (now - sess.last_rx_ms) > SESSION_IDLE_TIMEOUT_MS) {
                 try closed_keys.append(self.allocator, entry.key_ptr.*);
                 continue;
             }
@@ -492,7 +507,7 @@ pub const PeerManager = struct {
             const dcid: [wire.CONN_ID_LEN]u8 = data[1..][0..wire.CONN_ID_LEN].*;
             const key = qs.cidToU64(dcid);
             if (self.sessions.get(key)) |sess| {
-                sess.transport.feedPacket(data, src) catch return;
+                sess.feedPacketSafe(data, src) catch return;
                 sess.last_rx_ms = compat.monoMs();
             }
             return;
@@ -817,6 +832,19 @@ pub const PeerManager = struct {
             return false;
         }
         if (std.mem.eql(u8, t_val.string, "roster")) {
+            const now_ms = compat.monoMs();
+            if (sess.last_roster_rx_ms == 0) {
+                sess.last_roster_rx_ms = now_ms;
+            } else if (now_ms > sess.last_roster_rx_ms) {
+                const refill: i64 = @divFloor(now_ms - sess.last_roster_rx_ms, 500);
+                if (refill > 0) {
+                    const next_tok = @min(@as(i64, sess.roster_rx_tokens) + refill, 6);
+                    sess.roster_rx_tokens = @intCast(next_tok);
+                    sess.last_roster_rx_ms += refill * 500;
+                }
+            }
+            if (sess.roster_rx_tokens == 0) return false;
+            sess.roster_rx_tokens -= 1;
             const r_val = parsed.value.object.get("roster") orelse return false;
             const r_str = std.json.Stringify.valueAlloc(self.allocator, r_val, .{}) catch return false;
             defer self.allocator.free(r_str);

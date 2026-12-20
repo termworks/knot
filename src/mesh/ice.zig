@@ -273,7 +273,7 @@ pub const IceManager = struct {
             .remote_pwd = try self.allocator.dupe(u8, creds.password()),
             .controlling = controlling,
             .tie_breaker = std.mem.readInt(u64, &tie_bytes, .big),
-            .started_ms = compat.nowMs(),
+            .started_ms = compat.monoMs(),
         };
         errdefer p.deinit(self.allocator);
 
@@ -391,7 +391,7 @@ pub const IceManager = struct {
     }
 
     fn triggerReverseCheck(self: *IceManager, udp_fd: posix.socket_t, remote_ufrag: []const u8, src: posix.sockaddr.storage) void {
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         for (self.punches.items) |p| {
             if (!std.mem.eql(u8, p.remote_ufrag, remote_ufrag)) continue;
             if (p.state != .punching) continue;
@@ -464,7 +464,9 @@ pub const IceManager = struct {
             if (p.state != .punching) continue;
             for (p.checks.items) |*chk| {
                 if (!libdice.stun_tx_equals(view.header.transaction_id, chk.tx_id)) continue;
+                if (!wire.SrcKey.fromStorage(chk.dest).eql(src_key)) continue;
                 const parsed = libdice.stun_parse_binding_response(view, p.remote_pwd) catch return;
+                if (!parsed.has_message_integrity) return;
                 if (parsed.xor_mapped_address) |addr| {
                     switch (addr) {
                         .ipv4 => |v4| {
@@ -558,7 +560,7 @@ pub const IceManager = struct {
 
     // Drive active hole-punch timers and return any newly succeeded punches ready for direct QUIC dial.
     pub fn tick(self: *IceManager, udp_fd: posix.socket_t, out_ready: *std.ArrayList(PunchResult)) void {
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         var i: usize = 0;
         while (i < self.punches.items.len) {
             const p = self.punches.items[i];

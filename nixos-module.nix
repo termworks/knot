@@ -145,6 +145,18 @@ in
         assertion = !(cfg.role == "relay" && (cfg.vpn.enable || cfg.vpn.dns.enable || cfg.vpn.exitNode));
         message = "services.knot: blind relays (role = \"relay\") must not enable vpn, dns, or exitNode.";
       }
+      {
+        assertion = builtins.match "^[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}/([1-9]|[12][0-9]|3[0-2])$" cfg.vpn.cidr != null;
+        message = "services.knot.vpn.cidr must be a valid IPv4 CIDR (e.g. 100.100.0.0/16).";
+      }
+      {
+        assertion = builtins.match "^[A-Za-z0-9_.-]{1,15}$" cfg.vpn.interface != null;
+        message = "services.knot.vpn.interface must be a valid Linux interface name (1-15 chars).";
+      }
+      {
+        assertion = builtins.match "^[A-Za-z0-9.-]{1,63}$" cfg.vpn.dns.domain != null;
+        message = "services.knot.vpn.dns.domain must be a valid DNS suffix without whitespace or control chars.";
+      }
     ];
 
     users.groups.knot = { };
@@ -177,7 +189,7 @@ in
       serviceConfig = {
         User = "knot";
         Group = "knot";
-        ExecStart = "${cfg.package}/bin/knot n run --system --config /etc/knot/init.lua --cidr ${lib.escapeShellArg cfg.vpn.cidr}"
+        ExecStart = "${cfg.package}/bin/knot n run --system --config /etc/knot/init.lua --cidr ${cfg.vpn.cidr}"
           + lib.optionalString (cfg.role == "relay") " --relay"
           + lib.optionalString dnsActive " --dns --dns-port ${toString cfg.vpn.dns.port}";
         Restart = "on-failure";
@@ -195,7 +207,7 @@ in
         DevicePolicy = "closed";
         DeviceAllow = lib.optionals vpnActive [ "/dev/net/tun rw" ]
           ++ lib.optionals (cfg.role != "relay") [ "/dev/ptmx rw" "char-pts rw" ];
-        IPAddressDeny = lib.optionals (cfg.role == "relay") [ "link-local" ];
+        IPAddressDeny = lib.optionals (cfg.role == "relay") [ "link-local" "multicast" ];
         ProtectSystem = "strict";
         ProtectHome = true;
         ProtectKernelTunables = true;

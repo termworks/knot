@@ -1,6 +1,11 @@
 const std = @import("std");
 const compat = @import("compat.zig");
 
+fn getenvNonEmpty(name: [:0]const u8) ?[]const u8 {
+    const v = compat.getenv(name) orelse return null;
+    return if (v.len > 0) v else null;
+}
+
 pub const Paths = struct {
     allocator: std.mem.Allocator,
     config_dir: []u8,
@@ -12,42 +17,42 @@ pub const Paths = struct {
     pub fn resolve(allocator: std.mem.Allocator, system_mode: bool) !Paths {
         const home = compat.getHome();
 
-        const cfg_dir = if (compat.getenv("KNOT_CONFIG_DIR")) |v|
+        const cfg_dir = if (getenvNonEmpty("KNOT_CONFIG_DIR")) |v|
             try compat.expandTilde(allocator, v)
         else if (system_mode)
             try allocator.dupe(u8, "/etc/knot")
-        else if (compat.getenv("XDG_CONFIG_HOME")) |xdg|
-            try std.fmt.allocPrint(allocator, "{s}/knot", .{xdg})
+        else if (getenvNonEmpty("XDG_CONFIG_HOME")) |xdg|
+            try std.fmt.allocPrint(allocator, "{s}/knot", .{std.mem.trimEnd(u8, xdg, "/")})
         else
             try std.fmt.allocPrint(allocator, "{s}/.config/knot", .{home});
         errdefer allocator.free(cfg_dir);
 
-        const st_dir = if (compat.getenv("KNOT_STATE_DIR")) |v|
+        const st_dir = if (getenvNonEmpty("KNOT_STATE_DIR")) |v|
             try compat.expandTilde(allocator, v)
         else if (system_mode)
             try allocator.dupe(u8, "/var/lib/knot")
-        else if (compat.getenv("XDG_STATE_HOME")) |xdg|
-            try std.fmt.allocPrint(allocator, "{s}/knot", .{xdg})
+        else if (getenvNonEmpty("XDG_STATE_HOME")) |xdg|
+            try std.fmt.allocPrint(allocator, "{s}/knot", .{std.mem.trimEnd(u8, xdg, "/")})
         else
             try std.fmt.allocPrint(allocator, "{s}/.local/state/knot", .{home});
         errdefer allocator.free(st_dir);
 
-        const dt_dir = if (compat.getenv("KNOT_DATA_DIR")) |v|
+        const dt_dir = if (getenvNonEmpty("KNOT_DATA_DIR")) |v|
             try compat.expandTilde(allocator, v)
         else if (system_mode)
             try allocator.dupe(u8, "/var/lib/knot/data")
-        else if (compat.getenv("XDG_DATA_HOME")) |xdg|
-            try std.fmt.allocPrint(allocator, "{s}/knot", .{xdg})
+        else if (getenvNonEmpty("XDG_DATA_HOME")) |xdg|
+            try std.fmt.allocPrint(allocator, "{s}/knot", .{std.mem.trimEnd(u8, xdg, "/")})
         else
             try std.fmt.allocPrint(allocator, "{s}/.local/share/knot", .{home});
         errdefer allocator.free(dt_dir);
 
-        const rt_dir = if (compat.getenv("KNOT_RUNTIME_DIR")) |v|
+        const rt_dir = if (getenvNonEmpty("KNOT_RUNTIME_DIR")) |v|
             try compat.expandTilde(allocator, v)
         else if (system_mode)
             try allocator.dupe(u8, "/run/knot")
-        else if (compat.getenv("XDG_RUNTIME_DIR")) |xdg|
-            try std.fmt.allocPrint(allocator, "{s}/knot", .{xdg})
+        else if (getenvNonEmpty("XDG_RUNTIME_DIR")) |xdg|
+            try std.fmt.allocPrint(allocator, "{s}/knot", .{std.mem.trimEnd(u8, xdg, "/")})
         else
             try std.fmt.allocPrint(allocator, "/tmp/knot-{d}", .{compat.getUid()});
         errdefer allocator.free(rt_dir);
@@ -70,7 +75,7 @@ pub const Paths = struct {
     }
 
     pub fn userConfigFile(self: *const Paths) ![]u8 {
-        if (compat.getenv("KNOT_CONFIG")) |ov| {
+        if (getenvNonEmpty("KNOT_CONFIG")) |ov| {
             return compat.expandTilde(self.allocator, ov);
         }
         return std.fmt.allocPrint(self.allocator, "{s}/init.lua", .{self.config_dir});
@@ -97,19 +102,28 @@ pub const Paths = struct {
     }
 
     pub fn socketFile(self: *const Paths) ![]u8 {
-        if (compat.getenv("KNOT_SOCKET")) |ov| {
+        if (getenvNonEmpty("KNOT_SOCKET")) |ov| {
             return compat.expandTilde(self.allocator, ov);
         }
         return std.fmt.allocPrint(self.allocator, "{s}/knot.sock", .{self.runtime_dir});
     }
 
+    fn verifyOwnedDir(path: []const u8) !void {
+        const st = compat.lstatPath(path) orelse return error.InvalidDirectory;
+        if (!st.isDir() or st.isLink()) return error.InvalidDirectory;
+        const my_uid = compat.getUid();
+        if (st.uid != my_uid and my_uid != 0) return error.InvalidDirectory;
+    }
+
     pub fn ensureRuntimeDir(self: *const Paths) !void {
         try compat.mkdirp(self.runtime_dir);
+        try verifyOwnedDir(self.runtime_dir);
         compat.chmod(self.runtime_dir, if (self.system_mode) 0o750 else 0o700);
     }
 
     pub fn ensureStateDirs(self: *const Paths) !void {
         try compat.mkdirp(self.state_dir);
+        try verifyOwnedDir(self.state_dir);
         compat.chmod(self.state_dir, 0o700);
         try self.ensureRuntimeDir();
     }

@@ -412,10 +412,12 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
         if (compact) {
             const trimmed = std.mem.trim(u8, outcomes[i].stdout, " \t\r\n");
             const first_line = if (std.mem.indexOfScalar(u8, trimmed, '\n')) |nl| trimmed[0..nl] else trimmed;
+            const safe_line = try sanitizeTerminalText(allocator, first_line, 256);
+            defer allocator.free(safe_line);
             const icon = if (ec == 0) "✓" else "✗";
             const col = if (ec == 0) st.ok() else st.bad();
             compat.printStdout(allocator, "  {s}{s}{s} {s}{s:<12}{s} {s}\n", .{
-                col, icon, st.reset(), st.bold(), t.name, st.reset(), first_line,
+                col, icon, st.reset(), st.bold(), t.name, st.reset(), safe_line,
             });
         } else {
             var exit_buf: [24]u8 = undefined;
@@ -574,6 +576,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                     if (file_count >= 4096) return error.TooManyFiles;
                     const rel = std.mem.trim(u8, raw_rel, " \t\r");
                     if (!isSafeRelativePath(rel)) continue;
+                    if (hasSymlinkSegment(allocator, dst, rel)) continue;
                     const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
                     defer allocator.free(rpath);
                     const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, rel });
@@ -780,15 +783,26 @@ pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void
         const r = results[i];
         const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), name, st.reset() });
         try owned.append(allocator, name_c);
-        const arch_c = try ui.paint(allocator, st, st.accent(), r.arch);
+        const arch_s = try sanitizeTerminalText(allocator, r.arch, 32);
+        defer allocator.free(arch_s);
+        const kern_s = try sanitizeTerminalText(allocator, r.kernel, 48);
+        defer allocator.free(kern_s);
+        const cores_s = try sanitizeTerminalText(allocator, r.cores, 16);
+        defer allocator.free(cores_s);
+        const ram_s = try sanitizeTerminalText(allocator, r.ram, 32);
+        defer allocator.free(ram_s);
+        const up_s = try sanitizeTerminalText(allocator, r.uptime, 32);
+        defer allocator.free(up_s);
+
+        const arch_c = try ui.paint(allocator, st, st.accent(), arch_s);
         try owned.append(allocator, arch_c);
-        const kern_c = try ui.paint(allocator, st, st.mute(), r.kernel);
+        const kern_c = try ui.paint(allocator, st, st.mute(), kern_s);
         try owned.append(allocator, kern_c);
-        const cores_c = try ui.paint(allocator, st, st.info(), r.cores);
+        const cores_c = try ui.paint(allocator, st, st.info(), cores_s);
         try owned.append(allocator, cores_c);
-        const ram_c = try ui.paint(allocator, st, st.pink(), r.ram);
+        const ram_c = try ui.paint(allocator, st, st.pink(), ram_s);
         try owned.append(allocator, ram_c);
-        const up_c = try ui.paint(allocator, st, st.mute(), r.uptime);
+        const up_c = try ui.paint(allocator, st, st.mute(), up_s);
         try owned.append(allocator, up_c);
         const path_c = if (r.ok)
             try std.fmt.allocPrint(allocator, "{s}● {s}{s}", .{ st.kindFg(ui.Style.pathKind(r.path)), r.path, st.reset() })
@@ -802,13 +816,38 @@ pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void
     ui.printTable(allocator, &.{ "NODE", "ARCH", "KERNEL", "CPU", "RAM", "UPTIME", "PATH" }, row_slices.items);
 }
 
+fn sanitizeTerminalText(allocator: std.mem.Allocator, raw: []const u8, max_len: usize) ![]u8 {
+    const n = @min(raw.len, max_len);
+    const out = try allocator.alloc(u8, n);
+    for (raw[0..n], 0..) |c, idx| {
+        out[idx] = if (c >= 0x20 and c < 0x7f) c else ' ';
+    }
+    return out;
+}
+
+fn hasSymlinkSegment(allocator: std.mem.Allocator, dst: []const u8, rel: []const u8) bool {
+    var cur: std.ArrayList(u8) = .empty;
+    defer cur.deinit(allocator);
+    cur.appendSlice(allocator, dst) catch return true;
+    var segs = std.mem.splitScalar(u8, rel, '/');
+    while (segs.next()) |seg| {
+        if (seg.len == 0) continue;
+        cur.append(allocator, '/') catch return true;
+        cur.appendSlice(allocator, seg) catch return true;
+        if (compat.lstatPath(cur.items)) |st| {
+            if (st.isLink()) return true;
+        }
+    }
+    return false;
+}
+
 fn isSafeRelativePath(rel: []const u8) bool {
     if (rel.len == 0 or rel.len > 1024) return false;
     if (rel[0] == '/' or rel[0] == '\\') return false;
     if (std.mem.indexOfScalar(u8, rel, 0) != null) return false;
     var segs = std.mem.splitScalar(u8, rel, '/');
     while (segs.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return false;
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
     }
     return true;
 }

@@ -48,11 +48,21 @@ pub fn bindUnixSocketMode(path: []const u8, allow_group: bool) !posix.socket_t {
     return fd;
 }
 
+pub const AcceptedIpc = struct {
+    fd: posix.socket_t,
+    uid: u32,
+};
+
 pub fn acceptUnixVerified(listen_fd: posix.socket_t, allow_root: bool) !?posix.socket_t {
     return acceptUnixVerifiedMode(listen_fd, allow_root, false);
 }
 
 pub fn acceptUnixVerifiedMode(listen_fd: posix.socket_t, allow_root: bool, allow_group: bool) !?posix.socket_t {
+    const acc = (try acceptUnixVerifiedCred(listen_fd, allow_root, allow_group)) orelse return null;
+    return acc.fd;
+}
+
+pub fn acceptUnixVerifiedCred(listen_fd: posix.socket_t, allow_root: bool, allow_group: bool) !?AcceptedIpc {
     var addr: posix.sockaddr.un = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.un);
     const rc = linux.accept4(listen_fd, @ptrCast(&addr), &addr_len, posix.SOCK.CLOEXEC);
@@ -84,7 +94,7 @@ pub fn acceptUnixVerifiedMode(listen_fd: posix.socket_t, allow_root: bool, allow
     const tv = posix.timeval{ .sec = 2, .usec = 0 };
     _ = linux.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(posix.timeval));
     _ = linux.setsockopt(client_fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(posix.timeval));
-    return client_fd;
+    return .{ .fd = client_fd, .uid = cred.uid };
 }
 
 pub fn connectUnixSocket(path: []const u8) !posix.socket_t {

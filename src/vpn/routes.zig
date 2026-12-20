@@ -48,16 +48,18 @@ pub const RouteTable = struct {
             if (!peer.isActive(now_sec)) continue;
             if (std.mem.eql(u8, peer.did, self_did)) continue;
 
-            // Peer's deterministic overlay /32 route.
+            // Peer's deterministic overlay /32 route (must be inside local overlay CIDR, non-martian, and non-duplicate).
             if (wire.parseIpv4Literal(peer.overlay_ipv4)) |ip4| {
-                try self.entries.append(self.allocator, .{
-                    .prefix = .{
-                        .network = libvine.core.types.VineAddress.init(ip4),
-                        .prefix_len = 32,
-                    },
-                    .peer_did = try self.allocator.dupe(u8, peer.did),
-                    .peer_name = try self.allocator.dupe(u8, peer.name),
-                });
+                if (isValidOverlayPeerIp(ip4, self.local_overlay_net, self.local_overlay_prefix) and !self.hasHostRoute(ip4)) {
+                    try self.entries.append(self.allocator, .{
+                        .prefix = .{
+                            .network = libvine.core.types.VineAddress.init(ip4),
+                            .prefix_len = 32,
+                        },
+                        .peer_did = try self.allocator.dupe(u8, peer.did),
+                        .peer_name = try self.allocator.dupe(u8, peer.name),
+                    });
+                }
             }
 
             // Peer's signed advertised subnet CIDRs (rejecting catch-alls, martians, and overlay hijacks).
@@ -110,7 +112,31 @@ pub const RouteTable = struct {
         const owner = self.lookupIpv4(src) orelse return false;
         return std.mem.eql(u8, owner, peer_did);
     }
+
+    fn hasHostRoute(self: *const RouteTable, ip: [4]u8) bool {
+        for (self.entries.items) |e| {
+            if (e.prefix.prefix_len == 32 and std.mem.eql(u8, &e.prefix.network.octets, &ip)) return true;
+        }
+        return false;
+    }
 };
+
+pub fn isValidOverlayPeerIp(ip: [4]u8, ov_net: [4]u8, ov_len: u8) bool {
+    if (ip[0] == 0 or ip[0] == 127 or ip[0] >= 224) return false;
+    if (ip[0] == 169 and ip[1] == 254) return false;
+    if (ov_len == 0 or ov_len > 32) return false;
+    return prefixMatches(ov_net, ov_len, ipv4ToU32(ip));
+}
+
+pub fn matchesAnySubnet(ip: [4]u8, subnets: []const []u8) bool {
+    const dst = ipv4ToU32(ip);
+    for (subnets) |cidr| {
+        const parsed = libvine.core.types.VinePrefix.parse(cidr) catch continue;
+        if (parsed.prefix_len == 0 or parsed.prefix_len > 32) continue;
+        if (prefixMatches(parsed.network.octets, parsed.prefix_len, dst)) return true;
+    }
+    return false;
+}
 
 fn prefixMask(prefix_len: u8) u32 {
     if (prefix_len == 0) return 0;
@@ -217,4 +243,27 @@ test "RouteTable longest-prefix-match for overlay, subnet, and exit node" {
     try std.testing.expect(rt.isAllowedSourceForPeer(.{ 100, 100, 1, 10 }, id_lan.did));
     try std.testing.expect(!rt.isAllowedSourceForPeer(.{ 100, 100, 1, 10 }, id_exit.did));
     try std.testing.expect(!rt.isAllowedSourceForPeer(.{ 192, 168, 10, 42 }, id_exit.did));
+
+    // Peer /32 overlay IP outside local overlay CIDR or duplicating an existing /32 is rejected.
+    var id_rogue = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x74));
+    defer id_rogue.deinit();
+    var id_dup = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x75));
+    defer id_dup.deinit();
+    var a3 = try roster.issue(&id_self, .{
+        .action = .trust,
+        .subject_did = id_rogue.did,
+        .subject_name = "rogue",
+        .overlay_ipv4 = "8.8.8.8",
+    });
+    a3.deinit(allocator);
+    var a4 = try roster.issue(&id_self, .{
+        .action = .trust,
+        .subject_did = id_dup.did,
+        .subject_name = "dup",
+        .overlay_ipv4 = "100.100.1.10",
+    });
+    a4.deinit(allocator);
+    try rt.rebuildFromRoster(&roster, id_self.did);
+    try std.testing.expectEqualStrings(id_exit.did, rt.lookupIpv4(.{ 8, 8, 8, 8 }).?);
+    try std.testing.expectEqualStrings(id_lan.did, rt.lookupIpv4(.{ 100, 100, 1, 10 }).?);
 }

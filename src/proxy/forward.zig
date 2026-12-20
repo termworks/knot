@@ -9,6 +9,7 @@ const invite_mod = @import("../mesh/invite.zig");
 const wire = @import("../mesh/wire.zig");
 const qs = @import("../mesh/quic_session.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
+const link = @import("../fleet/link.zig");
 
 pub const Endpoint = union(enum) {
     tcp: struct { host: []u8, port: u16 },
@@ -244,6 +245,7 @@ pub const ActiveProxyStream = struct {
     local_fd: posix.socket_t = -1,
     quic_eof: bool = false,
     local_eof: bool = false,
+    local_shutdown_sent: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActiveProxyStream {
         const s = try allocator.create(ActiveProxyStream);
@@ -337,13 +339,17 @@ pub const ActiveProxyStream = struct {
         }
 
         if (self.state == .streaming and self.local_fd >= 0) {
-            if (self.quic_eof) {
+            if (self.quic_eof and !self.local_shutdown_sent) {
+                self.local_shutdown_sent = true;
                 _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
             }
             if (!self.local_eof) {
                 var rounds: usize = 0;
                 while (rounds < 16) : (rounds += 1) {
-                    const rc = linux.read(self.local_fd, &tmp, tmp.len);
+                    const avail = self.session.streamWritableBytes(self.stream_id);
+                    if (avail == 0) break;
+                    const cap = @min(tmp.len, avail);
+                    const rc = linux.read(self.local_fd, &tmp, cap);
                     const e = linux.errno(rc);
                     if (e == .AGAIN or e == .INTR) break;
                     if (e != .SUCCESS or rc == 0) {
@@ -352,7 +358,7 @@ pub const ActiveProxyStream = struct {
                         break;
                     }
                     self.last_active_ms = now;
-                    self.session.transport.sendOnStream(self.stream_id, tmp[0..rc]) catch {
+                    self.session.sendOnStreamNonblock(self.stream_id, tmp[0..rc]) catch {
                         self.state = .done;
                         break;
                     };
@@ -406,8 +412,9 @@ pub const ActiveProxyStream = struct {
                 if (!tag_ok) return error.AccessDenied;
             }
             if (ex.local_socket) |sock_path| {
-                if (isForbiddenUnixTarget(self.allocator, sock_path)) return error.AccessDenied;
-                self.local_fd = try connectUnixSocket(self.allocator, sock_path);
+                const canon = try resolveSafeUnixTarget(self.allocator, sock_path);
+                defer self.allocator.free(canon);
+                self.local_fd = try connectUnixSocket(self.allocator, canon);
             } else if (ex.local_port > 0) {
                 self.local_fd = try connectTcpIpv4("127.0.0.1", ex.local_port);
             } else {
@@ -417,8 +424,9 @@ pub const ActiveProxyStream = struct {
             if (!peer.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const stripped = stripUnixPrefix(target);
-            if (isForbiddenUnixTarget(self.allocator, stripped)) return error.AccessDenied;
-            self.local_fd = try connectUnixSocket(self.allocator, stripped);
+            const canon = try resolveSafeUnixTarget(self.allocator, stripped);
+            defer self.allocator.free(canon);
+            self.local_fd = try connectUnixSocket(self.allocator, canon);
         } else if (std.mem.eql(u8, kind, "tcp")) {
             if (!peer.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
             const target = getStr(obj, "target") orelse return error.MissingTarget;
@@ -455,12 +463,25 @@ pub fn bindTcpListener(host: []const u8, port: u16) !struct { fd: posix.socket_t
     return .{ .fd = fd, .port = std.mem.bigToNative(u16, asin.port) };
 }
 
+fn isSharedDir(p: []const u8) bool {
+    return std.mem.eql(u8, p, "/tmp") or std.mem.eql(u8, p, "/var/tmp") or std.mem.eql(u8, p, "/run") or std.mem.eql(u8, p, "/");
+}
+
 pub fn bindUnixListener(allocator: std.mem.Allocator, raw_path: []const u8) !struct { fd: posix.socket_t, path: []u8 } {
     const path = try compat.expandTilde(allocator, stripUnixPrefix(raw_path));
     errdefer allocator.free(path);
 
     if (std.fs.path.dirname(path)) |parent| {
         try compat.mkdirp(parent);
+        const st = compat.lstatPath(parent) orelse return error.InvalidRuntimeDir;
+        if (!st.isDir() or st.isLink()) return error.InvalidRuntimeDir;
+        if (!isSharedDir(parent)) {
+            const my_uid = compat.getUid();
+            if (st.uid != my_uid and my_uid != 0) return error.InvalidRuntimeDir;
+        }
+    }
+    if (compat.lstatPath(path)) |existing| {
+        if (existing.isDir() or existing.isLink()) return error.InvalidPath;
     }
     compat.deleteFile(path);
 
@@ -494,25 +515,44 @@ pub fn acceptTcpNonblock(listen_fd: posix.socket_t) ?posix.socket_t {
 
 pub fn isBlockedProxyIpv4(addr_be: u32) bool {
     const ip: [4]u8 = @bitCast(addr_be);
-    // Block cloud metadata / link-local (169.254.0.0/16), unspecified (0/8), and multicast/broadcast.
+    // Block cloud metadata / link-local (169.254.0.0/16, 100.100.100.200), unspecified (0/8), and multicast/broadcast.
     if (ip[0] == 169 and ip[1] == 254) return true;
+    if (ip[0] == 100 and ip[1] == 100 and ip[2] == 100 and ip[3] == 200) return true;
     if (ip[0] == 0 or ip[0] >= 224) return true;
     return false;
 }
 
+fn isPathPrefix(path: []const u8, root: []const u8) bool {
+    const clean = std.mem.trimEnd(u8, root, "/");
+    if (clean.len == 0) return false;
+    if (std.mem.eql(u8, path, clean)) return true;
+    return path.len > clean.len and std.mem.startsWith(u8, path, clean) and path[clean.len] == '/';
+}
+
 fn isForbiddenUnixPath(path: []const u8) bool {
     if (std.mem.endsWith(u8, path, "/knot.sock") or std.mem.eql(u8, path, "knot.sock")) return true;
-    if (std.mem.startsWith(u8, path, "/run/knot") or std.mem.indexOf(u8, path, "/run/knot/") != null) return true;
+    if (isPathPrefix(path, "/run/knot") or std.mem.indexOf(u8, path, "/run/knot/") != null) return true;
     if (std.mem.indexOf(u8, path, "/knot/knot.sock") != null) return true;
     var tmp_rt_buf: [48]u8 = undefined;
     if (std.fmt.bufPrint(&tmp_rt_buf, "/tmp/knot-{d}", .{compat.getUid()})) |tmp_rt| {
-        if (std.mem.eql(u8, path, tmp_rt) or (path.len > tmp_rt.len and std.mem.startsWith(u8, path, tmp_rt) and path[tmp_rt.len] == '/')) return true;
+        if (isPathPrefix(path, tmp_rt)) return true;
     } else |_| {}
     if (std.mem.eql(u8, path, "/var/run/docker.sock") or std.mem.eql(u8, path, "/run/docker.sock")) return true;
-    if (std.mem.startsWith(u8, path, "/run/dbus/") or std.mem.startsWith(u8, path, "/var/run/dbus/")) return true;
-    if (std.mem.startsWith(u8, path, "/proc/")) return true;
+    if (isPathPrefix(path, "/run/containerd") or isPathPrefix(path, "/var/run/containerd")) return true;
+    if (isPathPrefix(path, "/run/systemd") or isPathPrefix(path, "/var/run/systemd")) return true;
+    if (isPathPrefix(path, "/run/dbus") or isPathPrefix(path, "/var/run/dbus")) return true;
+    if (isPathPrefix(path, "/proc") or isPathPrefix(path, "/sys")) return true;
+    if (std.mem.startsWith(u8, path, "/run/user/")) {
+        const rest = path["/run/user/".len..];
+        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+            const sub = rest[slash..];
+            if (isPathPrefix(sub, "/knot") or std.mem.eql(u8, sub, "/bus") or isPathPrefix(sub, "/keyring") or isPathPrefix(sub, "/podman") or isPathPrefix(sub, "/systemd")) {
+                return true;
+            }
+        }
+    }
     if (compat.getenv("KNOT_RUNTIME_DIR")) |rd| {
-        if (rd.len > 0 and std.mem.startsWith(u8, path, rd)) return true;
+        if (rd.len > 0 and isPathPrefix(path, rd)) return true;
     }
     if (compat.getenv("KNOT_SOCKET")) |ks| {
         if (ks.len > 0 and std.mem.eql(u8, path, ks)) return true;
@@ -521,34 +561,35 @@ fn isForbiddenUnixPath(path: []const u8) bool {
         if (sa.len > 0 and std.mem.eql(u8, path, sa)) return true;
     }
     if (compat.getenv("XDG_RUNTIME_DIR")) |xr| {
-        if (xr.len > 0 and std.mem.startsWith(u8, path, xr)) {
-            const rel = path[xr.len..];
-            if (std.mem.startsWith(u8, rel, "/knot") or std.mem.eql(u8, rel, "/bus") or std.mem.startsWith(u8, rel, "/keyring")) return true;
+        const clean_xr = std.mem.trimEnd(u8, xr, "/");
+        if (clean_xr.len > 0 and isPathPrefix(path, clean_xr)) {
+            const rel = path[clean_xr.len..];
+            if (isPathPrefix(rel, "/knot") or std.mem.eql(u8, rel, "/bus") or isPathPrefix(rel, "/keyring") or isPathPrefix(rel, "/podman") or isPathPrefix(rel, "/systemd")) return true;
         }
     }
     return false;
 }
 
-pub fn isForbiddenUnixTarget(allocator: std.mem.Allocator, raw_path: []const u8) bool {
-    if (raw_path.len == 0) return true;
-    if (std.mem.indexOfScalar(u8, raw_path, 0) != null) return true;
-    const expanded = compat.expandTilde(allocator, raw_path) catch return true;
+fn resolveSafeUnixTarget(allocator: std.mem.Allocator, raw_path: []const u8) ![]u8 {
+    if (raw_path.len == 0 or std.mem.indexOfScalar(u8, raw_path, 0) != null) return error.AccessDenied;
+    const expanded = compat.expandTilde(allocator, raw_path) catch return error.AccessDenied;
     defer allocator.free(expanded);
-    if (isForbiddenUnixPath(expanded)) return true;
+    if (isForbiddenUnixPath(expanded)) return error.AccessDenied;
     if (compat.lstatPath(expanded)) |lst| {
-        if (lst.isLink()) return true;
+        if (lst.isLink()) return error.AccessDenied;
     }
-    if (compat.realpathAlloc(allocator, expanded)) |real| {
-        defer allocator.free(real);
-        if (isForbiddenUnixPath(real)) return true;
-    } else if (std.fs.path.dirname(expanded)) |parent| {
-        if (compat.realpathAlloc(allocator, parent)) |real_parent| {
-            defer allocator.free(real_parent);
-            const full_real = std.fmt.allocPrint(allocator, "{s}/{s}", .{ real_parent, std.fs.path.basename(expanded) }) catch return true;
-            defer allocator.free(full_real);
-            if (isForbiddenUnixPath(full_real)) return true;
-        }
+    const canon = link.canonicalizePathWithAncestor(allocator, expanded) catch return error.AccessDenied;
+    errdefer allocator.free(canon);
+    if (isForbiddenUnixPath(canon)) return error.AccessDenied;
+    if (compat.lstatPath(canon)) |lst| {
+        if (lst.isLink()) return error.AccessDenied;
     }
+    return canon;
+}
+
+pub fn isForbiddenUnixTarget(allocator: std.mem.Allocator, raw_path: []const u8) bool {
+    const canon = resolveSafeUnixTarget(allocator, raw_path) catch return true;
+    allocator.free(canon);
     return false;
 }
 
@@ -661,14 +702,17 @@ pub fn openProxyStream(
 
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
+    const cid_key = wire.cidKey(sess.local_cid);
     const deadline = compat.monoMs() + @as(i64, timeout_ms);
     var tmp: [4096]u8 = undefined;
 
     while (compat.monoMs() < deadline) {
         try mgr.tick(5);
+        const cur = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
         while (true) {
-            const n = sess.transport.receiveFromStream(sid, &tmp) catch break;
+            const n = cur.transport.receiveFromStream(sid, &tmp) catch break;
             if (n == 0) break;
+            if (rx_buf.items.len + n > 64 * 1024 + 4) return error.ProxyRejected;
             try rx_buf.appendSlice(allocator, tmp[0..n]);
         }
         if (try wire.tryPopFrameFromBuffer(allocator, &rx_buf, 64 * 1024)) |resp| {
@@ -697,7 +741,10 @@ pub const QuicBridge = struct {
         if (!self.local_eof) {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
-                const rc = linux.read(self.local_fd, &tmp, tmp.len);
+                const avail = sess.streamWritableBytes(self.sid);
+                if (avail == 0) break;
+                const cap = @min(tmp.len, avail);
+                const rc = linux.read(self.local_fd, &tmp, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
@@ -705,7 +752,7 @@ pub const QuicBridge = struct {
                     sess.transport.closeStream(self.sid) catch {};
                     break;
                 }
-                sess.transport.sendOnStream(self.sid, tmp[0..rc]) catch return false;
+                sess.sendOnStreamNonblock(self.sid, tmp[0..rc]) catch return false;
             }
         }
         if (!self.quic_eof) {

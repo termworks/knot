@@ -46,6 +46,7 @@ pub const VpnEngine = struct {
 
     // Open a real Linux TUN interface named `ifname` (requires CAP_NET_ADMIN) and configure IPv4/MTU/UP.
     pub fn initLive(allocator: std.mem.Allocator, ifname: []const u8, local_ipv4: [4]u8, prefix_len: u8) !VpnEngine {
+        if (prefix_len == 0 or prefix_len > 32) return error.InvalidPrefix;
         const open_rc = linux.open("/dev/net/tun", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
         const fd: i32 = switch (linux.errno(open_rc)) {
             .SUCCESS => @intCast(open_rc),
@@ -79,8 +80,8 @@ pub const VpnEngine = struct {
             _ = linux.fcntl(tun.fd, posix.F.SETFL, cur | 0o4000);
         }
 
-        // Drop ambient capabilities (CAP_NET_ADMIN) immediately after configuring the TUN device.
-        compat.dropAmbientCaps();
+        // Drop all capabilities (including CAP_NET_ADMIN) immediately after configuring the TUN device.
+        compat.dropAllCaps();
 
         var routes = routes_mod.RouteTable.init(allocator);
         routes.local_overlay_net = local_ipv4;
@@ -150,10 +151,14 @@ pub const VpnEngine = struct {
         const peer = mgr.roster.findPeerByDid(session.peer_did) orelse return;
         if (!peer.allowsCapability(mgr.config, "vpn")) return;
         const valid = libvine.data.packet_codec.decode(ip_packet) catch return;
-        if (valid.len < 20 or (valid[0] >> 4) != 4) return;
+        if (valid.len < 20 or (valid[0] >> 4) != 4 or (valid[0] & 0x0F) != 5) return;
+        const total_len: usize = std.mem.readInt(u16, valid[2..4], .big);
+        if (total_len < 20 or total_len > valid.len) return;
+        const pkt = valid[0..total_len];
+        if (pkt[8] == 0) return;
 
-        const src_ip: [4]u8 = valid[12..16].*;
-        const dst_ip: [4]u8 = valid[16..20].*;
+        const src_ip: [4]u8 = pkt[12..16].*;
+        const dst_ip: [4]u8 = pkt[16..20].*;
         if (isMartianIpv4(src_ip) or isMartianIpv4(dst_ip)) return;
 
         const local_ip: [4]u8 = self.local_ipv4 orelse blk: {
@@ -163,16 +168,20 @@ pub const VpnEngine = struct {
             break :blk mgr.identity.overlay_ipv4;
         };
         if (std.mem.eql(u8, &src_ip, &local_ip)) return;
-        const allows_forwarding = mgr.config.vpn.exit_node or mgr.config.vpn.subnets.items.len > 0;
-        if (!allows_forwarding and !std.mem.eql(u8, &dst_ip, &local_ip)) return;
+        if (!std.mem.eql(u8, &dst_ip, &local_ip)) {
+            if (!mgr.config.vpn.exit_node and !routes_mod.matchesAnySubnet(dst_ip, mgr.config.vpn.subnets.items)) return;
+            if (self.routes.lookupIpv4(dst_ip)) |dst_owner| {
+                if (std.mem.eql(u8, dst_owner, session.peer_did)) return;
+            }
+        }
 
         // Verify source IP owns the longest-prefix-match route for this authenticated peer.
         if (!self.routes.isAllowedSourceForPeer(src_ip, session.peer_did)) return;
 
         if (self.tun.live and self.tun.fd >= 0) {
-            _ = linux.write(self.tun.fd, valid.ptr, valid.len);
+            _ = linux.write(self.tun.fd, pkt.ptr, pkt.len);
         } else {
-            if (self.allocator.dupe(u8, valid)) |copy| {
+            if (self.allocator.dupe(u8, pkt)) |copy| {
                 self.stub_delivered.append(self.allocator, copy) catch self.allocator.free(copy);
             } else |_| {}
         }

@@ -81,7 +81,10 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer srv.deinit();
 
         const uri = try srv.token.toUri(allocator);
-        defer allocator.free(uri);
+        defer {
+            std.crypto.secureZero(u8, uri);
+            allocator.free(uri);
+        }
 
         if (parsed.hasFlag("copy") or parsed.hasFlag("c")) {
             if (compat.copyToClipboard(uri)) {
@@ -187,6 +190,7 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
     const sess = try mgr.dial(ep, null, timeout_ms);
+    const cid_key = wire.cidKey(sess.local_cid);
     const sid = try forward.openProxyStream(allocator, &mgr, sess, remote.kind, remote.target, timeout_ms);
 
     const in_is_tty = (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null;
@@ -196,32 +200,36 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var tmp: [16384]u8 = undefined;
     while (!g_share_stop.load(.acquire)) {
         try mgr.tick(5);
-        if (sess.transport.isRemoteClosed()) break;
+        const cur = mgr.sessions.get(cid_key) orelse break;
+        if (cur.transport.isRemoteClosed()) break;
 
         if (!local_eof) {
             var rounds: usize = 0;
             while (rounds < 4) : (rounds += 1) {
-                const rc = linux.read(posix.STDIN_FILENO, &tmp, tmp.len);
+                const avail = cur.streamWritableBytes(sid);
+                if (avail == 0) break;
+                const cap = @min(tmp.len, avail);
+                const rc = linux.read(posix.STDIN_FILENO, &tmp, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
                     local_eof = true;
-                    sess.transport.closeStream(sid) catch {};
+                    cur.transport.closeStream(sid) catch {};
                     break;
                 }
-                try sess.transport.sendOnStream(sid, tmp[0..rc]);
+                try cur.sendOnStreamNonblock(sid, tmp[0..rc]);
             }
         }
 
         if (!quic_eof) {
             var rounds: usize = 0;
             while (rounds < 8) : (rounds += 1) {
-                const n = sess.transport.receiveFromStream(sid, &tmp) catch |err| {
+                const n = cur.transport.receiveFromStream(sid, &tmp) catch |err| {
                     if (err == error.StreamClosed) {
                         quic_eof = true;
                         if (in_is_tty and !local_eof) {
                             local_eof = true;
-                            sess.transport.closeStream(sid) catch {};
+                            cur.transport.closeStream(sid) catch {};
                         }
                     }
                     break;
@@ -230,10 +238,10 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 try compat.writeAllFd(posix.STDOUT_FILENO, tmp[0..n]);
             }
         }
-        sess.transport.flush() catch {};
+        cur.transport.flush() catch {};
         if (quic_eof and (local_eof or in_is_tty)) {
-            if (sess.transport.unacked_frames.items.len == 0) break;
-            const now = compat.nowMs();
+            if (cur.transport.unacked_frames.items.len == 0) break;
+            const now = compat.monoMs();
             if (done_since_ms == 0) done_since_ms = now;
             if (now - done_since_ms >= 500) break;
         }
@@ -266,7 +274,7 @@ fn pumpStdioOverFd(stream_fd: posix.socket_t) !void {
                     _ = linux.shutdown(stream_fd, posix.SHUT.WR);
                     break;
                 }
-                compat.writeAllFd(stream_fd, tmp[0..rc]) catch return;
+                forward.writeNonblockWithRetry(stream_fd, tmp[0..rc]) catch return;
             }
         }
 
@@ -400,7 +408,10 @@ pub fn handleShareServe(allocator: std.mem.Allocator, args: []const []const u8) 
     defer srv.deinit();
 
     const uri = try srv.token.toUri(allocator);
-    defer allocator.free(uri);
+    defer {
+        std.crypto.secureZero(u8, uri);
+        allocator.free(uri);
+    }
 
     if (parsed.hasFlag("copy") or parsed.hasFlag("c")) {
         if (compat.copyToClipboard(uri)) {
@@ -619,11 +630,18 @@ fn runShareGuest(
             break;
         }
         while (forward.acceptNonblock(listen_fd)) |cfd| {
+            if (active.items.len >= 64) {
+                compat.closeFd(cfd);
+                continue;
+            }
             const sid = sc.openDataStream() catch {
                 compat.closeFd(cfd);
                 continue;
             };
-            try active.append(allocator, .{ .local_fd = cfd, .sid = sid });
+            active.append(allocator, .{ .local_fd = cfd, .sid = sid }) catch {
+                sc.session.transport.closeStream(sid) catch {};
+                compat.closeFd(cfd);
+            };
         }
         var i: usize = 0;
         while (i < active.items.len) {

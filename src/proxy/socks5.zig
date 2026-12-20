@@ -85,8 +85,7 @@ pub fn sendReply(fd: posix.socket_t, rep: u8) !void {
 }
 
 const ActiveSocksConn = struct {
-    tcp_fd: posix.socket_t,
-    stream_id: u64,
+    bridge: forward.QuicBridge,
 };
 
 /// Run a local SOCKS5 server forwarding every CONNECT over QUIC stream 0x40 to `sess`.
@@ -106,7 +105,7 @@ pub const Socks5Server = struct {
     }
 
     pub fn deinit(self: *Socks5Server) void {
-        for (self.conns.items) |c| compat.closeFd(c.tcp_fd);
+        for (self.conns.items) |c| compat.closeFd(c.bridge.local_fd);
         self.conns.deinit(self.allocator);
         compat.closeFd(self.listen_fd);
     }
@@ -114,7 +113,12 @@ pub const Socks5Server = struct {
     const MAX_SOCKS_CONNS: usize = 64;
 
     pub fn tick(self: *Socks5Server, mgr: *peer_mgr.PeerManager, sess: *qs.PeerSession) void {
+        const cid_key = wire.cidKey(sess.local_cid);
         while (forward.acceptTcpNonblock(self.listen_fd)) |cfd| {
+            const cur = mgr.sessions.get(cid_key) orelse {
+                compat.closeFd(cfd);
+                return;
+            };
             if (self.conns.items.len >= MAX_SOCKS_CONNS) {
                 compat.closeFd(cfd);
                 continue;
@@ -130,27 +134,31 @@ pub const Socks5Server = struct {
             };
             defer self.allocator.free(target_str);
 
-            const sid = forward.openProxyStream(self.allocator, mgr, sess, "tcp", target_str, 5000) catch {
+            const sid = forward.openProxyStream(self.allocator, mgr, cur, "tcp", target_str, 5000) catch {
                 sendReply(cfd, 0x05) catch {};
                 compat.closeFd(cfd);
                 continue;
             };
+            const live = mgr.sessions.get(cid_key) orelse {
+                compat.closeFd(cfd);
+                return;
+            };
             sendReply(cfd, 0x00) catch {
-                sess.transport.closeStream(sid) catch {};
+                live.transport.closeStream(sid) catch {};
                 compat.closeFd(cfd);
                 continue;
             };
-            self.conns.append(self.allocator, .{ .tcp_fd = cfd, .stream_id = sid }) catch {
-                sess.transport.closeStream(sid) catch {};
+            self.conns.append(self.allocator, .{ .bridge = .{ .local_fd = cfd, .sid = sid } }) catch {
+                live.transport.closeStream(sid) catch {};
                 compat.closeFd(cfd);
             };
         }
 
+        const live = mgr.sessions.get(cid_key) orelse return;
         var i: usize = 0;
         while (i < self.conns.items.len) {
-            const c = self.conns.items[i];
-            if (!forward.pumpTcpAndQuicOnce(c.tcp_fd, sess, c.stream_id)) {
-                compat.closeFd(c.tcp_fd);
+            if (!self.conns.items[i].bridge.pumpOnce(live)) {
+                compat.closeFd(self.conns.items[i].bridge.local_fd);
                 _ = self.conns.orderedRemove(i);
             } else {
                 i += 1;

@@ -578,6 +578,12 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const cfg_path = try p.userConfigFile();
     defer allocator.free(cfg_path);
     const has_cfg = compat.fileExists(cfg_path);
+    if (parsed.getValue("config")) |explicit_cfg| {
+        auditConfigPerms(allocator, st, explicit_cfg, &warnings);
+    } else {
+        if (compat.fileExists("/etc/knot/init.lua")) auditConfigPerms(allocator, st, "/etc/knot/init.lua", &warnings);
+        if (has_cfg and !std.mem.eql(u8, cfg_path, "/etc/knot/init.lua")) auditConfigPerms(allocator, st, cfg_path, &warnings);
+    }
     if (lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"))) |rt_val| {
         var rt = rt_val;
         defer rt.deinit();
@@ -592,7 +598,9 @@ fn handleDoctor(allocator: std.mem.Allocator, args: []const []const u8) !void {
             });
         }
         for (rt.config.loaded_files.items) |lf| {
-            auditConfigPerms(allocator, st, lf, &warnings);
+            if (!std.mem.eql(u8, lf, cfg_path) and !std.mem.eql(u8, lf, "/etc/knot/init.lua")) {
+                auditConfigPerms(allocator, st, lf, &warnings);
+            }
         }
         if (rt.config.auto_trust) {
             warnings += 1;

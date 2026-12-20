@@ -1,7 +1,6 @@
 const std = @import("std");
 const posix = std.posix;
 const linux = std.os.linux;
-const libvoid = @import("libvoid");
 const compat = @import("../core/compat.zig");
 const config_mod = @import("../core/lua/config.zig");
 
@@ -10,10 +9,20 @@ extern "c" fn clearenv() c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 
 fn closeFdsFrom(start_fd: i32) void {
-    const rc = linux.syscall3(.close_range, @intCast(start_fd), std.math.maxInt(u32), 0);
-    if (linux.errno(rc) == .SUCCESS) return;
-    var fd_i: i32 = start_fd;
-    while (fd_i < 1024) : (fd_i += 1) compat.closeFd(fd_i);
+    compat.closeFdsFrom(start_fd);
+}
+
+fn applyChildIsolation(allocator: std.mem.Allocator) void {
+    _ = linux.setpgid(0, 0);
+    // PR_SET_PDEATHSIG (1) = SIGKILL (9) so children cannot outlive the daemon.
+    _ = linux.prctl(1, @backingInt(posix.SIG.KILL), 0, 0, 0);
+    const zero_lim = linux.rlimit{ .cur = 0, .max = 0 };
+    _ = linux.setrlimit(linux.rlimit_resource.CORE, &zero_lim);
+    const fsize_lim = linux.rlimit{ .cur = 64 * 1024 * 1024, .max = 64 * 1024 * 1024 };
+    _ = linux.setrlimit(linux.rlimit_resource.FSIZE, &fsize_lim);
+    sanitizeChildEnv(allocator);
+    compat.dropAllCaps();
+    _ = linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
 }
 
 fn sanitizeChildEnv(allocator: std.mem.Allocator) void {
@@ -105,73 +114,131 @@ pub fn decodeWaitStatus(status: u32) u8 {
     return @intCast(128 + (status & 0x7f));
 }
 
-pub fn landlockAvailable() bool {
-    return libvoid.landlock.probeAbi() != null;
+pub fn probeLandlockAbi() ?u32 {
+    const rc = linux.syscall3(.landlock_create_ruleset, 0, 0, 1); // LANDLOCK_CREATE_RULESET_VERSION
+    if (linux.errno(rc) != .SUCCESS) return null;
+    if (rc == 0) return null;
+    return @intCast(rc);
 }
 
-/// Apply libvoid Landlock LSM rules inside a forked child process prior to exec (fail-closed).
+pub fn landlockAvailable() bool {
+    return probeLandlockAbi() != null;
+}
+
+const LL_FS_EXECUTE: u64 = 1 << 0;
+const LL_FS_WRITE_FILE: u64 = 1 << 1;
+const LL_FS_READ_FILE: u64 = 1 << 2;
+const LL_FS_READ_DIR: u64 = 1 << 3;
+const LL_FS_REMOVE_DIR: u64 = 1 << 4;
+const LL_FS_REMOVE_FILE: u64 = 1 << 5;
+const LL_FS_MAKE_CHAR: u64 = 1 << 6;
+const LL_FS_MAKE_DIR: u64 = 1 << 7;
+const LL_FS_MAKE_REG: u64 = 1 << 8;
+const LL_FS_MAKE_SOCK: u64 = 1 << 9;
+const LL_FS_MAKE_FIFO: u64 = 1 << 10;
+const LL_FS_MAKE_BLOCK: u64 = 1 << 11;
+const LL_FS_MAKE_SYM: u64 = 1 << 12;
+const LL_FS_REFER: u64 = 1 << 13;
+const LL_FS_TRUNCATE: u64 = 1 << 14;
+const LL_FS_IOCTL_DEV: u64 = 1 << 15;
+
+const LL_FS_V1_ALL: u64 = LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_READ_DIR |
+    LL_FS_REMOVE_DIR | LL_FS_REMOVE_FILE | LL_FS_MAKE_CHAR | LL_FS_MAKE_DIR |
+    LL_FS_MAKE_REG | LL_FS_MAKE_SOCK | LL_FS_MAKE_FIFO | LL_FS_MAKE_BLOCK | LL_FS_MAKE_SYM;
+
+const LL_FS_RO_DIR: u64 = LL_FS_EXECUTE | LL_FS_READ_FILE | LL_FS_READ_DIR;
+const LL_FS_RO_FILE: u64 = LL_FS_EXECUTE | LL_FS_READ_FILE;
+const LL_FS_RW_DIR: u64 = LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_READ_DIR |
+    LL_FS_REMOVE_DIR | LL_FS_REMOVE_FILE | LL_FS_MAKE_DIR | LL_FS_MAKE_REG | LL_FS_MAKE_SYM | LL_FS_REFER | LL_FS_TRUNCATE;
+const LL_FS_RW_FILE: u64 = LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_TRUNCATE;
+
+const LandlockRulesetAttr = extern struct {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+};
+
+fn addLandlockPathRule(ruleset_fd: i32, path: []const u8, rw: bool, handled_fs: u64) void {
+    var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len == 0 or path.len >= zbuf.len) return;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    const pfd_rc = linux.open(zbuf[0..path.len :0], .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (linux.errno(pfd_rc) != .SUCCESS) return;
+    const pfd: i32 = @intCast(pfd_rc);
+    defer compat.closeFd(pfd);
+
+    const st = compat.fstatFd(pfd) orelse return;
+    const raw_rights: u64 = if (st.isDir())
+        (if (rw) LL_FS_RW_DIR else LL_FS_RO_DIR)
+    else
+        (if (rw) LL_FS_RW_FILE else LL_FS_RO_FILE);
+    const allowed = raw_rights & handled_fs;
+    if (allowed == 0) return;
+
+    // struct landlock_path_beneath_attr is packed: u64 allowed_access + i32 parent_fd (12 bytes).
+    var attr: [12]u8 = undefined;
+    std.mem.writeInt(u64, attr[0..8], allowed, .little);
+    std.mem.writeInt(i32, attr[8..12], pfd, .little);
+    _ = linux.syscall4(.landlock_add_rule, @intCast(ruleset_fd), 1, @intFromPtr(&attr), 0);
+}
+
+/// Apply strict Linux Landlock LSM rules (FS + file-node + TCP net + signal/abstract-unix scope), fail-closed.
 pub fn applyLandlockInChild(allocator: std.mem.Allocator, spec: *const config_mod.SandboxSpec) void {
     if (!spec.landlock) return;
-    if (libvoid.landlock.probeAbi() == null) linux.exit_group(126);
+    const abi = probeLandlockAbi() orelse linux.exit_group(126);
 
     if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) {
         linux.exit_group(126);
     }
 
-    var rules: std.ArrayList(libvoid.LandlockFsRule) = .empty;
-    defer rules.deinit(allocator);
-    var owned_paths: std.ArrayList([]u8) = .empty;
-    defer {
-        for (owned_paths.items) |p| allocator.free(p);
-        owned_paths.deinit(allocator);
-    }
+    var handled_fs: u64 = LL_FS_V1_ALL;
+    if (abi >= 2) handled_fs |= LL_FS_REFER;
+    if (abi >= 3) handled_fs |= LL_FS_TRUNCATE;
+    if (abi >= 5) handled_fs |= LL_FS_IOCTL_DEV;
 
-    // Standard dynamic loader / system runtime read-only paths so binaries can execute.
-    const default_ro = [_][]const u8{ "/lib", "/lib64", "/usr", "/bin", "/nix/store", "/run/current-system", "/etc/profiles", "/etc/ld.so.cache", "/dev" };
-    for (default_ro) |p| {
-        rules.append(allocator, .{ .path = p, .access = .read, .try_ = true }) catch linux.exit_group(126);
-    }
-    const default_rw = [_][]const u8{ "/dev/null", "/dev/urandom", "/dev/zero", "/dev/ptmx", "/dev/pts" };
-    for (default_rw) |p| {
-        rules.append(allocator, .{ .path = p, .access = .read_write, .try_ = true }) catch linux.exit_group(126);
-    }
+    const handled_net: u64 = if (abi >= 4) 0x3 else 0; // BIND_TCP | CONNECT_TCP
+    const scoped: u64 = if (abi >= 6) 0x3 else 0; // ABSTRACT_UNIX_SOCKET | SIGNAL
+    const attr_size: usize = if (abi >= 6) 24 else if (abi >= 4) 16 else 8;
+
+    const rs_attr = LandlockRulesetAttr{
+        .handled_access_fs = handled_fs,
+        .handled_access_net = handled_net,
+        .scoped = scoped,
+    };
+    const rs_rc = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&rs_attr), attr_size, 0);
+    if (linux.errno(rs_rc) != .SUCCESS) linux.exit_group(126);
+    const ruleset_fd: i32 = @intCast(rs_rc);
+    defer compat.closeFd(ruleset_fd);
+
+    // Minimal read-only dynamic loader/system paths (never /dev or /dev/pts).
+    const default_ro = [_][]const u8{ "/lib", "/lib64", "/usr", "/bin", "/nix/store", "/run/current-system", "/etc/profiles", "/etc/ld.so.cache" };
+    for (default_ro) |p| addLandlockPathRule(ruleset_fd, p, false, handled_fs);
+
+    const default_rw = [_][]const u8{ "/dev/null", "/dev/urandom", "/dev/zero" };
+    for (default_rw) |p| addLandlockPathRule(ruleset_fd, p, true, handled_fs);
 
     for (spec.read.items) |raw_p| {
         const exp = expandEnvAndTilde(allocator, raw_p) catch continue;
-        owned_paths.append(allocator, exp) catch {
-            allocator.free(exp);
-            linux.exit_group(126);
-        };
-        rules.append(allocator, .{ .path = exp, .access = .read, .try_ = true }) catch linux.exit_group(126);
+        defer allocator.free(exp);
+        addLandlockPathRule(ruleset_fd, exp, false, handled_fs);
     }
-    const home = compat.getHome();
-    if (home.len > 0) {
-        if (std.fmt.allocPrint(allocator, "{s}/.local/bin", .{home})) |local_bin| {
-            if (owned_paths.append(allocator, local_bin)) {
-                rules.append(allocator, .{ .path = local_bin, .access = .read, .try_ = true }) catch linux.exit_group(126);
-            } else |_| {
-                allocator.free(local_bin);
-                linux.exit_group(126);
-            }
-        } else |_| linux.exit_group(126);
-    }
+    const home = std.mem.trimEnd(u8, compat.getHome(), "/");
     for (spec.read_write.items) |raw_p| {
         const exp = expandEnvAndTilde(allocator, raw_p) catch continue;
-        if (std.mem.startsWith(u8, exp, home)) {
+        defer allocator.free(exp);
+        if (home.len > 0 and !std.mem.eql(u8, home, "/nonexistent") and
+            exp.len > home.len and std.mem.startsWith(u8, exp, home) and exp[home.len] == '/' and
+            !compat.fileExists(exp))
+        {
             compat.mkdirp(exp) catch {};
         }
-        owned_paths.append(allocator, exp) catch {
-            allocator.free(exp);
-            linux.exit_group(126);
-        };
-        rules.append(allocator, .{ .path = exp, .access = .read_write, .try_ = true }) catch linux.exit_group(126);
+        addLandlockPathRule(ruleset_fd, exp, true, handled_fs);
     }
 
-    const opts = libvoid.LandlockOptions{
-        .enabled = true,
-        .fs_rules = rules.items,
-    };
-    libvoid.landlock.apply(opts) catch linux.exit_group(126);
+    if (linux.errno(linux.syscall2(.landlock_restrict_self, @intCast(ruleset_fd), 0)) != .SUCCESS) {
+        linux.exit_group(126);
+    }
 }
 
 pub fn spawnPiped(
@@ -221,8 +288,7 @@ pub fn spawnPiped(
         closeFdsFrom(3);
 
         if (sandbox != null) {
-            sanitizeChildEnv(allocator);
-            compat.dropAmbientCaps();
+            applyChildIsolation(allocator);
         }
         for (extra_env) |kv| {
             const kz = allocator.dupeSentinel(u8, kv.key, 0) catch continue;
@@ -297,14 +363,16 @@ pub fn spawnSocketPair(
                 if (dn != 0) _ = linux.dup2(dn, 0);
                 if (dn != 1) _ = linux.dup2(dn, 1);
                 if (dn != 2) _ = linux.dup2(dn, 2);
+                _ = linux.fcntl(0, posix.F.SETFD, @as(usize, 0));
+                _ = linux.fcntl(1, posix.F.SETFD, @as(usize, 0));
+                _ = linux.fcntl(2, posix.F.SETFD, @as(usize, 0));
                 if (dn > 3) compat.closeFd(dn);
             }
         }
         closeFdsFrom(4);
 
         if (sandbox != null) {
-            sanitizeChildEnv(allocator);
-            compat.dropAmbientCaps();
+            applyChildIsolation(allocator);
         }
         _ = setenv("KNOT_PIPE_FD", "3", 1);
         for (extra_env) |kv| {
@@ -375,11 +443,21 @@ test "sandbox libvoid Landlock restricts filesystem access in child" {
     try std.testing.expectEqual(@as(u8, 0), code1);
     try std.testing.expectEqualStrings("permitted\n", out1[0..n1]);
 
-    // When kernel supports Landlock, reading outside allowed_dir must fail with EACCES.
+    // When kernel supports Landlock, reading outside allowed_dir or /dev/pts must fail with EACCES.
     if (landlockAvailable()) {
         var c2 = try spawnPiped(allocator, &.{ "/bin/sh", "-c", "cat /tmp/knot-ll-blocked/secret.txt" }, &.{}, &sb);
         defer c2.closeAll();
         const code2 = c2.waitExit();
         try std.testing.expect(code2 != 0);
+
+        var c3 = try spawnPiped(allocator, &.{ "/bin/sh", "-c", "ls /dev/pts" }, &.{}, &sb);
+        defer c3.closeAll();
+        const code3 = c3.waitExit();
+        try std.testing.expect(code3 != 0);
+
+        // /dev/null must remain writable as an individual file rule.
+        var c4 = try spawnPiped(allocator, &.{ "/bin/sh", "-c", "echo ok > /dev/null" }, &.{}, &sb);
+        defer c4.closeAll();
+        try std.testing.expectEqual(@as(u8, 0), c4.waitExit());
     }
 }

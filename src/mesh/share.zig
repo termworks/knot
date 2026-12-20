@@ -7,6 +7,7 @@ const identity_mod = @import("identity.zig");
 const wire = @import("wire.zig");
 const qs = @import("quic_session.zig");
 const forward = @import("../proxy/forward.zig");
+const link = @import("../fleet/link.zig");
 
 const attached = liblink.attached;
 
@@ -415,7 +416,10 @@ const SharePipeStream = struct {
         if (!self.local_eof) {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
-                const rc = linux.read(self.local_fd, &tmp, tmp.len);
+                const avail = self.session.streamWritableBytes(self.stream_id);
+                if (avail == 0) break;
+                const cap = @min(tmp.len, avail);
+                const rc = linux.read(self.local_fd, &tmp, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
@@ -424,7 +428,7 @@ const SharePipeStream = struct {
                     break;
                 }
                 self.last_active_ms = now;
-                self.session.transport.sendOnStream(self.stream_id, tmp[0..rc]) catch return false;
+                self.session.sendOnStreamNonblock(self.stream_id, tmp[0..rc]) catch return false;
             }
         }
         return !(self.quic_eof and self.local_eof);
@@ -617,8 +621,7 @@ const ShareShellStream = struct {
                 .req_exec => {
                     const req = try attached.decodeExecReq(frame.payload);
                     const cd = if (self.default_cd.len > 0) self.default_cd else req.cd;
-                    const spawned = try attached.spawnExec(cd, req.cmd);
-                    forward.setNonBlock(spawned.stdin_fd);
+                    const spawned = try link.spawnExecSafe(cd, req.cmd);
                     self.child_pid = spawned.pid;
                     self.stdin_fd = spawned.stdin_fd;
                     self.stdout_fd = spawned.stdout_fd;
@@ -629,7 +632,7 @@ const ShareShellStream = struct {
                     const req = try attached.decodePtyReq(frame.payload);
                     const cd = if (self.default_cd.len > 0) self.default_cd else req.cd;
                     const safe_term = if (isSafeTerm(req.term)) req.term else "xterm-256color";
-                    const spawned = try attached.spawnPty(self.allocator, req.rows, req.cols, safe_term, cd, req.cmd);
+                    const spawned = try link.spawnPtySafe(self.allocator, req.rows, req.cols, safe_term, cd, req.cmd);
                     self.child_pid = spawned.pid;
                     self.pty = spawned.pty;
                     self.mode = .pty_running;
@@ -917,7 +920,7 @@ pub const ShareServer = struct {
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
             const sess = entry.value_ptr.*;
-            if (sess.transport.isRemoteClosed() or (now - sess.last_rx_ms) > 30_000) {
+            if (sess.transport.isRemoteClosed() or sess.isNearPnExhaustion() or (now - sess.last_rx_ms) > 30_000) {
                 closed_keys.append(self.allocator, entry.key_ptr.*) catch {};
                 continue;
             }
@@ -1040,7 +1043,7 @@ pub const ShareServer = struct {
         if ((b0 & 0xC0) == 0x40 and data.len >= 1 + wire.CONN_ID_LEN + 1 + 16) {
             const dcid: [wire.CONN_ID_LEN]u8 = data[1..][0..wire.CONN_ID_LEN].*;
             if (self.sessions.get(qs.cidToU64(dcid))) |sess| {
-                sess.transport.feedPacket(data, src) catch return;
+                sess.feedPacketSafe(data, src) catch return;
                 sess.last_rx_ms = compat.monoMs();
             }
         }
@@ -1372,7 +1375,7 @@ pub const ShareClient = struct {
                 const pkt = wire.recvfromStorage(self.udp_fd, &buf, true) catch break;
                 if (pkt.len == 0) break;
                 if ((buf[0] & 0xC0) == 0x40 and pkt.len >= 1 + wire.CONN_ID_LEN + 1 + 16) {
-                    if (self.session.transport.feedPacket(buf[0..pkt.len], pkt.src)) |_| {
+                    if (self.session.feedPacketSafe(buf[0..pkt.len], pkt.src)) |_| {
                         self.session.last_rx_ms = compat.monoMs();
                     } else |_| {}
                 }

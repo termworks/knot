@@ -401,8 +401,14 @@ pub const InviteStore = struct {
         self.tokens.deinit(self.allocator);
     }
 
+    pub const MAX_INVITES: usize = 256;
+
     pub fn add(self: *InviteStore, tok: InviteToken) !void {
         self.pruneExpired();
+        while (self.tokens.items.len >= MAX_INVITES) {
+            var old = self.tokens.orderedRemove(0);
+            old.deinit(self.allocator);
+        }
         try self.tokens.append(self.allocator, tok);
     }
 

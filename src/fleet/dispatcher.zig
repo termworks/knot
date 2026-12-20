@@ -296,7 +296,7 @@ pub const StreamDispatcher = struct {
         for (dial_tunnels.items) |dt| {
             var ep_buf: [32]u8 = undefined;
             const ep = std.fmt.bufPrint(&ep_buf, "127.0.0.1:{d}", .{dt.port}) catch continue;
-            if (mgr.dial(ep, null, 2500)) |sess| {
+            if (mgr.dialExpected(ep, dt.did, null, 2500)) |sess| {
                 sess.path = .relay;
             } else |_| {
                 self.relay_client.dropPeerTunnel(dt.did);
@@ -314,7 +314,7 @@ pub const StreamDispatcher = struct {
             const existing = mgr.findSessionByDid(p.target_did);
             const want_direct = existing == null or existing.?.path == .relay;
             if (p.controlling and want_direct) {
-                if (mgr.dial(p.endpoint, null, 2000)) |sess| {
+                if (mgr.dialExpected(p.endpoint, p.target_did, null, 2000)) |sess| {
                     sess.rtt_ms = p.rtt_ms;
                     sess.path = .direct;
                     self.relay_client.dropPeerTunnel(p.target_did);

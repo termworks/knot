@@ -94,6 +94,8 @@ pub const LuaRuntime = struct {
         lua.openLibs();
 
         try lua.doString(KnotPrelude);
+        // Disable debug library and native module loading so hooks cannot disarm instruction limits.
+        try lua.doString("debug = nil; if package then package.loadlib = nil end");
 
         var loaded_files: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -142,6 +144,7 @@ pub const LuaRuntime = struct {
         errdefer lua.deinit();
         lua.openLibs();
         try lua.doString(KnotPrelude);
+        try lua.doString("debug = nil; if package then package.loadlib = nil end");
 
         const z = try allocator.dupeSentinel(u8, source, 0);
         defer allocator.free(z);
@@ -206,8 +209,31 @@ pub const LuaRuntime = struct {
     }
 };
 
+fn verifyLuaFilePerms(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const lst = compat.lstatPath(path) orelse return error.FileNotFound;
+    const my_uid = compat.getUid();
+    if (lst.isLink()) {
+        const real = compat.realpathAlloc(allocator, path) orelse return error.InvalidConfigPath;
+        errdefer allocator.free(real);
+        if (!std.mem.startsWith(u8, real, "/nix/store/") and !std.mem.startsWith(u8, real, "/etc/static/")) {
+            return error.UnsafeConfigPermissions;
+        }
+        const rst = compat.lstatPath(real) orelse return error.InvalidConfigPath;
+        if (!rst.isReg() or (rst.uid != my_uid and rst.uid != 0) or (rst.perm() & 0o022) != 0) {
+            return error.UnsafeConfigPermissions;
+        }
+        return real;
+    }
+    if (!lst.isReg() or (lst.uid != my_uid and lst.uid != 0) or (lst.perm() & 0o022) != 0) {
+        return error.UnsafeConfigPermissions;
+    }
+    return allocator.dupe(u8, path);
+}
+
 fn execLuaFile(allocator: std.mem.Allocator, lua: *Lua, path: []const u8) !void {
-    const raw = try compat.readFileAlloc(allocator, path, 2 * 1024 * 1024);
+    const safe_path = try verifyLuaFilePerms(allocator, path);
+    defer allocator.free(safe_path);
+    const raw = try compat.readRegularFileNoFollow(allocator, safe_path, 2 * 1024 * 1024);
     defer allocator.free(raw);
     const z = try allocator.dupeSentinel(u8, raw, 0);
     defer allocator.free(z);
@@ -220,14 +246,20 @@ fn execLuaFile(allocator: std.mem.Allocator, lua: *Lua, path: []const u8) !void 
 }
 
 fn prependPackagePath(allocator: std.mem.Allocator, lua: *Lua, lua_dir: []const u8) !void {
-    const snippet = try std.fmt.allocPrint(allocator, "package.path = {f} .. '/?.lua;' .. {f} .. '/?/init.lua;' .. package.path", .{
-        std.zig.fmtString(lua_dir),
-        std.zig.fmtString(lua_dir),
-    });
-    defer allocator.free(snippet);
-    const z = try allocator.dupeSentinel(u8, snippet, 0);
-    defer allocator.free(z);
-    try lua.doString(z);
+    for (lua_dir) |ch| {
+        if (ch == ';' or ch == '?' or ch == 0 or ch == '\n' or ch == '\r') return error.InvalidLuaPath;
+    }
+    const base = lua.getTop();
+    defer lua.setTop(base);
+    _ = lua.getGlobal("package");
+    if (lua.typeOf(-1) != .table) return;
+    _ = lua.getField(-1, "path");
+    const cur = if (lua.typeOf(-1) == .string) (lua.toString(-1) catch "") else "";
+    const next_path = try std.fmt.allocPrint(allocator, "{s}/?.lua;{s}/?/init.lua;{s}", .{ lua_dir, lua_dir, cur });
+    defer allocator.free(next_path);
+    lua.pop(1);
+    _ = lua.pushString(next_path);
+    lua.setField(-2, "path");
 }
 
 fn loadPluginDir(allocator: std.mem.Allocator, lua: *Lua, plugin_dir: []const u8, loaded: *std.ArrayList([]u8)) !void {
@@ -317,8 +349,13 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     const default_host = compat.getHostname(&host_buf);
 
     var node_name: []u8 = try allocator.dupe(u8, default_host);
+    errdefer allocator.free(node_name);
     var node_role: cfg.NodeRole = .peer;
     var tags: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (tags.items) |s| allocator.free(s);
+        tags.deinit(allocator);
+    }
 
     _ = lua.getField(root_idx, "node");
     if (lua.typeOf(-1) == .table) {
@@ -332,13 +369,18 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         }
         const role_str = try getStrField(allocator, lua, nidx, "role", "peer");
         defer allocator.free(role_str);
-        node_role = cfg.NodeRole.parse(role_str);
+        node_role = try cfg.NodeRole.parseStrict(role_str);
         try readStringListField(allocator, lua, nidx, "tags", &tags);
     }
     lua.pop(1);
 
     const listen = try getStrField(allocator, lua, root_idx, "listen", "0.0.0.0:7443");
+    errdefer allocator.free(listen);
     var relays: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (relays.items) |s| allocator.free(s);
+        relays.deinit(allocator);
+    }
     try readStringListField(allocator, lua, root_idx, "relays", &relays);
 
     const auto_trust = getBoolField(lua, root_idx, "auto_trust", false);
@@ -361,6 +403,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         .dns_port = 5354,
         .exit_node = false,
     };
+    errdefer vpn.deinit(allocator);
     _ = lua.getField(root_idx, "vpn");
     if (lua.typeOf(-1) == .table) {
         const vidx = lua.getTop();
@@ -385,6 +428,10 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     lua.pop(1);
 
     var acls: std.ArrayList(cfg.AclRule) = .empty;
+    errdefer {
+        for (acls.items) |*r| r.deinit(allocator);
+        acls.deinit(allocator);
+    }
     _ = lua.getField(root_idx, "acl");
     if (lua.typeOf(-1) == .table) {
         const aidx = lua.getTop();
@@ -395,17 +442,28 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                 const rname = lua.toString(-2) catch continue;
                 const ridx = lua.getTop();
                 var rule = cfg.AclRule{ .name = try allocator.dupe(u8, rname) };
+                errdefer rule.deinit(allocator);
                 try readStringListField(allocator, lua, ridx, "allow", &rule.allow);
                 _ = lua.getField(ridx, "match");
                 if (lua.typeOf(-1) == .table) {
                     const midx = lua.getTop();
+                    lua.pushNil();
+                    while (lua.next(midx)) {
+                        defer lua.pop(1);
+                        if (lua.typeOf(-2) != .string) return error.InvalidAclMatchKey;
+                        const k = lua.toString(-2) catch return error.InvalidAclMatchKey;
+                        if (!std.mem.eql(u8, k, "tag") and !std.mem.eql(u8, k, "did") and !std.mem.eql(u8, k, "role") and !std.mem.eql(u8, k, "any")) {
+                            return error.InvalidAclMatchKey;
+                        }
+                    }
                     const t = try getStrField(allocator, lua, midx, "tag", "");
                     if (t.len > 0) rule.match_tag = t else allocator.free(t);
                     const d = try getStrField(allocator, lua, midx, "did", "");
                     if (d.len > 0) rule.match_did = d else allocator.free(d);
                     const r = try getStrField(allocator, lua, midx, "role", "");
                     defer allocator.free(r);
-                    if (r.len > 0) rule.match_role = cfg.NodeRole.parse(r);
+                    if (r.len > 0) rule.match_role = try cfg.NodeRole.parseStrict(r);
+                    rule.match_any = getBoolField(lua, midx, "any", false);
                 }
                 lua.pop(1);
                 try acls.append(allocator, rule);
@@ -569,11 +627,38 @@ test "lua runtime loads registration-style init.lua and hooks" {
     defer rt.lua.pop(1);
     try std.testing.expectEqualStrings("nova", try rt.lua.toString(-1));
 
-    // Infinite-loop Lua hook is cleanly aborted by the instruction-count limit.
+    // Infinite-loop Lua hook is cleanly aborted even if it tries to disarm the debug hook.
     var rt_inf = try LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
-        \\knot.on.peer_up(function() while true do end end)
+        \\knot.on.peer_up(function()
+        \\  if debug and debug.sethook then debug.sethook() end
+        \\  while true do end
+        \\end)
     );
     defer rt_inf.deinit();
     rt_inf.fireHook("_peer_up", &.{.{ "name", "loop" }});
+
+    // Empty ACL match fails closed unless match.any = true; typos in match keys or roles are rejected.
+    var rt_empty_match = try LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.acl["empty"] = { match = {}, allow = { "*" } }
+    );
+    defer rt_empty_match.deinit();
+    try std.testing.expect(!rt_empty_match.config.allowsCapability("did:key:z1", .peer, &.{}, "ssh"));
+
+    var rt_any_match = try LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.acl["all"] = { match = { any = true }, allow = { "ssh" } }
+    );
+    defer rt_any_match.deinit();
+    try std.testing.expect(rt_any_match.config.allowsCapability("did:key:z1", .peer, &.{}, "ssh"));
+
+    try std.testing.expectError(error.InvalidAclMatchKey, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.acl["typo"] = { match = { tags = "dev" }, allow = { "ssh" } }
+    ));
+    try std.testing.expectError(error.InvalidRole, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.node.role = "admn"
+    ));
 }

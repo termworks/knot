@@ -42,6 +42,10 @@ pub const HANDSHAKE_FRAG_MAX: usize = 1150;
 pub const HANDSHAKE_MAX_FRAGS: usize = 32;
 pub const CONN_ID_LEN: usize = 8;
 
+pub fn cidKey(cid: [CONN_ID_LEN]u8) u64 {
+    return std.mem.readInt(u64, &cid, .big);
+}
+
 pub const PathKind = enum {
     direct,
     ice,
@@ -514,7 +518,7 @@ pub fn isDisallowedIceIpv4(ip: [4]u8) bool {
 pub const HandshakeReassembler = struct {
     const MAX_SLOTS = 64;
     const MAX_SLOTS_PER_IP = 2;
-    const MAX_ACTIVE_FRAGS = 16;
+    const MAX_ACTIVE_FRAGS = 8;
 
     const Slot = struct {
         src: SrcKey,
@@ -558,6 +562,8 @@ pub const HandshakeReassembler = struct {
         const idx = data[8];
         const total = data[9];
         if (total == 0 or total > MAX_ACTIVE_FRAGS or idx >= total) return null;
+        // Reject undersized non-final chunks used to inflate slot progress with 1-byte junk.
+        if (idx + 1 < total and payload.len < HANDSHAKE_FRAG_MAX) return null;
 
         const src_key = SrcKey.fromStorage(src);
         const now = compat.monoMs();
@@ -691,20 +697,30 @@ test "HandshakeReassembler isolates sources and RateLimiter/ReplayCache enforce 
     const src_a = sockaddrToStorage(try parseIpv4Sockaddr("10.0.0.1", 7443));
     const src_b = sockaddrToStorage(try parseIpv4Sockaddr("10.0.0.2", 7443));
 
-    var frag0 = [_]u8{ PACKET_HANDSHAKE_FRAG, 'K', 'N', 'T', 0, 0, 0, 1, 0, 2, 'A', 'B' };
+    // Undersized non-final fragment is rejected to block 1-byte progress-inflation attacks.
+    var tiny_frag0 = [_]u8{ PACKET_HANDSHAKE_FRAG, 'K', 'N', 'T', 0, 0, 0, 9, 0, 2, 'A', 'B' };
+    try std.testing.expect((try reasm.feed(&tiny_frag0, src_a)) == null);
+    try std.testing.expectEqual(@as(usize, 0), reasm.slots.items.len);
+
+    var frag0: [HANDSHAKE_FRAG_HDR_LEN + HANDSHAKE_FRAG_MAX]u8 = undefined;
+    @memcpy(frag0[0..HANDSHAKE_FRAG_HDR_LEN], &[_]u8{ PACKET_HANDSHAKE_FRAG, 'K', 'N', 'T', 0, 0, 0, 1, 0, 2 });
+    @memset(frag0[HANDSHAKE_FRAG_HDR_LEN..], 'A');
     var frag1 = [_]u8{ PACKET_HANDSHAKE_FRAG, 'K', 'N', 'T', 0, 0, 0, 1, 1, 2, 'C', 'D' };
     try std.testing.expect((try reasm.feed(&frag0, src_a)) == null);
     // Final fragment from a spoofed IP must not complete src_a's handshake.
     try std.testing.expect((try reasm.feed(&frag1, src_b)) == null);
 
     // Flood from src_b cannot evict src_a's in-flight handshake.
+    var spam: [HANDSHAKE_FRAG_HDR_LEN + HANDSHAKE_FRAG_MAX]u8 = undefined;
+    @memset(spam[HANDSHAKE_FRAG_HDR_LEN..], 'X');
     for (10..40) |mid| {
-        var spam = [_]u8{ PACKET_HANDSHAKE_FRAG, 'K', 'N', 'T', 0, 0, 0, @intCast(mid), 0, 2, 'X' };
+        @memcpy(spam[0..HANDSHAKE_FRAG_HDR_LEN], &[_]u8{ PACKET_HANDSHAKE_FRAG, 'K', 'N', 'T', 0, 0, 0, @intCast(mid), 0, 2 });
         _ = try reasm.feed(&spam, src_b);
     }
     const completed = (try reasm.feed(&frag1, src_a)).?;
     defer allocator.free(completed);
-    try std.testing.expectEqualStrings("ABCD", completed);
+    try std.testing.expectEqual(@as(usize, HANDSHAKE_FRAG_MAX + 2), completed.len);
+    try std.testing.expectEqualStrings("CD", completed[HANDSHAKE_FRAG_MAX..]);
 
     var rl = RateLimiter.init(2, 1000);
     try std.testing.expect(rl.allow(src_a, 1000));

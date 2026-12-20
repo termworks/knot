@@ -337,8 +337,7 @@ pub const PeerEntry = struct {
 
     pub fn allowsCapability(self: *const PeerEntry, cfg: *const config_mod.Config, capability: []const u8) bool {
         if (!self.isActive(compat.nowSec())) return false;
-        if (self.role == .admin) return true;
-        // If explicit capabilities were granted in the peer's signed attestation, enforce them.
+        // Enforce explicit capabilities granted in the peer's signed attestation before role shortcuts.
         if (self.allow.items.len > 0) {
             var granted = false;
             for (self.allow.items) |pat| {
@@ -349,6 +348,7 @@ pub const PeerEntry = struct {
             }
             if (!granted) return false;
         }
+        if (self.role == .admin) return true;
         return cfg.allowsCapability(self.did, self.role, self.tags.items, capability);
     }
 };
@@ -362,6 +362,7 @@ pub const MergeOutcome = enum {
 pub const Roster = struct {
     allocator: std.mem.Allocator,
     self_did: []u8,
+    self_pq_pub_b64: ?[]u8 = null,
     next_seq: u64 = 1,
     attestations: std.ArrayList(Attestation) = .empty,
     peers: std.ArrayList(PeerEntry) = .empty,
@@ -375,8 +376,14 @@ pub const Roster = struct {
         };
     }
 
+    pub fn setSelfPqPub(self: *Roster, pq_pub_b64: []const u8) !void {
+        if (self.self_pq_pub_b64) |old| self.allocator.free(old);
+        self.self_pq_pub_b64 = try self.allocator.dupe(u8, pq_pub_b64);
+    }
+
     pub fn deinit(self: *Roster) void {
         self.allocator.free(self.self_did);
+        if (self.self_pq_pub_b64) |pq| self.allocator.free(pq);
         for (self.attestations.items) |*a| a.deinit(self.allocator);
         self.attestations.deinit(self.allocator);
         for (self.peers.items) |*p| p.deinit(self.allocator);
@@ -404,12 +411,18 @@ pub const Roster = struct {
         if (arr != .array) return r;
 
         for (arr.array.items) |item| {
-            if (r.attestations.items.len >= MAX_ATTESTATIONS) break;
             var att = Attestation.fromJsonValue(allocator, item) catch continue;
             errdefer att.deinit(allocator);
+            if (r.attestations.items.len >= MAX_ATTESTATIONS and att.action != .revoke) {
+                att.deinit(allocator);
+                continue;
+            }
             if (!att.verify(allocator)) {
                 att.deinit(allocator);
                 continue;
+            }
+            if (r.attestations.items.len >= MAX_ATTESTATIONS) {
+                r.evictForRevoke();
             }
             try r.attestations.append(allocator, att);
         }
@@ -549,6 +562,24 @@ pub const Roster = struct {
         return copy;
     }
 
+    fn evictForRevoke(self: *Roster) void {
+        // Evict a non-admin self-update first, else the oldest non-bootstrap non-revoke attestation.
+        for (self.attestations.items, 0..) |existing, idx| {
+            if (idx > 0 and existing.action == .update and std.mem.eql(u8, existing.issuer_did, existing.subject_did)) {
+                var old = self.attestations.orderedRemove(idx);
+                old.deinit(self.allocator);
+                return;
+            }
+        }
+        for (self.attestations.items, 0..) |existing, idx| {
+            if (idx > 0 and existing.action != .revoke) {
+                var old = self.attestations.orderedRemove(idx);
+                old.deinit(self.allocator);
+                return;
+            }
+        }
+    }
+
     pub fn mergeAttestation(self: *Roster, incoming: *const Attestation, trust_issuer_bootstrap: bool) !MergeOutcome {
         return self.mergeAttestationScoped(incoming, trust_issuer_bootstrap, null);
     }
@@ -559,10 +590,19 @@ pub const Roster = struct {
         trust_issuer_bootstrap: bool,
         bootstrap_issuer_did: ?[]const u8,
     ) !MergeOutcome {
-        if (incoming.seq > MAX_SEQ) return .ignored;
-        if (!incoming.verify(self.allocator)) return .ignored;
+        return self.mergeAttestationScopedWithCache(incoming, trust_issuer_bootstrap, bootstrap_issuer_did, null);
+    }
 
-        // Deduplicate by (issuer, subject, seq, action).
+    fn mergeAttestationScopedWithCache(
+        self: *Roster,
+        incoming: *const Attestation,
+        trust_issuer_bootstrap: bool,
+        bootstrap_issuer_did: ?[]const u8,
+        verify_state: ?*u8,
+    ) !MergeOutcome {
+        if (incoming.seq > MAX_SEQ) return .ignored;
+
+        // Deduplicate and authorize before running expensive ML-DSA-65 signature verification.
         for (self.attestations.items) |existing| {
             if (existing.seq == incoming.seq and
                 existing.action == incoming.action and
@@ -577,6 +617,19 @@ pub const Roster = struct {
             (bootstrap_issuer_did == null or std.mem.eql(u8, incoming.issuer_did, bootstrap_issuer_did.?));
         const issuer_allowed = bootstrap_ok or self.isAuthorizedIssuer(incoming.issuer_did, incoming.issuer_pq_pub_b64, incoming.subject_did, incoming.action, incoming.role);
         if (!issuer_allowed) return .ignored;
+
+        if (verify_state) |vs| {
+            if (vs.* == 2) return .ignored;
+            if (vs.* == 0) {
+                if (!incoming.verify(self.allocator)) {
+                    vs.* = 2;
+                    return .ignored;
+                }
+                vs.* = 1;
+            }
+        } else {
+            if (!incoming.verify(self.allocator)) return .ignored;
+        }
 
         const is_self_update = incoming.action == .update and std.mem.eql(u8, incoming.issuer_did, incoming.subject_did);
         const issuer_is_admin = std.mem.eql(u8, incoming.issuer_did, self.self_did) or blk: {
@@ -607,16 +660,11 @@ pub const Roster = struct {
             return .added;
         }
 
-        // Revocations bypass MAX_ATTESTATIONS by evicting a non-admin self-update if full.
+        // Keep total attestations <= MAX_ATTESTATIONS so gossip snapshots are never dropped.
         if (self.attestations.items.len >= MAX_ATTESTATIONS) {
             if (incoming.action != .revoke) return .ignored;
-            for (self.attestations.items, 0..) |existing, idx| {
-                if (existing.action == .update and std.mem.eql(u8, existing.issuer_did, existing.subject_did)) {
-                    var old = self.attestations.orderedRemove(idx);
-                    old.deinit(self.allocator);
-                    break;
-                }
-            }
+            self.evictForRevoke();
+            if (self.attestations.items.len >= MAX_ATTESTATIONS) return .ignored;
         }
 
         const cloned = try incoming.clone(self.allocator);
@@ -665,19 +713,23 @@ pub const Roster = struct {
             try parsed_atts.append(self.allocator, att);
         }
 
-        // Apply revocations before trust/update delegations on every pass.
+        const verify_cache = try self.allocator.alloc(u8, parsed_atts.items.len);
+        defer self.allocator.free(verify_cache);
+        @memset(verify_cache, 0);
+
+        // Apply revocations before trust/update delegations on every pass, verifying each sig at most once.
         for (0..3) |_| {
-            for (parsed_atts.items) |*att| {
+            for (parsed_atts.items, 0..) |*att, idx| {
                 if (att.action != .revoke) continue;
-                const outcome = try self.mergeAttestationScoped(att, trust_issuer_bootstrap, bootstrap_issuer_did);
+                const outcome = try self.mergeAttestationScopedWithCache(att, trust_issuer_bootstrap, bootstrap_issuer_did, &verify_cache[idx]);
                 if (outcome == .revoked) {
                     added += 1;
                     try revoked_dids.append(self.allocator, try self.allocator.dupe(u8, att.subject_did));
                 }
             }
-            for (parsed_atts.items) |*att| {
+            for (parsed_atts.items, 0..) |*att, idx| {
                 if (att.action == .revoke) continue;
-                const outcome = try self.mergeAttestationScoped(att, trust_issuer_bootstrap, bootstrap_issuer_did);
+                const outcome = try self.mergeAttestationScopedWithCache(att, trust_issuer_bootstrap, bootstrap_issuer_did, &verify_cache[idx]);
                 if (outcome == .added) added += 1;
             }
         }
@@ -692,7 +744,12 @@ pub const Roster = struct {
         action: AttestationAction,
         target_role: config_mod.NodeRole,
     ) bool {
-        if (std.mem.eql(u8, issuer_did, self.self_did)) return true;
+        if (std.mem.eql(u8, issuer_did, self.self_did)) {
+            if (self.self_pq_pub_b64) |spq| {
+                return std.mem.eql(u8, spq, issuer_pq_pub_b64);
+            }
+            return true;
+        }
         const p = self.findPeerByDid(issuer_did) orelse return false;
         if (!p.isActive(compat.nowSec())) return false;
         if (p.pq_pub_b64.len == 0 or !std.mem.eql(u8, p.pq_pub_b64, issuer_pq_pub_b64)) return false;
@@ -788,9 +845,13 @@ pub const Roster = struct {
         self.trust_store = libself.TrustStore.init(self.allocator);
 
         const bootstrap_did: ?[]const u8 = if (self.attestations.items.len > 0) self.attestations.items[0].issuer_did else null;
+        const bootstrap_pq: ?[]const u8 = if (self.attestations.items.len > 0) self.attestations.items[0].issuer_pq_pub_b64 else null;
 
         for (self.attestations.items) |att| {
-            const is_bootstrap = bootstrap_did != null and std.mem.eql(u8, att.issuer_did, bootstrap_did.?) and !self.isRevokedDid(att.issuer_did);
+            const is_bootstrap = bootstrap_did != null and
+                std.mem.eql(u8, att.issuer_did, bootstrap_did.?) and
+                (bootstrap_pq == null or std.mem.eql(u8, att.issuer_pq_pub_b64, bootstrap_pq.?)) and
+                !self.isRevokedDid(att.issuer_did);
             const bootstrap_relay_ok = blk: {
                 if (!is_bootstrap) break :blk false;
                 if (self.findPeerByDid(att.issuer_did)) |bp| {
