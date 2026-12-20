@@ -43,9 +43,13 @@ pub const NodeIdentity = struct {
         defer allocator.free(key_path);
 
         var seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
         if (compat.fileExists(key_path)) {
             const raw = try compat.readFileAlloc(allocator, key_path, 4096);
-            defer allocator.free(raw);
+            defer {
+                std.crypto.secureZero(u8, raw);
+                allocator.free(raw);
+            }
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
             const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(trimmed);
             if (dec_len != 32) return error.CorruptNodeKey;
@@ -53,9 +57,13 @@ pub const NodeIdentity = struct {
         } else {
             compat.randomBytes(&seed);
             var b64_buf: [64]u8 = undefined;
+            defer std.crypto.secureZero(u8, &b64_buf);
             const b64 = std.base64.standard.Encoder.encode(&b64_buf, &seed);
             const file_data = try std.fmt.allocPrint(allocator, "{s}\n", .{b64});
-            defer allocator.free(file_data);
+            defer {
+                std.crypto.secureZero(u8, file_data);
+                allocator.free(file_data);
+            }
             try compat.writeFileAtomic(allocator, key_path, file_data, 0o600);
         }
 
@@ -69,6 +77,7 @@ pub const NodeIdentity = struct {
         mldsa_seed_h.update("knot-mldsa65-seed/1\n");
         mldsa_seed_h.update(&seed);
         var mldsa_seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &mldsa_seed);
         mldsa_seed_h.final(&mldsa_seed);
 
         const mldsa_kp = try allocator.create(MLDSA.KeyPair);
@@ -109,9 +118,9 @@ pub const NodeIdentity = struct {
             short_hex[4..8],
         });
 
-        return .{
+        var out = NodeIdentity{
             .allocator = allocator,
-            .seed = seed,
+            .seed = @splat(0),
             .key_pair = kp,
             .mldsa_kp = mldsa_kp,
             .pq_pub_bytes = pq_pub_bytes,
@@ -128,9 +137,14 @@ pub const NodeIdentity = struct {
             .overlay_ipv6_str = ip6_buf,
             .overlay_ipv6_len = ip6_s.len,
         };
+        _ = &out;
+        return out;
     }
 
     pub fn deinit(self: *NodeIdentity) void {
+        std.crypto.secureZero(u8, &self.seed);
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.key_pair));
+        std.crypto.secureZero(u8, std.mem.asBytes(self.mldsa_kp));
         self.allocator.destroy(self.mldsa_kp);
         self.allocator.free(self.pq_pub_b64);
         self.allocator.free(self.pq_pin_b64);
@@ -160,6 +174,7 @@ pub const NodeIdentity = struct {
 
     pub fn signPq(self: *const NodeIdentity, message: []const u8) ![PQ_SIG_LEN]u8 {
         var noise: [MLDSA.noise_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &noise);
         compat.randomBytes(&noise);
         var signer = try self.mldsa_kp.signer(noise);
         signer.update(message);

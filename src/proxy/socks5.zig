@@ -30,7 +30,7 @@ pub fn handshakeServer(allocator: std.mem.Allocator, fd: posix.socket_t) !Socks5
     if (greet[1] > 0) try readBlockingExact(fd, methods[0..greet[1]]);
 
     // Reply: VER=5, METHOD=0x00 (no auth).
-    try compat.writeAllFd(fd, &[_]u8{ 0x05, 0x00 });
+    try forward.writeNonblockWithRetry(fd, &[_]u8{ 0x05, 0x00 });
 
     // 2. Request: VER CMD RSV ATYP DST.ADDR DST.PORT
     var req_hdr: [4]u8 = undefined;
@@ -49,9 +49,20 @@ pub fn handshakeServer(allocator: std.mem.Allocator, fd: posix.socket_t) !Socks5
         0x03 => blk: {
             var dlen: [1]u8 = undefined;
             try readBlockingExact(fd, &dlen);
+            if (dlen[0] == 0) {
+                try sendReply(fd, 0x08);
+                return error.InvalidDomain;
+            }
             const dom = try allocator.alloc(u8, dlen[0]);
             errdefer allocator.free(dom);
             try readBlockingExact(fd, dom);
+            for (dom) |c| {
+                const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_';
+                if (!ok) {
+                    try sendReply(fd, 0x08);
+                    return error.InvalidDomain;
+                }
+            }
             break :blk dom;
         },
         else => {
@@ -70,12 +81,11 @@ pub fn handshakeServer(allocator: std.mem.Allocator, fd: posix.socket_t) !Socks5
 
 pub fn sendReply(fd: posix.socket_t, rep: u8) !void {
     const reply = [_]u8{ 0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0 };
-    try compat.writeAllFd(fd, &reply);
+    try forward.writeNonblockWithRetry(fd, &reply);
 }
 
 const ActiveSocksConn = struct {
-    tcp_fd: posix.socket_t,
-    stream_id: u64,
+    bridge: forward.QuicBridge,
 };
 
 /// Run a local SOCKS5 server forwarding every CONNECT over QUIC stream 0x40 to `sess`.
@@ -95,13 +105,24 @@ pub const Socks5Server = struct {
     }
 
     pub fn deinit(self: *Socks5Server) void {
-        for (self.conns.items) |c| compat.closeFd(c.tcp_fd);
+        for (self.conns.items) |c| compat.closeFd(c.bridge.local_fd);
         self.conns.deinit(self.allocator);
         compat.closeFd(self.listen_fd);
     }
 
+    const MAX_SOCKS_CONNS: usize = 64;
+
     pub fn tick(self: *Socks5Server, mgr: *peer_mgr.PeerManager, sess: *qs.PeerSession) void {
+        const cid_key = wire.cidKey(sess.local_cid);
         while (forward.acceptTcpNonblock(self.listen_fd)) |cfd| {
+            const cur = mgr.sessions.get(cid_key) orelse {
+                compat.closeFd(cfd);
+                return;
+            };
+            if (self.conns.items.len >= MAX_SOCKS_CONNS) {
+                compat.closeFd(cfd);
+                continue;
+            }
             var target = handshakeServer(self.allocator, cfd) catch {
                 compat.closeFd(cfd);
                 continue;
@@ -113,23 +134,31 @@ pub const Socks5Server = struct {
             };
             defer self.allocator.free(target_str);
 
-            const sid = forward.openProxyStream(self.allocator, mgr, sess, "tcp", target_str, 5000) catch {
+            const sid = forward.openProxyStream(self.allocator, mgr, cur, "tcp", target_str, 5000) catch {
                 sendReply(cfd, 0x05) catch {};
                 compat.closeFd(cfd);
                 continue;
             };
+            const live = mgr.sessions.get(cid_key) orelse {
+                compat.closeFd(cfd);
+                return;
+            };
             sendReply(cfd, 0x00) catch {
+                live.transport.closeStream(sid) catch {};
                 compat.closeFd(cfd);
                 continue;
             };
-            self.conns.append(self.allocator, .{ .tcp_fd = cfd, .stream_id = sid }) catch compat.closeFd(cfd);
+            self.conns.append(self.allocator, .{ .bridge = .{ .local_fd = cfd, .sid = sid } }) catch {
+                live.transport.closeStream(sid) catch {};
+                compat.closeFd(cfd);
+            };
         }
 
+        const live = mgr.sessions.get(cid_key) orelse return;
         var i: usize = 0;
         while (i < self.conns.items.len) {
-            const c = self.conns.items[i];
-            if (!forward.pumpTcpAndQuicOnce(c.tcp_fd, sess, c.stream_id)) {
-                compat.closeFd(c.tcp_fd);
+            if (!self.conns.items[i].bridge.pumpOnce(live)) {
+                compat.closeFd(self.conns.items[i].bridge.local_fd);
                 _ = self.conns.orderedRemove(i);
             } else {
                 i += 1;
@@ -140,12 +169,12 @@ pub const Socks5Server = struct {
 
 fn readBlockingExact(fd: posix.socket_t, buf: []u8) !void {
     var off: usize = 0;
-    const deadline = compat.nowMs() + 3000;
+    const deadline = compat.monoMs() + 3000;
     while (off < buf.len) {
         const rc = linux.read(fd, buf[off..].ptr, buf.len - off);
         const e = linux.errno(rc);
         if (e == .AGAIN) {
-            if (compat.nowMs() >= deadline) return error.Timeout;
+            if (compat.monoMs() >= deadline) return error.Timeout;
             _ = wire.pollFdReadable(fd, 10);
             continue;
         }

@@ -18,7 +18,9 @@ local function host_uid()
       if u ~= nil then return tostring(u) end
     end
   end
-  return os.getenv("UID") or "0"
+  local env_uid = os.getenv("UID")
+  if env_uid and env_uid:match("^%d+$") then return env_uid end
+  return nil
 end
 
 if not transport then
@@ -35,8 +37,10 @@ local function default_socket_path()
   local env_sock = os.getenv("KNOT_SOCKET")
   if env_sock and #env_sock > 0 then return env_sock end
   local xdg = os.getenv("XDG_RUNTIME_DIR")
-  if xdg and #xdg > 0 then return xdg .. "/knot/knot.sock" end
-  return "/tmp/knot-" .. host_uid() .. "/knot.sock"
+  if xdg and #xdg > 0 then return xdg:gsub("/+$", "") .. "/knot/knot.sock" end
+  local uid = host_uid()
+  if not uid then return nil end
+  return "/tmp/knot-" .. uid .. "/knot.sock"
 end
 
 local ESCAPES = {
@@ -84,6 +88,8 @@ end
 local function decode_json(str)
   local pos = 1
   local len = #str
+  local depth = 0
+  local MAX_DEPTH = 32
 
   local function skip_ws()
     while pos <= len do
@@ -124,25 +130,29 @@ local function decode_json(str)
   end
 
   local function parse_arr()
+    depth = depth + 1
+    if depth > MAX_DEPTH then error("json nesting depth exceeded") end
     pos = pos + 1
     local arr = {}
     skip_ws()
-    if str:sub(pos, pos) == ']' then pos = pos + 1; return arr end
+    if str:sub(pos, pos) == ']' then pos = pos + 1; depth = depth - 1; return arr end
     while pos <= len do
       arr[#arr + 1] = parse_val()
       skip_ws()
       local c = str:sub(pos, pos)
-      if c == ']' then pos = pos + 1; return arr end
+      if c == ']' then pos = pos + 1; depth = depth - 1; return arr end
       if c == ',' then pos = pos + 1 else error("expected ',' or ']'") end
     end
     error("unterminated json array")
   end
 
   local function parse_obj()
+    depth = depth + 1
+    if depth > MAX_DEPTH then error("json nesting depth exceeded") end
     pos = pos + 1
     local obj = {}
     skip_ws()
-    if str:sub(pos, pos) == '}' then pos = pos + 1; return obj end
+    if str:sub(pos, pos) == '}' then pos = pos + 1; depth = depth - 1; return obj end
     while pos <= len do
       skip_ws()
       local k = parse_str()
@@ -152,7 +162,7 @@ local function decode_json(str)
       obj[k] = parse_val()
       skip_ws()
       local c = str:sub(pos, pos)
-      if c == '}' then pos = pos + 1; return obj end
+      if c == '}' then pos = pos + 1; depth = depth - 1; return obj end
       if c == ',' then pos = pos + 1 else error("expected ',' or '}'") end
     end
     error("unterminated json object")
@@ -202,6 +212,12 @@ local function exactly(handle, n)
 end
 
 local function send_request(sock_path, req_json, timeout_ms)
+  if type(sock_path) ~= "string" or #sock_path == 0 or sock_path:find("\0", 1, true) then
+    return nil, "invalid knot socket path"
+  end
+  if type(req_json) ~= "string" or req_json:find("\0", 1, true) then
+    return nil, "invalid knot rpc payload"
+  end
   local self_sock = _G.knot and _G.knot.__self_socket
   if self_sock and sock_path == self_sock then
     return nil, "refusing to connect to own socket"
@@ -227,7 +243,10 @@ local function send_request(sock_path, req_json, timeout_ms)
     if type(res) == "table" and (res.out or res.stdout) then return res.out or res.stdout end
     if type(res) == "string" then return res end
   end
-  local cmd = "knot _rpc --socket " .. string.format("%q", sock_path) .. " " .. string.format("%q", req_json)
+  local function shell_quote(s)
+    return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+  end
+  local cmd = "knot _rpc --socket " .. shell_quote(sock_path) .. " " .. shell_quote(req_json)
   local fh = io.popen(cmd, "r")
   if not fh then return nil, "no transport available" end
   local out = fh:read("*a")

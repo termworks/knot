@@ -23,6 +23,7 @@ pub const NatType = enum {
 pub const PendingStunProbe = struct {
     tx_id: libdice.StunTransactionId,
     relay_addr: []u8,
+    dest_key: wire.SrcKey,
     sent_ms: i64,
 
     pub fn deinit(self: *PendingStunProbe, allocator: std.mem.Allocator) void {
@@ -94,6 +95,10 @@ pub const PunchResult = struct {
 };
 
 // Manages libdice STUN self-discovery, local/reflexive candidate gathering, and simultaneous UDP hole-punching.
+pub const MAX_ICE_CANDIDATES: usize = 16;
+pub const MAX_ICE_CHECKS: usize = 32;
+pub const MAX_PUNCH_ATTEMPTS: usize = 32;
+
 pub const IceManager = struct {
     allocator: std.mem.Allocator,
     local_ufrag: [8]u8,
@@ -108,6 +113,10 @@ pub const IceManager = struct {
     pending_stun: std.ArrayList(PendingStunProbe) = .empty,
     punches: std.ArrayList(*PunchAttempt) = .empty,
     extra_host_ip: ?[4]u8 = null,
+    allow_public_stun: bool = false,
+    allow_loopback_ice: bool = false,
+    stun_rl: wire.RateLimiter = wire.RateLimiter.init(12, 200),
+    global_stun_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(60, 20),
 
     pub fn init(allocator: std.mem.Allocator, local_port: u16) !IceManager {
         var raw_ufrag: [4]u8 = undefined;
@@ -178,7 +187,7 @@ pub const IceManager = struct {
         const req = try libdice.stun_build_binding_request(&req_buf, tx_id, null, "knot/libdice");
         _ = try wire.sendtoStorage(udp_fd, req, dest);
 
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         // Prune expired STUN probes older than 8s.
         var i: usize = 0;
         while (i < self.pending_stun.items.len) {
@@ -192,6 +201,7 @@ pub const IceManager = struct {
         try self.pending_stun.append(self.allocator, .{
             .tx_id = tx_id,
             .relay_addr = try self.allocator.dupe(u8, relay_addr),
+            .dest_key = wire.SrcKey.fromStorage(dest),
             .sent_ms = now,
         });
     }
@@ -263,7 +273,7 @@ pub const IceManager = struct {
             .remote_pwd = try self.allocator.dupe(u8, creds.password()),
             .controlling = controlling,
             .tie_breaker = std.mem.readInt(u64, &tie_bytes, .big),
-            .started_ms = compat.nowMs(),
+            .started_ms = compat.monoMs(),
         };
         errdefer p.deinit(self.allocator);
 
@@ -276,9 +286,17 @@ pub const IceManager = struct {
             }
         }.lessThan);
 
+        const allow_loopback = self.allow_loopback_ice or (if (self.srflx_ip) |ip| ip[0] == 127 else false);
         for (sorted) |cand| {
+            if (p.checks.items.len >= MAX_ICE_CANDIDATES) break;
             switch (cand.address) {
                 .ipv4 => |v4| {
+                    if (v4.port == 0) continue;
+                    if (v4.ip[0] == 127) {
+                        if (!allow_loopback) continue;
+                    } else if (wire.isDisallowedIceIpv4(v4.ip)) {
+                        continue;
+                    }
                     const addr_str = try std.fmt.allocPrint(self.allocator, "{d}.{d}.{d}.{d}:{d}", .{
                         v4.ip[0], v4.ip[1], v4.ip[2], v4.ip[3], v4.port,
                     });
@@ -303,6 +321,11 @@ pub const IceManager = struct {
             }
         }
         if (p.checks.items.len == 0) return error.NoIceCandidates;
+        if (self.punches.items.len >= MAX_PUNCH_ATTEMPTS) {
+            const oldest = self.punches.orderedRemove(0);
+            oldest.deinit(self.allocator);
+            self.allocator.destroy(oldest);
+        }
         try self.punches.append(self.allocator, p);
     }
 
@@ -324,20 +347,21 @@ pub const IceManager = struct {
     }
 
     fn handleBindingRequest(self: *IceManager, udp_fd: posix.socket_t, view: libdice.StunMessageView, src: posix.sockaddr.storage) void {
+        const now_ms = compat.monoMs();
+        if (!self.global_stun_rl.allow(now_ms)) return;
+        if (!self.stun_rl.allow(src, now_ms)) return;
         const mapped = storageToStunAddr(src) orelse return;
         const ice_info = libdice.stun_ice_parse_connectivity_check_request(view, null) catch null;
 
-        // If the request carries ICE USERNAME matching our local ufrag, treat as RFC 8445 connectivity check.
         if (ice_info) |info| {
             if (info.username) |uname| {
                 const colon = std.mem.indexOfScalar(u8, uname, ':');
                 const target_ufrag = if (colon) |c| uname[0..c] else uname;
                 if (std.mem.eql(u8, target_ufrag, &self.local_ufrag)) {
-                    // Verify integrity with our local_pwd when present.
-                    if (info.has_message_integrity) {
-                        const verified = libdice.stun_verify_embedded_message_integrity(view, &self.local_pwd) catch false;
-                        if (!verified) return;
-                    }
+                    // Require valid MESSAGE-INTEGRITY on ICE connectivity checks.
+                    if (!info.has_message_integrity) return;
+                    const verified = libdice.stun_verify_embedded_message_integrity(view, &self.local_pwd) catch false;
+                    if (!verified) return;
                     var resp_buf: [256]u8 = undefined;
                     const resp = libdice.stun_ice_build_connectivity_check_success_response(&resp_buf, view.header.transaction_id, .{
                         .xor_mapped_address = mapped,
@@ -347,7 +371,6 @@ pub const IceManager = struct {
                     }) catch return;
                     _ = wire.sendtoStorage(udp_fd, resp, src) catch {};
 
-                    // RFC 8445 triggered check: immediately punch back to the observed src (handles prflx ports!).
                     if (colon) |c| {
                         const remote_ufrag = uname[c + 1 ..];
                         self.triggerReverseCheck(udp_fd, remote_ufrag, src);
@@ -357,7 +380,8 @@ pub const IceManager = struct {
             }
         }
 
-        // Standard RFC 5389 STUN Binding Response (used when acting as a STUN/relay server like gate).
+        // Only relay nodes answer unauthenticated RFC 5389 STUN Binding Requests.
+        if (!self.allow_public_stun) return;
         var resp_buf: [256]u8 = undefined;
         const resp = libdice.stun_build_binding_success_response(&resp_buf, view.header.transaction_id, .{
             .xor_mapped_address = mapped,
@@ -367,7 +391,7 @@ pub const IceManager = struct {
     }
 
     fn triggerReverseCheck(self: *IceManager, udp_fd: posix.socket_t, remote_ufrag: []const u8, src: posix.sockaddr.storage) void {
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         for (self.punches.items) |p| {
             if (!std.mem.eql(u8, p.remote_ufrag, remote_ufrag)) continue;
             if (p.state != .punching) continue;
@@ -385,6 +409,10 @@ pub const IceManager = struct {
                 self.allocator.free(src_str);
                 self.sendIceCheck(udp_fd, p, &p.checks.items[fi], now);
             } else {
+                if (p.checks.items.len >= MAX_ICE_CHECKS) {
+                    self.allocator.free(src_str);
+                    return;
+                }
                 var tx_id: libdice.StunTransactionId = undefined;
                 compat.randomBytes(&tx_id);
                 p.checks.append(self.allocator, .{
@@ -404,18 +432,25 @@ pub const IceManager = struct {
     }
 
     fn handleBindingResponse(self: *IceManager, view: libdice.StunMessageView, src: posix.sockaddr.storage) void {
-        const now = compat.nowMs();
+        const now = compat.monoMs();
+        const src_key = wire.SrcKey.fromStorage(src);
 
-        // 1. Match pending STUN self-discovery probes.
+        // 1. Match pending STUN self-discovery probes, verifying response source matches probed relay.
         var si: usize = 0;
         while (si < self.pending_stun.items.len) {
-            if (libdice.stun_tx_equals(view.header.transaction_id, self.pending_stun.items[si].tx_id)) {
+            if (libdice.stun_tx_equals(view.header.transaction_id, self.pending_stun.items[si].tx_id) and
+                self.pending_stun.items[si].dest_key.eql(src_key))
+            {
                 var probe = self.pending_stun.orderedRemove(si);
                 defer probe.deinit(self.allocator);
                 const parsed = libdice.stun_parse_binding_response(view, null) catch return;
                 if (parsed.xor_mapped_address) |addr| {
                     switch (addr) {
-                        .ipv4 => |v4| self.recordSrflx(v4.ip, v4.port),
+                        .ipv4 => |v4| {
+                            if (v4.port > 0 and (v4.ip[0] == 127 or !wire.isDisallowedIceIpv4(v4.ip))) {
+                                self.recordSrflx(v4.ip, v4.port);
+                            }
+                        },
                         .ipv6 => {},
                     }
                 }
@@ -429,13 +464,27 @@ pub const IceManager = struct {
             if (p.state != .punching) continue;
             for (p.checks.items) |*chk| {
                 if (!libdice.stun_tx_equals(view.header.transaction_id, chk.tx_id)) continue;
+                if (!wire.SrcKey.fromStorage(chk.dest).eql(src_key)) continue;
                 const parsed = libdice.stun_parse_binding_response(view, p.remote_pwd) catch return;
+                if (!parsed.has_message_integrity) return;
                 if (parsed.xor_mapped_address) |addr| {
                     switch (addr) {
                         .ipv4 => |v4| {
-                            if (self.srflx_ip == null) self.recordSrflx(v4.ip, v4.port);
+                            if (self.srflx_ip == null and v4.port > 0 and (v4.ip[0] == 127 or !wire.isDisallowedIceIpv4(v4.ip))) {
+                                self.recordSrflx(v4.ip, v4.port);
+                            }
                         },
                         .ipv6 => {},
+                    }
+                }
+                if (src.family == posix.AF.INET) {
+                    const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&src));
+                    const ip4: [4]u8 = @bitCast(sin.addr);
+                    const allow_lb = self.allow_loopback_ice or (if (self.srflx_ip) |s| s[0] == 127 else false);
+                    if (ip4[0] == 127) {
+                        if (!allow_lb) return;
+                    } else if (wire.isDisallowedIceIpv4(ip4)) {
+                        return;
                     }
                 }
                 chk.succeeded = true;
@@ -511,7 +560,7 @@ pub const IceManager = struct {
 
     // Drive active hole-punch timers and return any newly succeeded punches ready for direct QUIC dial.
     pub fn tick(self: *IceManager, udp_fd: posix.socket_t, out_ready: *std.ArrayList(PunchResult)) void {
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         var i: usize = 0;
         while (i < self.punches.items.len) {
             const p = self.punches.items[i];
@@ -694,10 +743,13 @@ test "libdice dual-NAT simultaneous UDP hole-punching traverses two strict NAT r
 
     var ice_gate = try IceManager.init(allocator, gate.bound_port);
     defer ice_gate.deinit();
+    ice_gate.allow_public_stun = true;
     var ice_a = try IceManager.init(allocator, sock_a.bound_port);
     defer ice_a.deinit();
+    ice_a.allow_loopback_ice = true;
     var ice_b = try IceManager.init(allocator, sock_b.bound_port);
     defer ice_b.deinit();
+    ice_b.allow_loopback_ice = true;
 
     const gate_addr = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{gate.bound_port});
     defer allocator.free(gate_addr);

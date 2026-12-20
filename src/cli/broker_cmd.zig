@@ -214,16 +214,29 @@ pub fn handleLuaApi(_: std.mem.Allocator, _: []const []const u8) !void {
 pub fn handleRpc(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var parsed = try cli.parse(allocator, args, &.{"socket"});
     defer parsed.deinit();
-    if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot _rpc [--socket PATH] <json>", .{});
-        std.process.exit(2);
-    }
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
     const default_sock = try p.socketFile();
     defer allocator.free(default_sock);
     const sock = parsed.getValue("socket") orelse default_sock;
-    const resp = try client.callDaemon(allocator, sock, parsed.positionals.items[0]);
+
+    var owned_req: ?[]u8 = null;
+    defer if (owned_req) |r| {
+        std.crypto.secureZero(u8, r);
+        allocator.free(r);
+    };
+    const req_json: []const u8 = if (parsed.hasFlag("stdin") or (parsed.positionals.items.len == 1 and std.mem.eql(u8, parsed.positionals.items[0], "-"))) blk: {
+        const raw = try compat.readAllFd(allocator, posix.STDIN_FILENO, 64 * 1024);
+        owned_req = raw;
+        break :blk std.mem.trim(u8, raw, " \t\r\n");
+    } else if (parsed.positionals.items.len > 0)
+        parsed.positionals.items[0]
+    else {
+        ui.printErr(allocator, "usage: knot _rpc [--socket PATH] [--stdin | <json>]", .{});
+        std.process.exit(2);
+    };
+
+    const resp = try client.callDaemon(allocator, sock, req_json);
     defer allocator.free(resp);
     compat.writeStdout(resp);
 }

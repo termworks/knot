@@ -21,6 +21,7 @@ pub const InviteToken = struct {
     sig_b64: []u8,
 
     pub fn deinit(self: *InviteToken, allocator: std.mem.Allocator) void {
+        std.crypto.secureZero(u8, &self.secret);
         allocator.free(self.id);
         allocator.free(self.inviter_did);
         allocator.free(self.inviter_addr);
@@ -182,15 +183,24 @@ pub const InviteToken = struct {
 
     pub fn fromUri(allocator: std.mem.Allocator, uri: []const u8) !InviteToken {
         const trimmed = std.mem.trim(u8, uri, " \t\r\n");
+        if (trimmed.len > 16 * 1024) return error.InvalidInviteUri;
         if (!std.mem.startsWith(u8, trimmed, "knot://")) return error.InvalidInviteUri;
         const after_scheme = trimmed["knot://".len..];
         const slash = std.mem.indexOfScalar(u8, after_scheme, '/') orelse return error.InvalidInviteUri;
+        const uri_host = after_scheme[0..slash];
         const b64 = after_scheme[slash + 1 ..];
         const dec_len = try std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(b64);
+        if (dec_len > 16 * 1024) return error.InvalidInviteUri;
         const json = try allocator.alloc(u8, dec_len);
-        defer allocator.free(json);
+        defer {
+            std.crypto.secureZero(u8, json);
+            allocator.free(json);
+        }
         try std.base64.url_safe_no_pad.Decoder.decode(json, b64);
-        return fromJson(allocator, json);
+        var tok = try fromJson(allocator, json);
+        errdefer tok.deinit(allocator);
+        if (!std.mem.eql(u8, uri_host, tok.inviter_addr)) return error.InvalidInviteUri;
+        return tok;
     }
 
     pub fn fromJson(allocator: std.mem.Allocator, raw: []const u8) !InviteToken {
@@ -205,14 +215,22 @@ pub const InviteToken = struct {
         const v_val = obj.get("v") orelse return error.InvalidInvite;
         if (v_val != .integer or v_val.integer != 2) return error.InvalidInvite;
         const id_s = getStr(obj, "id") orelse return error.InvalidInvite;
+        if (!wire.isStrictHex(id_s, 8, 64)) return error.InvalidInvite;
         const inviter_did = getStr(obj, "inviter_did") orelse return error.InvalidInvite;
+        if (!wire.isSafeLabel(inviter_did, 128)) return error.InvalidInvite;
         const pin_b64 = getStr(obj, "pq_pin") orelse return error.InvalidInvite;
+        if (pin_b64.len > 128) return error.InvalidInvite;
         const inviter_addr = getStr(obj, "inviter_addr") orelse return error.InvalidInvite;
+        if (!wire.isSafeLabel(inviter_addr, 128)) return error.InvalidInvite;
         const sec_b64 = getStr(obj, "secret") orelse return error.InvalidInvite;
+        if (sec_b64.len > 128) return error.InvalidInvite;
         const name_s = getStr(obj, "name") orelse "";
+        if (name_s.len > 0 and !wire.isSafeLabel(name_s, 64)) return error.InvalidInvite;
         const role_s = getStr(obj, "role") orelse "peer";
         const mac_s = getStr(obj, "mac") orelse return error.InvalidInvite;
+        if (mac_s.len > 128) return error.InvalidInvite;
         const sig_s = getStr(obj, "sig") orelse return error.InvalidInvite;
+        if (sig_s.len > 256) return error.InvalidInvite;
         const exp_v = obj.get("expires_at") orelse return error.InvalidInvite;
         if (exp_v != .integer) return error.InvalidInvite;
 
@@ -247,10 +265,18 @@ pub const InviteToken = struct {
         };
         errdefer tok.deinit(allocator);
         if (obj.get("tags")) |t| if (t == .array) {
-            for (t.array.items) |it| if (it == .string) try tok.tags.append(allocator, try allocator.dupe(u8, it.string));
+            if (t.array.items.len > 64) return error.InvalidInvite;
+            for (t.array.items) |it| {
+                if (it != .string or !wire.isSafeLabel(it.string, 128)) return error.InvalidInvite;
+                try tok.tags.append(allocator, try allocator.dupe(u8, it.string));
+            }
         };
         if (obj.get("allow")) |a| if (a == .array) {
-            for (a.array.items) |it| if (it == .string) try tok.allow.append(allocator, try allocator.dupe(u8, it.string));
+            if (a.array.items.len > 64) return error.InvalidInvite;
+            for (a.array.items) |it| {
+                if (it != .string or !wire.isSafeLabel(it.string, 128)) return error.InvalidInvite;
+                try tok.allow.append(allocator, try allocator.dupe(u8, it.string));
+            }
         };
         return tok;
     }
@@ -267,6 +293,12 @@ pub const MintParams = struct {
 };
 
 pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIdentity, params: MintParams) !InviteToken {
+    if (!wire.isSafeLabel(params.inviter_addr, 128)) return error.InvalidInvite;
+    if (params.name.len > 0 and !wire.isSafeLabel(params.name, 64)) return error.InvalidInvite;
+    if (params.tags.len > 64 or params.allow.len > 64) return error.InvalidInvite;
+    for (params.tags) |s| if (!wire.isSafeLabel(s, 128)) return error.InvalidInvite;
+    for (params.allow) |s| if (!wire.isSafeLabel(s, 128)) return error.InvalidInvite;
+
     var rand_id: [8]u8 = undefined;
     compat.randomBytes(&rand_id);
     const hex_chars = "0123456789abcdef";
@@ -334,20 +366,26 @@ pub fn computeJoinProof(
 }
 
 pub fn parseTtlSec(spec: []const u8) !i64 {
-    if (spec.len == 0) return error.InvalidTtl;
+    if (spec.len == 0 or spec.len > 16) return error.InvalidTtl;
     const unit = spec[spec.len - 1];
     if (std.ascii.isDigit(unit)) {
-        return std.fmt.parseInt(i64, spec, 10);
+        const n = try std.fmt.parseInt(i64, spec, 10);
+        if (n <= 0 or n > 365 * 86400 * 10) return error.InvalidTtl;
+        return n;
     }
     const n = try std.fmt.parseInt(i64, spec[0 .. spec.len - 1], 10);
-    return switch (unit) {
-        's' => n,
-        'm' => n * 60,
-        'h' => n * 3600,
-        'd' => n * 86400,
-        'w' => n * 7 * 86400,
-        else => error.InvalidTtl,
+    if (n <= 0) return error.InvalidTtl;
+    const mult: i64 = switch (unit) {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        'w' => 7 * 86400,
+        else => return error.InvalidTtl,
     };
+    const total = std.math.mul(i64, n, mult) catch return error.InvalidTtl;
+    if (total <= 0 or total > 365 * 86400 * 10) return error.InvalidTtl;
+    return total;
 }
 
 pub const InviteStore = struct {
@@ -363,8 +401,14 @@ pub const InviteStore = struct {
         self.tokens.deinit(self.allocator);
     }
 
+    pub const MAX_INVITES: usize = 256;
+
     pub fn add(self: *InviteStore, tok: InviteToken) !void {
         self.pruneExpired();
+        while (self.tokens.items.len >= MAX_INVITES) {
+            var old = self.tokens.orderedRemove(0);
+            old.deinit(self.allocator);
+        }
         try self.tokens.append(self.allocator, tok);
     }
 
@@ -427,6 +471,7 @@ pub const InviteStore = struct {
         const arr = parsed.value.object.get("invites") orelse return store;
         if (arr != .array) return store;
         for (arr.array.items) |item| {
+            if (store.tokens.items.len >= 256) break;
             var tok = InviteToken.fromJsonValue(allocator, item) catch continue;
             if (!tok.verify(allocator)) {
                 tok.deinit(allocator);

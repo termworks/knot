@@ -43,6 +43,13 @@ pub const StreamDispatcher = struct {
         };
     }
 
+    pub const MAX_SSH_STREAMS: usize = 32;
+    pub const MAX_PIPE_STREAMS: usize = 32;
+    pub const MAX_PROXY_STREAMS: usize = 64;
+    pub const MAX_PER_PEER_SSH: usize = 8;
+    pub const MAX_PER_PEER_PIPE: usize = 8;
+    pub const MAX_PER_PEER_PROXY: usize = 16;
+
     pub fn deinit(self: *StreamDispatcher) void {
         if (self.mgr_ref) |m| {
             m.hook_ctx = null;
@@ -52,6 +59,7 @@ pub const StreamDispatcher = struct {
             m.on_session_closed = null;
             m.on_session_opened = null;
             m.on_peer_joined = null;
+            m.on_roster_changed = null;
             m.on_pump_relays = null;
             m.is_relay_local_port = null;
         }
@@ -69,6 +77,7 @@ pub const StreamDispatcher = struct {
     pub fn attach(self: *StreamDispatcher, mgr: *peer_mgr.PeerManager) void {
         self.mgr_ref = mgr;
         self.ice_mgr.local_port = mgr.bound_port;
+        self.ice_mgr.allow_public_stun = (mgr.config.node_role == .relay);
         self.ice_mgr.refreshHostCandidates() catch {};
         mgr.hook_ctx = self;
         mgr.on_stream = onStreamCallback;
@@ -77,8 +86,16 @@ pub const StreamDispatcher = struct {
         mgr.on_session_closed = onSessionClosedCallback;
         mgr.on_session_opened = onSessionOpenedCallback;
         mgr.on_peer_joined = onPeerJoinedCallback;
+        mgr.on_roster_changed = onRosterChangedCallback;
         mgr.on_pump_relays = onPumpRelaysCallback;
         mgr.is_relay_local_port = isRelayLocalPortCallback;
+    }
+
+    fn onRosterChangedCallback(ctx: ?*anyopaque) void {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        if (self.vpn_engine) |ve| {
+            if (self.mgr_ref) |m| ve.syncRoutes(m.roster, m.identity.did) catch {};
+        }
     }
 
     fn onPumpRelaysCallback(ctx: ?*anyopaque, mgr: *peer_mgr.PeerManager) void {
@@ -132,8 +149,9 @@ pub const StreamDispatcher = struct {
     fn onDatagramCallback(ctx: ?*anyopaque, session: *qs.PeerSession, kind: wire.DatagramKind, payload: []const u8) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
         if (kind == .vpn) {
-            if (self.vpn_engine) |ve| {
-                if (self.mgr_ref) |m| ve.handleInboundPacket(m, session, payload);
+            if (self.mgr_ref) |m| {
+                if (m.config.node_role == .relay) return;
+                if (self.vpn_engine) |ve| ve.handleInboundPacket(m, session, payload);
             }
         }
     }
@@ -162,14 +180,38 @@ pub const StreamDispatcher = struct {
         }
         switch (kind) {
             .ssh => {
+                var per_peer: usize = 0;
+                for (self.ssh_streams.items) |it| if (it.session == session) {
+                    per_peer += 1;
+                };
+                if (self.ssh_streams.items.len >= MAX_SSH_STREAMS or per_peer >= MAX_PER_PEER_SSH) {
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                }
                 const s = link.ActiveSshStream.init(self.allocator, session, stream_id) catch return;
                 self.ssh_streams.append(self.allocator, s) catch s.deinit();
             },
             .pipe => {
+                var per_peer: usize = 0;
+                for (self.pipe_streams.items) |it| if (it.session == session) {
+                    per_peer += 1;
+                };
+                if (self.pipe_streams.items.len >= MAX_PIPE_STREAMS or per_peer >= MAX_PER_PEER_PIPE) {
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                }
                 const p = pipe.ActivePipeStream.init(self.allocator, session, stream_id) catch return;
                 self.pipe_streams.append(self.allocator, p) catch p.deinit();
             },
             .proxy => {
+                var per_peer: usize = 0;
+                for (self.proxy_streams.items) |it| if (it.session == session) {
+                    per_peer += 1;
+                };
+                if (self.proxy_streams.items.len >= MAX_PROXY_STREAMS or per_peer >= MAX_PER_PEER_PROXY) {
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                }
                 const px = forward.ActiveProxyStream.init(self.allocator, session, stream_id) catch return;
                 self.proxy_streams.append(self.allocator, px) catch px.deinit();
             },
@@ -178,11 +220,25 @@ pub const StreamDispatcher = struct {
                 if (is_relay_node) {
                     self.relay_service.acceptStream(session, stream_id);
                 } else {
+                    const from_relay = if (self.mgr_ref) |m| blk: {
+                        if (m.roster.findPeerByDid(session.peer_did)) |p| {
+                            if (p.role == .relay and p.isActive(compat.nowSec())) break :blk true;
+                        }
+                        break :blk m.findRelaySession() == session;
+                    } else false;
+                    if (!from_relay) {
+                        session.transport.closeStream(stream_id) catch {};
+                        return;
+                    }
                     self.relay_client.acceptIncomingBridge(session, stream_id);
                 }
             },
             else => {
-                if (self.on_extra_stream) |cb| cb(self.extra_ctx, session, stream_id, kind);
+                if (self.on_extra_stream) |cb| {
+                    cb(self.extra_ctx, session, stream_id, kind);
+                } else {
+                    session.transport.closeStream(stream_id) catch {};
+                }
             },
         }
     }
@@ -240,7 +296,7 @@ pub const StreamDispatcher = struct {
         for (dial_tunnels.items) |dt| {
             var ep_buf: [32]u8 = undefined;
             const ep = std.fmt.bufPrint(&ep_buf, "127.0.0.1:{d}", .{dt.port}) catch continue;
-            if (mgr.dial(ep, null, 2500)) |sess| {
+            if (mgr.dialExpected(ep, dt.did, null, 2500)) |sess| {
                 sess.path = .relay;
             } else |_| {
                 self.relay_client.dropPeerTunnel(dt.did);
@@ -258,7 +314,7 @@ pub const StreamDispatcher = struct {
             const existing = mgr.findSessionByDid(p.target_did);
             const want_direct = existing == null or existing.?.path == .relay;
             if (p.controlling and want_direct) {
-                if (mgr.dial(p.endpoint, null, 2000)) |sess| {
+                if (mgr.dialExpected(p.endpoint, p.target_did, null, 2000)) |sess| {
                     sess.rtt_ms = p.rtt_ms;
                     sess.path = .direct;
                     self.relay_client.dropPeerTunnel(p.target_did);
@@ -321,9 +377,18 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
 
     var roster_srv = try roster_mod.Roster.init(allocator, id_srv.did);
     defer roster_srv.deinit();
+    var att_self = try roster_srv.issue(&id_srv, .{
+        .action = .trust,
+        .subject_did = id_srv.did,
+        .subject_pq_pub = id_srv.pq_pub_bytes,
+        .subject_name = "srv",
+        .role = .admin,
+    });
+    att_self.deinit(allocator);
     var att = try roster_srv.issue(&id_srv, .{
         .action = .trust,
         .subject_did = id_cli.did,
+        .subject_pq_pub = id_cli.pq_pub_bytes,
         .subject_name = "cli",
         .role = .admin,
     });
@@ -498,9 +563,18 @@ test "Slice 3 gate: L4 TCP port forward, expose, SOCKS5 CONNECT, and relay signa
 
     var roster_srv = try roster_mod.Roster.init(allocator, id_srv.did);
     defer roster_srv.deinit();
+    var att_self = try roster_srv.issue(&id_srv, .{
+        .action = .trust,
+        .subject_did = id_srv.did,
+        .subject_pq_pub = id_srv.pq_pub_bytes,
+        .subject_name = "exit-node",
+        .role = .admin,
+    });
+    att_self.deinit(allocator);
     var att = try roster_srv.issue(&id_srv, .{
         .action = .trust,
         .subject_did = id_cli.did,
+        .subject_pq_pub = id_cli.pq_pub_bytes,
         .subject_name = "laptop",
         .role = .admin,
     });
@@ -508,6 +582,11 @@ test "Slice 3 gate: L4 TCP port forward, expose, SOCKS5 CONNECT, and relay signa
 
     var roster_cli = try roster_mod.Roster.init(allocator, id_cli.did);
     defer roster_cli.deinit();
+    const rjson = try roster_srv.toJson(allocator);
+    defer allocator.free(rjson);
+    var mr = try roster_cli.mergeJson(rjson, true);
+    for (mr.revoked_dids.items) |d| allocator.free(d);
+    mr.revoked_dids.deinit(allocator);
     var inv_srv = invite_mod.InviteStore.init(allocator);
     defer inv_srv.deinit();
     var inv_cli = invite_mod.InviteStore.init(allocator);
@@ -647,12 +726,14 @@ test "3-node relay-signaled libdice STUN + ICE hole-punch establishes direct P2P
     var disp_tron = StreamDispatcher.init(allocator);
     defer disp_tron.deinit();
     disp_tron.attach(&mgr_tron);
+    disp_tron.ice_mgr.allow_loopback_ice = true;
 
     var mgr_nova = try peer_mgr.PeerManager.init(allocator, &id_nova, &cfg_nova, &r_nova, &inv_nova, "127.0.0.1:0");
     defer mgr_nova.deinit();
     var disp_nova = StreamDispatcher.init(allocator);
     defer disp_nova.deinit();
     disp_nova.attach(&mgr_nova);
+    disp_nova.ice_mgr.allow_loopback_ice = true;
 
     // Mint invites on gate for tron and nova.
     var tok_tron = try invite_mod.mintInvite(allocator, &id_gate, .{
@@ -828,8 +909,8 @@ test "3-node blind relay data-plane fallback bridges E2E encrypted QUIC exec whe
     _ = try mgr_b.dial(mgr_gate.listen_addr, &tok_b, 2000);
 
     // Prevent auto direct ICE punching in this test so we isolate pure blind relay data-plane tunneling.
-    disp_a.relay_client.last_auto_punch_ms = compat.nowMs() + 60_000;
-    disp_b.relay_client.last_auto_punch_ms = compat.nowMs() + 60_000;
+    disp_a.relay_client.last_auto_punch_ms = compat.monoMs() + 60_000;
+    disp_b.relay_client.last_auto_punch_ms = compat.monoMs() + 60_000;
 
     var b_ctx = LoopCtx{ .mgr = &mgr_b, .disp = &disp_b, .stop = &stop };
     const th_b = try std.Thread.spawn(.{}, LoopCtx.run, .{&b_ctx});

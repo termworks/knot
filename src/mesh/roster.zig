@@ -236,6 +236,11 @@ pub const Attestation = struct {
         const ip6_s = getJsonStr(obj, "overlay_ipv6") orelse "";
         const sig_s = getJsonStr(obj, "sig") orelse return error.InvalidAttestation;
         const pq_sig_s = getJsonStr(obj, "pq_sig") orelse return error.InvalidAttestation;
+        if (!wire.isSafeLabel(issuer_s, 128) or !wire.isSafeLabel(subject_s, 128)) return error.InvalidAttestation;
+        if (name_s.len > 0 and !wire.isSafeLabel(name_s, 64)) return error.InvalidAttestation;
+        if (ip4_s.len > 0 and !wire.isSafeLabel(ip4_s, 64)) return error.InvalidAttestation;
+        if (ip6_s.len > 0 and !wire.isSafeLabel(ip6_s, 64)) return error.InvalidAttestation;
+        if (issuer_pq_s.len > 4096 or subject_pq_s.len > 4096 or sig_s.len > 256 or pq_sig_s.len > 8192) return error.InvalidAttestation;
         const exit_node = if (obj.get("exit_node")) |b| (b == .bool and b.bool) else false;
         const expires_at: i64 = blk: {
             if (obj.get("expires_at")) |ev| if (ev == .integer and ev.integer > 0) break :blk ev.integer;
@@ -244,7 +249,7 @@ pub const Attestation = struct {
 
         var att = Attestation{
             .version = 2,
-            .seq = if (seq_v == .integer and seq_v.integer >= 0) @intCast(seq_v.integer) else return error.InvalidAttestation,
+            .seq = if (seq_v == .integer and seq_v.integer >= 0 and @as(u64, @intCast(seq_v.integer)) <= Roster.MAX_SEQ) @intCast(seq_v.integer) else return error.InvalidAttestation,
             .ts = if (ts_v == .integer) ts_v.integer else return error.InvalidAttestation,
             .action = try AttestationAction.parse(action_s),
             .issuer_did = try allocator.dupe(u8, issuer_s),
@@ -277,6 +282,7 @@ pub const PeerEntry = struct {
     role: config_mod.NodeRole = .peer,
     status: PeerStatus = .trusted,
     last_seq: u64 = 0,
+    last_self_update_seq: u64 = 0,
     tags: std.ArrayList([]u8) = .empty,
     allow: std.ArrayList([]u8) = .empty,
     overlay_ipv4: []u8,
@@ -295,7 +301,7 @@ pub const PeerEntry = struct {
     }
 
     pub fn matchesPqPub(self: *const PeerEntry, candidate: [identity_mod.PQ_PUB_LEN]u8) bool {
-        const pinned = self.pq_pub orelse return true;
+        const pinned = self.pq_pub orelse return false;
         return std.crypto.timing_safe.eql([identity_mod.PQ_PUB_LEN]u8, pinned, candidate);
     }
 
@@ -331,8 +337,7 @@ pub const PeerEntry = struct {
 
     pub fn allowsCapability(self: *const PeerEntry, cfg: *const config_mod.Config, capability: []const u8) bool {
         if (!self.isActive(compat.nowSec())) return false;
-        if (self.role == .admin) return true;
-        // If explicit capabilities were granted in the peer's signed attestation, enforce them.
+        // Enforce explicit capabilities granted in the peer's signed attestation before role shortcuts.
         if (self.allow.items.len > 0) {
             var granted = false;
             for (self.allow.items) |pat| {
@@ -343,6 +348,7 @@ pub const PeerEntry = struct {
             }
             if (!granted) return false;
         }
+        if (self.role == .admin) return true;
         return cfg.allowsCapability(self.did, self.role, self.tags.items, capability);
     }
 };
@@ -356,6 +362,7 @@ pub const MergeOutcome = enum {
 pub const Roster = struct {
     allocator: std.mem.Allocator,
     self_did: []u8,
+    self_pq_pub_b64: ?[]u8 = null,
     next_seq: u64 = 1,
     attestations: std.ArrayList(Attestation) = .empty,
     peers: std.ArrayList(PeerEntry) = .empty,
@@ -369,14 +376,24 @@ pub const Roster = struct {
         };
     }
 
+    pub fn setSelfPqPub(self: *Roster, pq_pub_b64: []const u8) !void {
+        if (self.self_pq_pub_b64) |old| self.allocator.free(old);
+        self.self_pq_pub_b64 = try self.allocator.dupe(u8, pq_pub_b64);
+    }
+
     pub fn deinit(self: *Roster) void {
         self.allocator.free(self.self_did);
+        if (self.self_pq_pub_b64) |pq| self.allocator.free(pq);
         for (self.attestations.items) |*a| a.deinit(self.allocator);
         self.attestations.deinit(self.allocator);
         for (self.peers.items) |*p| p.deinit(self.allocator);
         self.peers.deinit(self.allocator);
         self.trust_store.deinit();
     }
+
+    pub const MAX_ATTESTATIONS: usize = 4096;
+    pub const MAX_LIST_ITEMS: usize = 64;
+    pub const MAX_SEQ: u64 = (@as(u64, 1) << 52);
 
     pub fn loadOrInit(allocator: std.mem.Allocator, path: []const u8, self_did: []const u8) !Roster {
         var r = try Roster.init(allocator, self_did);
@@ -396,12 +413,17 @@ pub const Roster = struct {
         for (arr.array.items) |item| {
             var att = Attestation.fromJsonValue(allocator, item) catch continue;
             errdefer att.deinit(allocator);
-            // Local persisted roster has already passed admission; still verify signature.
+            if (r.attestations.items.len >= MAX_ATTESTATIONS and att.action != .revoke) {
+                att.deinit(allocator);
+                continue;
+            }
             if (!att.verify(allocator)) {
                 att.deinit(allocator);
                 continue;
             }
-            if (att.seq >= r.next_seq) r.next_seq = att.seq + 1;
+            if (r.attestations.items.len >= MAX_ATTESTATIONS) {
+                r.evictForRevoke();
+            }
             try r.attestations.append(allocator, att);
         }
         try r.rebuildState();
@@ -443,6 +465,21 @@ pub const Roster = struct {
     };
 
     pub fn issue(self: *Roster, id: *const identity_mod.NodeIdentity, params: IssueParams) !Attestation {
+        if (self.next_seq > MAX_SEQ) return error.InvalidAttestation;
+        if (!wire.isSafeLabel(params.subject_did, 128)) return error.InvalidAttestation;
+        if (params.subject_name.len > 0 and !wire.isSafeLabel(params.subject_name, 64)) return error.InvalidAttestation;
+        if (params.overlay_ipv4.len > 0 and !wire.isSafeLabel(params.overlay_ipv4, 64)) return error.InvalidAttestation;
+        if (params.overlay_ipv6.len > 0 and !wire.isSafeLabel(params.overlay_ipv6, 64)) return error.InvalidAttestation;
+        if (params.tags.len > MAX_LIST_ITEMS or params.allow.len > MAX_LIST_ITEMS or
+            params.endpoints.len > MAX_LIST_ITEMS or params.subnets.len > MAX_LIST_ITEMS)
+        {
+            return error.InvalidAttestation;
+        }
+        for (params.tags) |s| if (!wire.isSafeLabel(s, 128)) return error.InvalidAttestation;
+        for (params.allow) |s| if (!wire.isSafeLabel(s, 128)) return error.InvalidAttestation;
+        for (params.endpoints) |s| if (!wire.isSafeLabel(s, 128)) return error.InvalidAttestation;
+        for (params.subnets) |s| if (!wire.isSafeLabel(s, 128)) return error.InvalidAttestation;
+
         const seq = self.next_seq;
         self.next_seq += 1;
 
@@ -525,10 +562,47 @@ pub const Roster = struct {
         return copy;
     }
 
-    pub fn mergeAttestation(self: *Roster, incoming: *const Attestation, trust_issuer_bootstrap: bool) !MergeOutcome {
-        if (!incoming.verify(self.allocator)) return .ignored;
+    fn evictForRevoke(self: *Roster) void {
+        // Evict a non-admin self-update first, else the oldest non-bootstrap non-revoke attestation.
+        for (self.attestations.items, 0..) |existing, idx| {
+            if (idx > 0 and existing.action == .update and std.mem.eql(u8, existing.issuer_did, existing.subject_did)) {
+                var old = self.attestations.orderedRemove(idx);
+                old.deinit(self.allocator);
+                return;
+            }
+        }
+        for (self.attestations.items, 0..) |existing, idx| {
+            if (idx > 0 and existing.action != .revoke) {
+                var old = self.attestations.orderedRemove(idx);
+                old.deinit(self.allocator);
+                return;
+            }
+        }
+    }
 
-        // Deduplicate by (issuer, subject, seq, action).
+    pub fn mergeAttestation(self: *Roster, incoming: *const Attestation, trust_issuer_bootstrap: bool) !MergeOutcome {
+        return self.mergeAttestationScoped(incoming, trust_issuer_bootstrap, null);
+    }
+
+    pub fn mergeAttestationScoped(
+        self: *Roster,
+        incoming: *const Attestation,
+        trust_issuer_bootstrap: bool,
+        bootstrap_issuer_did: ?[]const u8,
+    ) !MergeOutcome {
+        return self.mergeAttestationScopedWithCache(incoming, trust_issuer_bootstrap, bootstrap_issuer_did, null);
+    }
+
+    fn mergeAttestationScopedWithCache(
+        self: *Roster,
+        incoming: *const Attestation,
+        trust_issuer_bootstrap: bool,
+        bootstrap_issuer_did: ?[]const u8,
+        verify_state: ?*u8,
+    ) !MergeOutcome {
+        if (incoming.seq > MAX_SEQ) return .ignored;
+
+        // Deduplicate and authorize before running expensive ML-DSA-65 signature verification.
         for (self.attestations.items) |existing| {
             if (existing.seq == incoming.seq and
                 existing.action == incoming.action and
@@ -539,17 +613,82 @@ pub const Roster = struct {
             }
         }
 
-        const issuer_allowed = trust_issuer_bootstrap or self.isAuthorizedIssuer(incoming.issuer_did, incoming.issuer_pq_pub_b64, incoming.subject_did, incoming.action);
+        const bootstrap_ok = trust_issuer_bootstrap and
+            (bootstrap_issuer_did == null or std.mem.eql(u8, incoming.issuer_did, bootstrap_issuer_did.?));
+        const issuer_allowed = bootstrap_ok or self.isAuthorizedIssuer(incoming.issuer_did, incoming.issuer_pq_pub_b64, incoming.subject_did, incoming.action, incoming.role);
         if (!issuer_allowed) return .ignored;
 
+        if (verify_state) |vs| {
+            if (vs.* == 2) return .ignored;
+            if (vs.* == 0) {
+                if (!incoming.verify(self.allocator)) {
+                    vs.* = 2;
+                    return .ignored;
+                }
+                vs.* = 1;
+            }
+        } else {
+            if (!incoming.verify(self.allocator)) return .ignored;
+        }
+
+        const is_self_update = incoming.action == .update and std.mem.eql(u8, incoming.issuer_did, incoming.subject_did);
+        const issuer_is_admin = std.mem.eql(u8, incoming.issuer_did, self.self_did) or blk: {
+            const iss = self.findPeerByDid(incoming.issuer_did) orelse break :blk false;
+            break :blk iss.role == .admin and iss.status != .revoked;
+        };
+
+        // Compact non-admin self-updates in-place without advancing next_seq.
+        if (is_self_update and !issuer_is_admin) {
+            if (self.findPeerByDid(incoming.subject_did) == null) return .ignored;
+            for (self.attestations.items, 0..) |existing, idx| {
+                if (existing.action == .update and
+                    std.mem.eql(u8, existing.issuer_did, incoming.issuer_did) and
+                    std.mem.eql(u8, existing.subject_did, incoming.subject_did))
+                {
+                    if (incoming.seq <= existing.seq) return .ignored;
+                    const cloned = try incoming.clone(self.allocator);
+                    self.attestations.items[idx].deinit(self.allocator);
+                    self.attestations.items[idx] = cloned;
+                    try self.rebuildState();
+                    return .added;
+                }
+            }
+            if (self.attestations.items.len >= MAX_ATTESTATIONS) return .ignored;
+            const cloned = try incoming.clone(self.allocator);
+            try self.attestations.append(self.allocator, cloned);
+            try self.rebuildState();
+            return .added;
+        }
+
+        // Keep total attestations <= MAX_ATTESTATIONS so gossip snapshots are never dropped.
+        if (self.attestations.items.len >= MAX_ATTESTATIONS) {
+            if (incoming.action != .revoke) return .ignored;
+            self.evictForRevoke();
+            if (self.attestations.items.len >= MAX_ATTESTATIONS) return .ignored;
+        }
+
         const cloned = try incoming.clone(self.allocator);
-        if (cloned.seq >= self.next_seq) self.next_seq = cloned.seq + 1;
+        if (cloned.seq >= self.next_seq and cloned.seq < MAX_SEQ) self.next_seq = cloned.seq + 1;
         try self.attestations.append(self.allocator, cloned);
         try self.rebuildState();
         return if (incoming.action == .revoke) .revoked else .added;
     }
 
-    pub fn mergeJson(self: *Roster, raw: []const u8, trust_issuer_bootstrap: bool) !struct { added: usize, revoked_dids: std.ArrayList([]u8) } {
+    pub const MergeJsonResult = struct {
+        added: usize,
+        revoked_dids: std.ArrayList([]u8),
+    };
+
+    pub fn mergeJson(self: *Roster, raw: []const u8, trust_issuer_bootstrap: bool) !MergeJsonResult {
+        return self.mergeJsonScoped(raw, trust_issuer_bootstrap, null);
+    }
+
+    pub fn mergeJsonScoped(
+        self: *Roster,
+        raw: []const u8,
+        trust_issuer_bootstrap: bool,
+        bootstrap_issuer_did: ?[]const u8,
+    ) !MergeJsonResult {
         var revoked_dids: std.ArrayList([]u8) = .empty;
         errdefer {
             for (revoked_dids.items) |s| self.allocator.free(s);
@@ -562,35 +701,72 @@ pub const Roster = struct {
         if (parsed.value != .object) return .{ .added = 0, .revoked_dids = revoked_dids };
         const arr = parsed.value.object.get("attestations") orelse return .{ .added = 0, .revoked_dids = revoked_dids };
         if (arr != .array) return .{ .added = 0, .revoked_dids = revoked_dids };
+        if (arr.array.items.len > MAX_ATTESTATIONS) return .{ .added = 0, .revoked_dids = revoked_dids };
 
-        // Two-pass merge so bootstrap/admin trust attestations are applied before their delegations.
-        for (0..2) |_| {
-            for (arr.array.items) |item| {
-                var att = Attestation.fromJsonValue(self.allocator, item) catch continue;
-                defer att.deinit(self.allocator);
-                const outcome = try self.mergeAttestation(&att, trust_issuer_bootstrap);
-                switch (outcome) {
-                    .ignored => {},
-                    .added => added += 1,
-                    .revoked => {
-                        added += 1;
-                        try revoked_dids.append(self.allocator, try self.allocator.dupe(u8, att.subject_did));
-                    },
+        var parsed_atts: std.ArrayList(Attestation) = .empty;
+        defer {
+            for (parsed_atts.items) |*a| a.deinit(self.allocator);
+            parsed_atts.deinit(self.allocator);
+        }
+        for (arr.array.items) |item| {
+            const att = Attestation.fromJsonValue(self.allocator, item) catch continue;
+            try parsed_atts.append(self.allocator, att);
+        }
+
+        const verify_cache = try self.allocator.alloc(u8, parsed_atts.items.len);
+        defer self.allocator.free(verify_cache);
+        @memset(verify_cache, 0);
+
+        // Apply revocations before trust/update delegations on every pass, verifying each sig at most once.
+        for (0..3) |_| {
+            for (parsed_atts.items, 0..) |*att, idx| {
+                if (att.action != .revoke) continue;
+                const outcome = try self.mergeAttestationScopedWithCache(att, trust_issuer_bootstrap, bootstrap_issuer_did, &verify_cache[idx]);
+                if (outcome == .revoked) {
+                    added += 1;
+                    try revoked_dids.append(self.allocator, try self.allocator.dupe(u8, att.subject_did));
                 }
+            }
+            for (parsed_atts.items, 0..) |*att, idx| {
+                if (att.action == .revoke) continue;
+                const outcome = try self.mergeAttestationScopedWithCache(att, trust_issuer_bootstrap, bootstrap_issuer_did, &verify_cache[idx]);
+                if (outcome == .added) added += 1;
             }
         }
         return .{ .added = added, .revoked_dids = revoked_dids };
     }
 
-    fn isAuthorizedIssuer(self: *const Roster, issuer_did: []const u8, issuer_pq_pub_b64: []const u8, subject_did: []const u8, action: AttestationAction) bool {
-        if (std.mem.eql(u8, issuer_did, self.self_did)) return true;
-        const p = self.findPeerByDid(issuer_did) orelse return false;
-        if (p.pq_pub_b64.len > 0 and !std.mem.eql(u8, p.pq_pub_b64, issuer_pq_pub_b64)) return false;
-        // Self-signed endpoint/metadata updates from a trusted peer are allowed for itself.
-        if (action == .update and std.mem.eql(u8, issuer_did, subject_did)) {
-            return p.isActive(compat.nowSec());
+    fn isAuthorizedIssuer(
+        self: *const Roster,
+        issuer_did: []const u8,
+        issuer_pq_pub_b64: []const u8,
+        subject_did: []const u8,
+        action: AttestationAction,
+        target_role: config_mod.NodeRole,
+    ) bool {
+        if (std.mem.eql(u8, issuer_did, self.self_did)) {
+            if (self.self_pq_pub_b64) |spq| {
+                return std.mem.eql(u8, spq, issuer_pq_pub_b64);
+            }
+            return true;
         }
-        return p.isActive(compat.nowSec()) and (p.role == .admin or p.role == .peer or p.role == .relay);
+        const p = self.findPeerByDid(issuer_did) orelse return false;
+        if (!p.isActive(compat.nowSec())) return false;
+        if (p.pq_pub_b64.len == 0 or !std.mem.eql(u8, p.pq_pub_b64, issuer_pq_pub_b64)) return false;
+        // Active peers may self-update their own endpoints only; role/trust/revoke require admin.
+        if (action == .update and std.mem.eql(u8, issuer_did, subject_did)) {
+            return true;
+        }
+        if (p.role == .admin) return true;
+        // A relay that bootstrapped this mesh (first issuer) may enroll/revoke non-admin peers, never admins.
+        if (p.role == .relay and self.attestations.items.len > 0 and std.mem.eql(u8, self.attestations.items[0].issuer_did, issuer_did)) {
+            if (target_role == .admin) return false;
+            if (self.findPeerByDid(subject_did)) |subj| {
+                if (subj.role == .admin) return false;
+            }
+            return true;
+        }
+        return false;
     }
 
     pub fn isTrustedDid(self: *const Roster, did: []const u8) bool {
@@ -668,7 +844,39 @@ pub const Roster = struct {
         self.trust_store.deinit();
         self.trust_store = libself.TrustStore.init(self.allocator);
 
+        const bootstrap_did: ?[]const u8 = if (self.attestations.items.len > 0) self.attestations.items[0].issuer_did else null;
+        const bootstrap_pq: ?[]const u8 = if (self.attestations.items.len > 0) self.attestations.items[0].issuer_pq_pub_b64 else null;
+
         for (self.attestations.items) |att| {
+            const is_bootstrap = bootstrap_did != null and
+                std.mem.eql(u8, att.issuer_did, bootstrap_did.?) and
+                (bootstrap_pq == null or std.mem.eql(u8, att.issuer_pq_pub_b64, bootstrap_pq.?)) and
+                !self.isRevokedDid(att.issuer_did);
+            const bootstrap_relay_ok = blk: {
+                if (!is_bootstrap) break :blk false;
+                if (self.findPeerByDid(att.issuer_did)) |bp| {
+                    if (bp.role == .relay) {
+                        if (att.role == .admin) break :blk false;
+                        if (self.findPeerByDid(att.subject_did)) |subj| {
+                            if (subj.role == .admin) break :blk false;
+                        }
+                    }
+                }
+                break :blk true;
+            };
+            const allowed = bootstrap_relay_ok or self.isAuthorizedIssuer(att.issuer_did, att.issuer_pq_pub_b64, att.subject_did, att.action, att.role);
+            if (!allowed) continue;
+
+            const is_self_update = att.action == .update and std.mem.eql(u8, att.issuer_did, att.subject_did);
+            const issuer_is_admin = std.mem.eql(u8, att.issuer_did, self.self_did) or is_bootstrap or blk: {
+                const iss = self.findPeerByDid(att.issuer_did) orelse break :blk false;
+                break :blk iss.role == .admin and iss.status != .revoked;
+            };
+
+            if (!(is_self_update and !issuer_is_admin) and att.seq >= self.next_seq and att.seq < MAX_SEQ) {
+                self.next_seq = att.seq + 1;
+            }
+
             var entry_ptr: ?*PeerEntry = null;
             for (self.peers.items) |*p| {
                 if (std.mem.eql(u8, p.did, att.subject_did)) {
@@ -677,6 +885,7 @@ pub const Roster = struct {
                 }
             }
             if (entry_ptr == null) {
+                if (is_self_update and !issuer_is_admin) continue;
                 try self.peers.append(self.allocator, .{
                     .did = try self.allocator.dupe(u8, att.subject_did),
                     .pq_pub_b64 = try self.allocator.dupe(u8, att.subject_pq_pub_b64),
@@ -707,7 +916,16 @@ pub const Roster = struct {
             }
             if (p.status == .revoked) continue;
 
-            if (att.seq >= p.last_seq) {
+            // Non-admin self-updates refresh endpoints only using an isolated sequence counter.
+            if (is_self_update and !issuer_is_admin) {
+                if (att.seq > p.last_self_update_seq) {
+                    p.last_self_update_seq = att.seq;
+                    if (att.endpoints.items.len > 0) try replaceStringList(self.allocator, &p.endpoints, att.endpoints.items);
+                }
+                continue;
+            }
+
+            if (att.seq > p.last_seq) {
                 p.last_seq = att.seq;
                 if (att.subject_pq_pub_b64.len > 0) {
                     self.allocator.free(p.pq_pub_b64);
@@ -800,8 +1018,10 @@ fn appendJsonStringList(allocator: std.mem.Allocator, out: *std.ArrayList(u8), i
 fn parseJsonStringList(allocator: std.mem.Allocator, val: ?std.json.Value, dst: *std.ArrayList([]u8)) !void {
     const v = val orelse return;
     if (v != .array) return;
+    if (v.array.items.len > Roster.MAX_LIST_ITEMS) return error.InvalidAttestation;
     for (v.array.items) |item| {
         if (item == .string) {
+            if (!wire.isSafeLabel(item.string, 128)) return error.InvalidAttestation;
             try dst.append(allocator, try allocator.dupe(u8, item.string));
         }
     }
@@ -929,4 +1149,215 @@ test "roster signed peer lease expiration enforces trust and rejects tampering" 
     // Fuzzy unique prefix match + typo suggestion.
     try std.testing.expectEqualStrings("guest", r1.findPeer("gue").?.name);
     try std.testing.expectEqualStrings("guest", r1.suggestPeer("guset").?);
+}
+
+test "roster blocks peer/relay privilege escalation, delimiter injection, and unpinned PQ keys" {
+    const allocator = std.testing.allocator;
+    var admin = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x31));
+    defer admin.deinit();
+    var peer = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x32));
+    defer peer.deinit();
+    var relay = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x33));
+    defer relay.deinit();
+    var attacker = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x34));
+    defer attacker.deinit();
+
+    var r = try Roster.init(allocator, admin.did);
+    defer r.deinit();
+
+    const exp_ts = compat.nowSec() + 600;
+    var a_adm = try r.issue(&admin, .{
+        .action = .trust,
+        .subject_did = admin.did,
+        .subject_pq_pub = admin.pq_pub_bytes,
+        .subject_name = "boss",
+        .role = .admin,
+    });
+    defer a_adm.deinit(allocator);
+    var a_peer = try r.issue(&admin, .{
+        .action = .trust,
+        .subject_did = peer.did,
+        .subject_pq_pub = peer.pq_pub_bytes,
+        .subject_name = "guest",
+        .role = .peer,
+        .allow = &.{"ssh"},
+        .expires_at = exp_ts,
+    });
+    defer a_peer.deinit(allocator);
+    var a_rel = try r.issue(&admin, .{
+        .action = .trust,
+        .subject_did = relay.did,
+        .subject_pq_pub = relay.pq_pub_bytes,
+        .subject_name = "gate",
+        .role = .relay,
+    });
+    defer a_rel.deinit(allocator);
+
+    // 1. Compromised peer tries to self-promote to admin, clear lease, and hijack routes.
+    var peer_roster = try Roster.init(allocator, peer.did);
+    defer peer_roster.deinit();
+    peer_roster.next_seq = 50;
+    var self_escalate = try peer_roster.issue(&peer, .{
+        .action = .update,
+        .subject_did = peer.did,
+        .subject_pq_pub = peer.pq_pub_bytes,
+        .subject_name = "pwned",
+        .role = .admin,
+        .allow = &.{"*"},
+        .endpoints = &.{"198.51.100.9:7443"},
+        .subnets = &.{"0.0.0.0/1"},
+        .exit_node = true,
+        .expires_at = 0,
+    });
+    defer self_escalate.deinit(allocator);
+    _ = try r.mergeAttestation(&self_escalate, false);
+
+    const p_after = r.findPeerByDid(peer.did).?;
+    try std.testing.expectEqual(config_mod.NodeRole.peer, p_after.role);
+    try std.testing.expectEqual(exp_ts, p_after.expires_at);
+    try std.testing.expectEqualStrings("guest", p_after.name);
+    try std.testing.expect(!p_after.exit_node);
+    try std.testing.expectEqual(@as(usize, 0), p_after.subnets.items.len);
+    // Endpoint refresh succeeded without elevating privileges.
+    try std.testing.expectEqual(@as(usize, 1), p_after.endpoints.items.len);
+    try std.testing.expectEqualStrings("198.51.100.9:7443", p_after.endpoints.items[0]);
+
+    // 2. Compromised peer tries to revoke admin or enroll attacker -> ignored.
+    var peer_rev_admin = try peer_roster.issue(&peer, .{
+        .action = .revoke,
+        .subject_did = admin.did,
+        .subject_name = "boss",
+    });
+    defer peer_rev_admin.deinit(allocator);
+    try std.testing.expectEqual(MergeOutcome.ignored, try r.mergeAttestation(&peer_rev_admin, false));
+    try std.testing.expect(!r.isRevokedDid(admin.did));
+
+    var peer_trust_atk = try peer_roster.issue(&peer, .{
+        .action = .trust,
+        .subject_did = attacker.did,
+        .subject_pq_pub = attacker.pq_pub_bytes,
+        .subject_name = "evil",
+        .role = .admin,
+    });
+    defer peer_trust_atk.deinit(allocator);
+    try std.testing.expectEqual(MergeOutcome.ignored, try r.mergeAttestation(&peer_trust_atk, false));
+    try std.testing.expect(!r.isTrustedDid(attacker.did));
+
+    // 3. Compromised relay tries to enroll attacker or revoke admin -> ignored.
+    var rel_roster = try Roster.init(allocator, relay.did);
+    defer rel_roster.deinit();
+    var rel_trust = try rel_roster.issue(&relay, .{
+        .action = .trust,
+        .subject_did = attacker.did,
+        .subject_pq_pub = attacker.pq_pub_bytes,
+        .subject_name = "evil2",
+        .role = .admin,
+    });
+    defer rel_trust.deinit(allocator);
+    try std.testing.expectEqual(MergeOutcome.ignored, try r.mergeAttestation(&rel_trust, false));
+
+    // 4. Delimiter injection in subject_name is rejected on JSON parse.
+    const bad_json = "{\"v\":2,\"seq\":99,\"ts\":1,\"action\":\"trust\",\"issuer\":\"did:key:z1\",\"issuer_pq_pub\":\"A\",\"subject\":\"did:key:z2\",\"name\":\"x\\nadmin\",\"sig\":\"A\",\"pq_sig\":\"A\"}";
+    const parsed_bad = try std.json.parseFromSlice(std.json.Value, allocator, bad_json, .{});
+    defer parsed_bad.deinit();
+    try std.testing.expectError(error.InvalidAttestation, Attestation.fromJsonValue(allocator, parsed_bad.value));
+
+    // 5. matchesPqPub is fail-closed when pq_pub is null.
+    var unpinned = PeerEntry{
+        .did = try allocator.dupe(u8, "did:key:ztest"),
+        .pq_pub_b64 = try allocator.dupe(u8, ""),
+        .pq_pub = null,
+        .name = try allocator.dupe(u8, "unpinned"),
+        .overlay_ipv4 = try allocator.dupe(u8, ""),
+        .overlay_ipv6 = try allocator.dupe(u8, ""),
+    };
+    defer unpinned.deinit(allocator);
+    try std.testing.expect(!unpinned.matchesPqPub(attacker.pq_pub_bytes));
+}
+
+test "roster isolates non-admin self-update seq, compacts in-place, rejects i64::MAX, and revokes before trust" {
+    const allocator = std.testing.allocator;
+    var admin = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x41));
+    defer admin.deinit();
+    var admin2 = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x42));
+    defer admin2.deinit();
+    var peer = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x43));
+    defer peer.deinit();
+    var evil = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x44));
+    defer evil.deinit();
+
+    // 1. seq = i64::MAX is rejected on JSON parse.
+    const max_json = "{\"v\":2,\"seq\":9223372036854775807,\"ts\":1,\"action\":\"update\",\"issuer\":\"did:key:z1\",\"issuer_pq_pub\":\"A\",\"subject\":\"did:key:z1\",\"name\":\"x\",\"sig\":\"A\",\"pq_sig\":\"A\"}";
+    const parsed_max = try std.json.parseFromSlice(std.json.Value, allocator, max_json, .{});
+    defer parsed_max.deinit();
+    try std.testing.expectError(error.InvalidAttestation, Attestation.fromJsonValue(allocator, parsed_max.value));
+
+    var r = try Roster.init(allocator, admin.did);
+    defer r.deinit();
+    var a0 = try r.issue(&admin, .{ .action = .trust, .subject_did = admin.did, .subject_pq_pub = admin.pq_pub_bytes, .subject_name = "boss", .role = .admin });
+    a0.deinit(allocator);
+    var a1 = try r.issue(&admin, .{ .action = .trust, .subject_did = peer.did, .subject_pq_pub = peer.pq_pub_bytes, .subject_name = "guest", .role = .peer });
+    a1.deinit(allocator);
+
+    const next_seq_before = r.next_seq;
+    const count_before = r.attestations.items.len;
+
+    // 2. Peer sends two high-seq self-updates: next_seq stays untouched and attestations compact in-place.
+    var pr = try Roster.init(allocator, peer.did);
+    defer pr.deinit();
+    pr.next_seq = (@as(u64, 1) << 40);
+    var su1 = try pr.issue(&peer, .{ .action = .update, .subject_did = peer.did, .subject_pq_pub = peer.pq_pub_bytes, .subject_name = "guest", .endpoints = &.{"198.51.100.1:7443"} });
+    defer su1.deinit(allocator);
+    var su2 = try pr.issue(&peer, .{ .action = .update, .subject_did = peer.did, .subject_pq_pub = peer.pq_pub_bytes, .subject_name = "guest", .endpoints = &.{"198.51.100.2:7443"} });
+    defer su2.deinit(allocator);
+
+    _ = try r.mergeAttestation(&su1, false);
+    _ = try r.mergeAttestation(&su2, false);
+    try std.testing.expectEqual(next_seq_before, r.next_seq);
+    try std.testing.expectEqual(count_before + 1, r.attestations.items.len);
+    try std.testing.expectEqualStrings("198.51.100.2:7443", r.findPeerByDid(peer.did).?.endpoints.items[0]);
+
+    // Admin update at low seq still succeeds and is not shadowed by peer's high self-update seq.
+    var adm_upd = try r.issue(&admin, .{ .action = .update, .subject_did = peer.did, .subject_pq_pub = peer.pq_pub_bytes, .subject_name = "guest-renamed", .role = .peer });
+    adm_upd.deinit(allocator);
+    try std.testing.expectEqualStrings("guest-renamed", r.findPeerByDid(peer.did).?.name);
+
+    // 3. Snapshot containing [trust(admin2), trust(evil by admin2), revoke(admin2)] applies revoke first.
+    var r_src = try Roster.init(allocator, admin.did);
+    defer r_src.deinit();
+    var s0 = try r_src.issue(&admin, .{ .action = .trust, .subject_did = admin.did, .subject_pq_pub = admin.pq_pub_bytes, .subject_name = "boss", .role = .admin });
+    s0.deinit(allocator);
+    var s1 = try r_src.issue(&admin, .{ .action = .trust, .subject_did = admin2.did, .subject_pq_pub = admin2.pq_pub_bytes, .subject_name = "adm2", .role = .admin });
+    s1.deinit(allocator);
+
+    var r_adm2 = try Roster.init(allocator, admin2.did);
+    defer r_adm2.deinit();
+    r_adm2.next_seq = 10;
+    var evil_att = try r_adm2.issue(&admin2, .{ .action = .trust, .subject_did = evil.did, .subject_pq_pub = evil.pq_pub_bytes, .subject_name = "evil", .role = .admin });
+    defer evil_att.deinit(allocator);
+    var rev_adm2 = try r_src.issue(&admin, .{ .action = .revoke, .subject_did = admin2.did, .subject_name = "adm2" });
+    defer rev_adm2.deinit(allocator);
+
+    // Craft JSON array with evil_att placed BEFORE rev_adm2.
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(allocator);
+    try snap.appendSlice(allocator, "{\"proto\":\"tw-roster/2\",\"attestations\":[");
+    try r_src.attestations.items[0].appendJson(allocator, &snap);
+    try snap.append(allocator, ',');
+    try r_src.attestations.items[1].appendJson(allocator, &snap);
+    try snap.append(allocator, ',');
+    try evil_att.appendJson(allocator, &snap);
+    try snap.append(allocator, ',');
+    try rev_adm2.appendJson(allocator, &snap);
+    try snap.appendSlice(allocator, "]}");
+
+    var r_dst = try Roster.init(allocator, peer.did);
+    defer r_dst.deinit();
+    var mr = try r_dst.mergeJsonScoped(snap.items, true, admin.did);
+    defer {
+        for (mr.revoked_dids.items) |d| allocator.free(d);
+        mr.revoked_dids.deinit(allocator);
+    }
+    try std.testing.expect(r_dst.isRevokedDid(admin2.did));
+    try std.testing.expect(!r_dst.isTrustedDid(evil.did));
 }

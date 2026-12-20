@@ -81,7 +81,10 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer srv.deinit();
 
         const uri = try srv.token.toUri(allocator);
-        defer allocator.free(uri);
+        defer {
+            std.crypto.secureZero(u8, uri);
+            allocator.free(uri);
+        }
 
         if (parsed.hasFlag("copy") or parsed.hasFlag("c")) {
             if (compat.copyToClipboard(uri)) {
@@ -187,6 +190,7 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
     const sess = try mgr.dial(ep, null, timeout_ms);
+    const cid_key = wire.cidKey(sess.local_cid);
     const sid = try forward.openProxyStream(allocator, &mgr, sess, remote.kind, remote.target, timeout_ms);
 
     const in_is_tty = (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null;
@@ -196,32 +200,36 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var tmp: [16384]u8 = undefined;
     while (!g_share_stop.load(.acquire)) {
         try mgr.tick(5);
-        if (sess.transport.isRemoteClosed()) break;
+        const cur = mgr.sessions.get(cid_key) orelse break;
+        if (cur.transport.isRemoteClosed()) break;
 
         if (!local_eof) {
             var rounds: usize = 0;
             while (rounds < 4) : (rounds += 1) {
-                const rc = linux.read(posix.STDIN_FILENO, &tmp, tmp.len);
+                const avail = cur.streamWritableBytes(sid);
+                if (avail == 0) break;
+                const cap = @min(tmp.len, avail);
+                const rc = linux.read(posix.STDIN_FILENO, &tmp, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
                     local_eof = true;
-                    sess.transport.closeStream(sid) catch {};
+                    cur.transport.closeStream(sid) catch {};
                     break;
                 }
-                try sess.transport.sendOnStream(sid, tmp[0..rc]);
+                try cur.sendOnStreamNonblock(sid, tmp[0..rc]);
             }
         }
 
         if (!quic_eof) {
             var rounds: usize = 0;
             while (rounds < 8) : (rounds += 1) {
-                const n = sess.transport.receiveFromStream(sid, &tmp) catch |err| {
+                const n = cur.transport.receiveFromStream(sid, &tmp) catch |err| {
                     if (err == error.StreamClosed) {
                         quic_eof = true;
                         if (in_is_tty and !local_eof) {
                             local_eof = true;
-                            sess.transport.closeStream(sid) catch {};
+                            cur.transport.closeStream(sid) catch {};
                         }
                     }
                     break;
@@ -230,10 +238,10 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 try compat.writeAllFd(posix.STDOUT_FILENO, tmp[0..n]);
             }
         }
-        sess.transport.flush() catch {};
+        cur.transport.flush() catch {};
         if (quic_eof and (local_eof or in_is_tty)) {
-            if (sess.transport.unacked_frames.items.len == 0) break;
-            const now = compat.nowMs();
+            if (cur.transport.unacked_frames.items.len == 0) break;
+            const now = compat.monoMs();
             if (done_since_ms == 0) done_since_ms = now;
             if (now - done_since_ms >= 500) break;
         }
@@ -266,7 +274,7 @@ fn pumpStdioOverFd(stream_fd: posix.socket_t) !void {
                     _ = linux.shutdown(stream_fd, posix.SHUT.WR);
                     break;
                 }
-                compat.writeAllFd(stream_fd, tmp[0..rc]) catch return;
+                forward.writeNonblockWithRetry(stream_fd, tmp[0..rc]) catch return;
             }
         }
 
@@ -303,20 +311,47 @@ pub fn handleShareConnect(allocator: std.mem.Allocator, args: []const []const u8
     installSignals();
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 10_000;
 
-    if (parsed.positionals.items.len > 0) {
+    if (parsed.positionals.items.len > 0 and !std.mem.eql(u8, parsed.positionals.items[0], "-")) {
         const bind_opt = parsed.getValue("bind") orelse if (parsed.positionals.items.len >= 2) parsed.positionals.items[1] else null;
         return runShareGuest(allocator, parsed.positionals.items[0], bind_opt, parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
     }
-    if (compat.readFromClipboard(allocator)) |clip| {
-        defer allocator.free(clip);
-        const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
-        if (share_mod.ShareToken.isShareUri(trimmed)) {
-            ui.printInfo(allocator, "read share URI from clipboard", .{});
-            return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
+    const explicit_stdin = parsed.positionals.items.len > 0 and std.mem.eql(u8, parsed.positionals.items[0], "-");
+    if (!explicit_stdin) {
+        if (compat.getenv("KNOT_SHARE_URI")) |ev| {
+            const trimmed = std.mem.trim(u8, ev, " \t\r\n'\"");
+            if (share_mod.ShareToken.isShareUri(trimmed)) {
+                return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
+            }
         }
     }
-    ui.printErr(allocator, "usage: knot p share connect [knot-share://...] [local_port|unix:/path.sock] [--stdio]", .{});
-    ui.printHintStderr(allocator, "pass a share URI or copy it to clipboard first", .{});
+    const stdin_tty = (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null;
+    if (explicit_stdin or (!stdin_tty and !parsed.hasFlag("stdio"))) {
+        if (compat.readAllFd(allocator, posix.STDIN_FILENO, 16 * 1024)) |raw| {
+            defer {
+                std.crypto.secureZero(u8, raw);
+                allocator.free(raw);
+            }
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n'\"");
+            if (share_mod.ShareToken.isShareUri(trimmed)) {
+                return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
+            }
+        } else |_| {}
+    }
+    if (!explicit_stdin) {
+        if (compat.readFromClipboard(allocator)) |clip| {
+            defer {
+                std.crypto.secureZero(u8, clip);
+                allocator.free(clip);
+            }
+            const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
+            if (share_mod.ShareToken.isShareUri(trimmed)) {
+                ui.printInfo(allocator, "read share URI from clipboard", .{});
+                return runShareGuest(allocator, trimmed, parsed.getValue("bind"), parsed.hasFlag("stdio"), parsed.passthrough.items, timeout_ms);
+            }
+        }
+    }
+    ui.printErr(allocator, "usage: knot p share connect [knot-share://...|-] [local_port|unix:/path.sock] [--stdio]", .{});
+    ui.printHintStderr(allocator, "pass a share URI, set KNOT_SHARE_URI, pipe via stdin, or copy to clipboard", .{});
     std.process.exit(2);
 }
 
@@ -373,7 +408,10 @@ pub fn handleShareServe(allocator: std.mem.Allocator, args: []const []const u8) 
     defer srv.deinit();
 
     const uri = try srv.token.toUri(allocator);
-    defer allocator.free(uri);
+    defer {
+        std.crypto.secureZero(u8, uri);
+        allocator.free(uri);
+    }
 
     if (parsed.hasFlag("copy") or parsed.hasFlag("c")) {
         if (compat.copyToClipboard(uri)) {
@@ -546,7 +584,11 @@ fn runShareGuest(
             },
         }
     } else if (tok.kind == .unix) {
-        const default_path = try std.fmt.allocPrint(allocator, "/tmp/knot-share-{s}.sock", .{tok.id});
+        if (!wire.isStrictHex(tok.id, 8, 64)) return error.InvalidShareToken;
+        var p = try paths_mod.Paths.resolve(allocator, false);
+        defer p.deinit();
+        try p.ensureRuntimeDir();
+        const default_path = try std.fmt.allocPrint(allocator, "{s}/share-{s}.sock", .{ p.runtime_dir, tok.id });
         defer allocator.free(default_path);
         const l = try forward.bindUnixListener(allocator, default_path);
         listen_fd = l.fd;
@@ -588,11 +630,18 @@ fn runShareGuest(
             break;
         }
         while (forward.acceptNonblock(listen_fd)) |cfd| {
+            if (active.items.len >= 64) {
+                compat.closeFd(cfd);
+                continue;
+            }
             const sid = sc.openDataStream() catch {
                 compat.closeFd(cfd);
                 continue;
             };
-            try active.append(allocator, .{ .local_fd = cfd, .sid = sid });
+            active.append(allocator, .{ .local_fd = cfd, .sid = sid }) catch {
+                sc.session.transport.closeStream(sid) catch {};
+                compat.closeFd(cfd);
+            };
         }
         var i: usize = 0;
         while (i < active.items.len) {

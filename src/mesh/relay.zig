@@ -42,6 +42,7 @@ pub const ActiveRelayStream = struct {
     partner_sid: u64 = 0,
     bridging: bool = false,
     done: bool = false,
+    last_active_ms: i64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActiveRelayStream {
         const s = try allocator.create(ActiveRelayStream);
@@ -49,6 +50,7 @@ pub const ActiveRelayStream = struct {
             .allocator = allocator,
             .session = session,
             .stream_id = stream_id,
+            .last_active_ms = compat.monoMs(),
         };
         return s;
     }
@@ -61,16 +63,33 @@ pub const ActiveRelayStream = struct {
 
 /// Relay, STUN, ICE signaling, and libflux HTTP/3-443 fallback service.
 pub const RelayService = struct {
+    const MAX_RELAY_STREAMS: usize = 128;
+    const MAX_RELAY_STREAMS_PER_PEER: usize = 16;
+    const MAX_BRIDGES_PER_TARGET: usize = 8;
+    const MAX_SIGNALS_TOTAL: usize = 256;
+    const MAX_SIGNALS_PER_TARGET: usize = 16;
+    const MAX_SIGNALS_PER_SENDER: usize = 16;
+    const MAX_SIGNAL_PAYLOAD: usize = 32 * 1024;
+    const MAX_RELAY_RECORDS: usize = 256;
+    const RECORD_TTL_MS: i64 = 300_000;
+    const MAX_CTRL_FRAME: usize = 64 * 1024;
+    const MAX_TICK_BYTES: usize = 64 * 1024;
+    const STREAM_IDLE_TIMEOUT_MS: i64 = 120_000;
+    const SIGNAL_TTL_MS: i64 = 30_000;
+
     allocator: std.mem.Allocator,
     records: std.ArrayList(PeerRecordEntry) = .empty,
     streams: std.ArrayList(*ActiveRelayStream) = .empty,
     pending_signals: std.ArrayList(QueuedSignal) = .empty,
     discovery_store: libmesh.discovery.store.InMemoryStore,
+    stun_rl: wire.RateLimiter = wire.RateLimiter.init(12, 200),
+    global_stun_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(60, 120),
 
     const QueuedSignal = struct {
         target_did: []u8,
         from_did: []u8,
         payload: []u8,
+        created_ms: i64,
     };
 
     pub fn init(allocator: std.mem.Allocator) RelayService {
@@ -96,8 +115,10 @@ pub const RelayService = struct {
 
     /// Handle incoming STUN packets (0x00..0x3F) on the unified UDP port via libdice.
     pub fn handleRawUdp(self: *RelayService, fd: posix.socket_t, data: []const u8, src: posix.sockaddr.storage) void {
-        _ = self;
         if (data.len < 20 or (data[0] & 0xC0) != 0) return;
+        const now = compat.monoMs();
+        if (!self.global_stun_rl.allow(now)) return;
+        if (!self.stun_rl.allow(src, now)) return;
         const view = libdice.parse_stun_message(data) catch return;
         if (!libdice.stun_is_binding_request(view)) return;
 
@@ -126,6 +147,18 @@ pub const RelayService = struct {
     }
 
     pub fn acceptStream(self: *RelayService, session: *qs.PeerSession, stream_id: u64) void {
+        if (self.streams.items.len >= MAX_RELAY_STREAMS) {
+            session.transport.closeStream(stream_id) catch {};
+            return;
+        }
+        var per_peer: usize = 0;
+        for (self.streams.items) |existing| {
+            if (existing.session == session) per_peer += 1;
+        }
+        if (per_peer >= MAX_RELAY_STREAMS_PER_PEER) {
+            session.transport.closeStream(stream_id) catch {};
+            return;
+        }
         const s = ActiveRelayStream.init(self.allocator, session, stream_id) catch return;
         self.streams.append(self.allocator, s) catch s.deinit();
     }
@@ -149,37 +182,100 @@ pub const RelayService = struct {
         }
     }
 
+    fn markPartnerDone(self: *RelayService, partner_sess: ?*qs.PeerSession, partner_sid: u64) void {
+        const ps = partner_sess orelse return;
+        ps.transport.closeStream(partner_sid) catch {};
+        for (self.streams.items) |other| {
+            if (other.session == ps and other.stream_id == partner_sid) {
+                other.partner_sess = null;
+                other.bridging = false;
+                other.done = true;
+                break;
+            }
+        }
+    }
+
     pub fn tick(self: *RelayService, mgr: *peer_mgr.PeerManager) void {
+        const now = compat.monoMs();
+        var si: usize = 0;
+        while (si < self.pending_signals.items.len) {
+            const sig = self.pending_signals.items[si];
+            if (now - sig.created_ms > SIGNAL_TTL_MS or !mgr.roster.isTrustedDid(sig.from_did)) {
+                const old = self.pending_signals.orderedRemove(si);
+                self.allocator.free(old.target_did);
+                self.allocator.free(old.from_did);
+                self.allocator.free(old.payload);
+            } else {
+                si += 1;
+            }
+        }
+        var ri: usize = 0;
+        while (ri < self.records.items.len) {
+            if (!mgr.roster.isTrustedDid(self.records.items[ri].did) or (now - self.records.items[ri].updated_ms) > RECORD_TTL_MS) {
+                var old = self.records.orderedRemove(ri);
+                old.deinit(self.allocator);
+            } else {
+                ri += 1;
+            }
+        }
+
         var tmp: [16384]u8 = undefined;
         var i: usize = 0;
         while (i < self.streams.items.len) {
             const s = self.streams.items[i];
-            if (s.done) {
+            if (s.done or (now - s.last_active_ms) > STREAM_IDLE_TIMEOUT_MS) {
+                if (s.bridging) self.markPartnerDone(s.partner_sess, s.partner_sid);
+                s.session.transport.closeStream(s.stream_id) catch {};
                 s.deinit();
                 _ = self.streams.orderedRemove(i);
                 continue;
             }
 
             var eof = false;
-            while (true) {
-                const n = s.session.transport.receiveFromStream(s.stream_id, &tmp) catch |err| {
+            var drained: usize = 0;
+            while (drained < MAX_TICK_BYTES) {
+                var read_cap: usize = tmp.len;
+                if (s.bridging) {
+                    if (s.partner_sess) |ps| {
+                        const avail = ps.streamWritableBytes(s.partner_sid);
+                        if (avail == 0) break;
+                        read_cap = @min(read_cap, avail);
+                    }
+                }
+                const n = s.session.transport.receiveFromStream(s.stream_id, tmp[0..read_cap]) catch |err| {
                     if (err == error.StreamClosed) eof = true;
                     break;
                 };
                 if (n == 0) break;
+                drained += n;
+                s.last_active_ms = now;
                 if (s.bridging) {
                     if (s.partner_sess) |ps| {
-                        ps.transport.sendOnStream(s.partner_sid, tmp[0..n]) catch {
+                        ps.sendOnStreamNonblock(s.partner_sid, tmp[0..n]) catch {
+                            self.markPartnerDone(s.partner_sess, s.partner_sid);
                             s.done = true;
+                            break;
                         };
                     }
                 } else {
-                    s.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
+                    if (s.rx_buf.items.len + n > MAX_CTRL_FRAME + 4) {
+                        s.done = true;
+                        break;
+                    }
+                    s.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                        s.done = true;
+                        break;
+                    };
                 }
             }
 
-            if (!s.bridging) {
-                while (wire.tryPopFrameFromBuffer(self.allocator, &s.rx_buf, 512 * 1024) catch null) |frame| {
+            if (!s.bridging and !s.done) {
+                while (true) {
+                    const maybe_frame = wire.tryPopFrameFromBuffer(self.allocator, &s.rx_buf, MAX_CTRL_FRAME) catch {
+                        s.done = true;
+                        break;
+                    };
+                    const frame = maybe_frame orelse break;
                     defer self.allocator.free(frame);
                     self.handleControlFrame(mgr, s, frame) catch |err| {
                         const emsg = std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
@@ -190,7 +286,8 @@ pub const RelayService = struct {
                     if (s.bridging) {
                         if (s.rx_buf.items.len > 0) {
                             if (s.partner_sess) |ps| {
-                                ps.transport.sendOnStream(s.partner_sid, s.rx_buf.items) catch {
+                                ps.sendOnStreamNonblock(s.partner_sid, s.rx_buf.items) catch {
+                                    self.markPartnerDone(s.partner_sess, s.partner_sid);
                                     s.done = true;
                                 };
                             }
@@ -202,13 +299,13 @@ pub const RelayService = struct {
             }
 
             if (eof) {
-                if (s.bridging) {
-                    if (s.partner_sess) |ps| ps.transport.closeStream(s.partner_sid) catch {};
-                }
+                if (s.bridging) self.markPartnerDone(s.partner_sess, s.partner_sid);
                 s.done = true;
             }
 
             if (s.done) {
+                if (s.bridging or s.partner_sess != null) self.markPartnerDone(s.partner_sess, s.partner_sid);
+                s.session.transport.closeStream(s.stream_id) catch {};
                 s.deinit();
                 _ = self.streams.orderedRemove(i);
             } else {
@@ -218,6 +315,7 @@ pub const RelayService = struct {
     }
 
     fn handleControlFrame(self: *RelayService, mgr: *peer_mgr.PeerManager, s: *ActiveRelayStream, raw: []const u8) !void {
+        if (!mgr.roster.isTrustedDid(s.session.peer_did)) return error.AccessDenied;
         const parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, raw, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidRelayFrame;
@@ -226,6 +324,7 @@ pub const RelayService = struct {
 
         if (std.mem.eql(u8, op, "register")) {
             const ice_desc = getStr(obj, "ice") orelse "";
+            if (ice_desc.len > 8192) return error.FrameTooLarge;
             const ep = getStr(obj, "endpoint") orelse blk: {
                 if (s.session.transport.peer_address) |pa| {
                     const fmt = try wire.formatStorage(self.allocator, pa);
@@ -236,6 +335,7 @@ pub const RelayService = struct {
                 }
                 break :blk "";
             };
+            if (ep.len > 0 and !wire.isSafeLabel(ep, 128)) return error.InvalidRelayFrame;
             try self.upsertRecord(s.session.peer_did, s.session.peer_name, ep, ice_desc);
             try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
             return;
@@ -251,9 +351,7 @@ pub const RelayService = struct {
                     try wire.jsonEscapeAppend(self.allocator, &out, r.did);
                     try out.appendSlice(self.allocator, ",\"endpoint\":");
                     try wire.jsonEscapeAppend(self.allocator, &out, r.endpoint);
-                    try out.appendSlice(self.allocator, ",\"ice\":");
-                    try wire.jsonEscapeAppend(self.allocator, &out, r.ice_desc);
-                    try out.append(self.allocator, '}');
+                    try out.appendSlice(self.allocator, ",\"ice\":\"\"}");
                     try wire.writeFrameQuic(&s.session.transport, s.stream_id, out.items);
                     return;
                 }
@@ -265,6 +363,8 @@ pub const RelayService = struct {
         if (std.mem.eql(u8, op, "signal_send")) {
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const payload = getStr(obj, "payload") orelse "";
+            if (payload.len > MAX_SIGNAL_PAYLOAD) return error.FrameTooLarge;
+            if (!mgr.roster.isTrustedDid(target)) return error.TargetOffline;
 
             // Push immediately if the target has an open non-bridging 0x50 control stream.
             var pushed = false;
@@ -286,11 +386,20 @@ pub const RelayService = struct {
                 }
             }
             if (!pushed) {
-                try self.pending_signals.append(self.allocator, .{
-                    .target_did = try self.allocator.dupe(u8, target),
-                    .from_did = try self.allocator.dupe(u8, s.session.peer_did),
-                    .payload = try self.allocator.dupe(u8, payload),
-                });
+                var target_count: usize = 0;
+                var sender_count: usize = 0;
+                for (self.pending_signals.items) |psig| {
+                    if (std.mem.eql(u8, psig.target_did, target)) target_count += 1;
+                    if (std.mem.eql(u8, psig.from_did, s.session.peer_did)) sender_count += 1;
+                }
+                if (target_count < MAX_SIGNALS_PER_TARGET and sender_count < MAX_SIGNALS_PER_SENDER and self.pending_signals.items.len < MAX_SIGNALS_TOTAL) {
+                    try self.pending_signals.append(self.allocator, .{
+                        .target_did = try self.allocator.dupe(u8, target),
+                        .from_did = try self.allocator.dupe(u8, s.session.peer_did),
+                        .payload = try self.allocator.dupe(u8, payload),
+                        .created_ms = compat.monoMs(),
+                    });
+                }
             }
             try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
             return;
@@ -323,9 +432,17 @@ pub const RelayService = struct {
         }
 
         if (std.mem.eql(u8, op, "bridge")) {
+            if (self.streams.items.len + 1 >= MAX_RELAY_STREAMS) return error.TooManyStreams;
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const target_sess = mgr.findSessionByNameOrDid(target) orelse return error.TargetOffline;
+            if (target_sess == s.session) return error.InvalidBridgeTarget;
             if (!mgr.roster.isTrustedDid(target_sess.peer_did)) return error.TargetOffline;
+
+            var target_bridges: usize = 0;
+            for (self.streams.items) |existing| {
+                if (existing.bridging and existing.session == target_sess) target_bridges += 1;
+            }
+            if (target_bridges >= MAX_BRIDGES_PER_TARGET) return error.TooManyStreams;
 
             // Open a paired 0x50 relay stream to the target peer and splice full-duplex bytes.
             const b_sid = try target_sess.transport.openStream();
@@ -358,16 +475,20 @@ pub const RelayService = struct {
                 self.allocator.free(r.ice_desc);
                 r.endpoint = try self.allocator.dupe(u8, endpoint);
                 r.ice_desc = try self.allocator.dupe(u8, ice_desc);
-                r.updated_ms = compat.nowMs();
+                r.updated_ms = compat.monoMs();
                 return;
             }
+        }
+        if (self.records.items.len >= MAX_RELAY_RECORDS) {
+            var oldest = self.records.orderedRemove(0);
+            oldest.deinit(self.allocator);
         }
         try self.records.append(self.allocator, .{
             .did = try self.allocator.dupe(u8, did),
             .name = try self.allocator.dupe(u8, name),
             .endpoint = try self.allocator.dupe(u8, endpoint),
             .ice_desc = try self.allocator.dupe(u8, ice_desc),
-            .updated_ms = compat.nowMs(),
+            .updated_ms = compat.monoMs(),
         });
     }
 };
@@ -391,6 +512,7 @@ pub const RelayTunnel = struct {
     is_initiator: bool,
     dial_pending: bool = false,
     started_ms: i64,
+    last_active_ms: i64 = 0,
     rx_buf: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *RelayTunnel) void {
@@ -403,11 +525,20 @@ pub const RelayTunnel = struct {
 
 // Persistent relay client maintaining STUN probes, candidate registration, ICE signaling, and blind relay tunnels.
 pub const RelayClient = struct {
+    const OfferCooldown = struct {
+        did_hash: u64 = 0,
+        last_ms: i64 = 0,
+    };
+
     allocator: std.mem.Allocator,
     relay_did: ?[]u8 = null,
     stream_id: ?u64 = null,
     rx_buf: std.ArrayList(u8) = .empty,
     tunnels: std.ArrayList(*RelayTunnel) = .empty,
+    offer_rl: [32]OfferCooldown = @splat(.{}),
+    offer_rl_next: usize = 0,
+    pending_offers: [32]OfferCooldown = @splat(.{}),
+    pending_offers_next: usize = 0,
     last_stun_ms: i64 = 0,
     last_register_ms: i64 = 0,
     last_poll_ms: i64 = 0,
@@ -476,6 +607,7 @@ pub const RelayClient = struct {
     // Open a blind E2E relay bridge stream through the connected relay toward `target_did`.
     pub fn initiateBridge(self: *RelayClient, mgr: *peer_mgr.PeerManager, target_did: []const u8) !void {
         if (self.hasTunnelForDid(target_did)) return;
+        if (self.tunnels.items.len >= MAX_RELAY_TUNNELS) return error.TooManyStreams;
         const relay_sess = mgr.findRelaySession() orelse return error.NoRelayConnected;
         const sid = try relay_sess.transport.openStream();
         try relay_sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.relay)});
@@ -500,13 +632,21 @@ pub const RelayClient = struct {
             .local_port = bound.bound_port,
             .state = .awaiting_ack,
             .is_initiator = true,
-            .started_ms = compat.nowMs(),
+            .started_ms = compat.monoMs(),
         };
         try self.tunnels.append(self.allocator, t);
     }
 
     // Accept an inbound paired relay bridge stream opened by the relay on behalf of another trusted peer.
+    const MAX_RELAY_TUNNELS: usize = 32;
+    const TUNNEL_IDLE_TIMEOUT_MS: i64 = 90_000;
+    const MAX_TUNNEL_RX_BUF: usize = 256 * 1024;
+
     pub fn acceptIncomingBridge(self: *RelayClient, relay_sess: *qs.PeerSession, stream_id: u64) void {
+        if (self.tunnels.items.len >= MAX_RELAY_TUNNELS) {
+            relay_sess.transport.closeStream(stream_id) catch {};
+            return;
+        }
         const bound = wire.bindUdpSocket("127.0.0.1", 0) catch {
             relay_sess.transport.closeStream(stream_id) catch {};
             return;
@@ -515,6 +655,7 @@ pub const RelayClient = struct {
             compat.closeFd(bound.fd);
             return;
         };
+        const now = compat.monoMs();
         t.* = .{
             .allocator = self.allocator,
             .relay_sess = relay_sess,
@@ -528,16 +669,18 @@ pub const RelayClient = struct {
             .local_port = bound.bound_port,
             .state = .awaiting_incoming_hdr,
             .is_initiator = false,
-            .started_ms = compat.nowMs(),
+            .started_ms = now,
+            .last_active_ms = now,
         };
         self.tunnels.append(self.allocator, t) catch t.deinit();
     }
 
     // Pump all active blind relay UDP<->QUIC tunnels (safe to call from PeerManager.tick).
     pub fn pumpTunnels(self: *RelayClient, mgr: *peer_mgr.PeerManager) void {
-        const now = compat.nowMs();
+        const now = compat.monoMs();
         const local_mgr_sin = wire.parseIpv4Sockaddr("127.0.0.1", mgr.bound_port) catch return;
         const local_mgr_dest = wire.sockaddrToStorage(local_mgr_sin);
+        const local_mgr_key = wire.SrcKey.fromStorage(local_mgr_dest);
 
         var tmp: [16384]u8 = undefined;
         var udp_buf: [2048]u8 = undefined;
@@ -557,20 +700,41 @@ pub const RelayClient = struct {
                 _ = self.tunnels.orderedRemove(i);
                 continue;
             }
+            if (t.state == .bridging and t.last_active_ms > 0 and now - t.last_active_ms > TUNNEL_IDLE_TIMEOUT_MS) {
+                t.relay_sess.transport.closeStream(t.stream_id) catch {};
+                t.state = .done;
+                t.deinit();
+                _ = self.tunnels.orderedRemove(i);
+                continue;
+            }
 
             // 1. Drain inbound bytes from the relay 0x50 stream.
             var stream_eof = false;
-            while (true) {
+            var drained: usize = 0;
+            while (drained < 64 * 1024) {
                 const n = t.relay_sess.transport.receiveFromStream(t.stream_id, &tmp) catch |err| {
                     if (err == error.StreamClosed) stream_eof = true;
                     break;
                 };
                 if (n == 0) break;
-                t.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
+                drained += n;
+                t.last_active_ms = now;
+                if (t.rx_buf.items.len + n > MAX_TUNNEL_RX_BUF) {
+                    t.state = .done;
+                    break;
+                }
+                t.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                    t.state = .done;
+                    break;
+                };
             }
 
             if (t.state == .awaiting_ack) {
-                if (wire.tryPopFrameFromBuffer(self.allocator, &t.rx_buf, 64 * 1024) catch null) |ack| {
+                const maybe_ack = wire.tryPopFrameFromBuffer(self.allocator, &t.rx_buf, 64 * 1024) catch blk: {
+                    t.state = .done;
+                    break :blk null;
+                };
+                if (maybe_ack) |ack| {
                     defer self.allocator.free(ack);
                     const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, ack, .{}) catch null;
                     defer if (parsed) |p| p.deinit();
@@ -584,13 +748,18 @@ pub const RelayClient = struct {
                     }
                     if (ok) {
                         t.state = .bridging;
+                        t.last_active_ms = now;
                         t.dial_pending = true;
                     } else {
                         t.state = .done;
                     }
                 }
             } else if (t.state == .awaiting_incoming_hdr) {
-                if (wire.tryPopFrameFromBuffer(self.allocator, &t.rx_buf, 64 * 1024) catch null) |hdr| {
+                const maybe_hdr = wire.tryPopFrameFromBuffer(self.allocator, &t.rx_buf, 64 * 1024) catch blk: {
+                    t.state = .done;
+                    break :blk null;
+                };
+                if (maybe_hdr) |hdr| {
                     defer self.allocator.free(hdr);
                     const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, hdr, .{}) catch null;
                     defer if (parsed) |p| p.deinit();
@@ -602,6 +771,7 @@ pub const RelayClient = struct {
                                     self.allocator.free(t.peer_did);
                                     t.peer_did = self.allocator.dupe(u8, from_did) catch "";
                                     t.state = .bridging;
+                                    t.last_active_ms = now;
                                     accepted = true;
                                 }
                             }
@@ -615,15 +785,31 @@ pub const RelayClient = struct {
             }
 
             if (t.state == .bridging) {
-                // Deliver complete [2B len][pkt] frames to our local PeerManager UDP socket.
-                while (t.rx_buf.items.len >= 2) {
+                // Deliver complete [2B len][pkt] QUIC/handshake frames to our local PeerManager UDP socket.
+                var delivered: usize = 0;
+                while (delivered < 64 and t.rx_buf.items.len >= 2) : (delivered += 1) {
                     const pkt_len: usize = std.mem.readInt(u16, t.rx_buf.items[0..2], .big);
                     if (pkt_len == 0 or pkt_len > 2048) {
                         t.state = .done;
                         break;
                     }
                     if (t.rx_buf.items.len < 2 + pkt_len) break;
-                    _ = wire.sendtoStorage(t.local_fd, t.rx_buf.items[2 .. 2 + pkt_len], local_mgr_dest) catch {};
+                    const pkt_slice = t.rx_buf.items[2 .. 2 + pkt_len];
+                    const b0 = pkt_slice[0];
+                    const is_quic_1rtt = (b0 & 0xC0) == 0x40 and pkt_slice.len >= 1 + wire.CONN_ID_LEN + 1 + 16;
+                    const is_hs = b0 == wire.PACKET_CLIENT_HELLO or b0 == wire.PACKET_SERVER_HELLO or b0 == wire.PACKET_HANDSHAKE_FRAG;
+                    if (is_quic_1rtt) {
+                        const dcid_key = qs.cidToU64(pkt_slice[1..][0..wire.CONN_ID_LEN].*);
+                        const dcid_ok = if (mgr.sessions.get(dcid_key)) |existing|
+                            std.mem.eql(u8, existing.peer_did, t.peer_did)
+                        else
+                            true;
+                        if (dcid_ok) {
+                            _ = wire.sendtoStorage(t.local_fd, pkt_slice, local_mgr_dest) catch {};
+                        }
+                    } else if (is_hs) {
+                        _ = wire.sendtoStorage(t.local_fd, pkt_slice, local_mgr_dest) catch {};
+                    }
                     const rem = t.rx_buf.items.len - (2 + pkt_len);
                     if (rem > 0) {
                         std.mem.copyForwards(u8, t.rx_buf.items[0..rem], t.rx_buf.items[2 + pkt_len ..]);
@@ -636,6 +822,8 @@ pub const RelayClient = struct {
                 while (rounds < 32 and wire.pollFdReadable(t.local_fd, 0)) : (rounds += 1) {
                     const pkt = wire.recvfromStorage(t.local_fd, &udp_buf, true) catch break;
                     if (pkt.len == 0 or pkt.len > 2048) continue;
+                    if (!wire.SrcKey.fromStorage(pkt.src).eql(local_mgr_key)) continue;
+                    t.last_active_ms = now;
                     std.mem.writeInt(u16, frame_buf[0..2], @intCast(pkt.len), .big);
                     @memcpy(frame_buf[2 .. 2 + pkt.len], udp_buf[0..pkt.len]);
                     t.relay_sess.transport.sendOnStream(t.stream_id, frame_buf[0 .. 2 + pkt.len]) catch {
@@ -664,7 +852,7 @@ pub const RelayClient = struct {
 
     pub fn tick(self: *RelayClient, mgr: *peer_mgr.PeerManager, ice: *ice_mod.IceManager) void {
         if (mgr.config.node_role == .relay) return;
-        const now = compat.nowMs();
+        const now = compat.monoMs();
 
         const relay_sess = mgr.findRelaySession() orelse {
             self.resetStream();
@@ -719,15 +907,26 @@ pub const RelayClient = struct {
 
         // Drain incoming frames from relay stream 0x50.
         var tmp: [8192]u8 = undefined;
-        while (true) {
+        var drained: usize = 0;
+        while (drained < 64 * 1024) {
             const n = relay_sess.transport.receiveFromStream(sid, &tmp) catch |err| {
                 if (err == error.StreamClosed) self.resetStream();
                 return;
             };
             if (n == 0) break;
+            drained += n;
+            if (self.rx_buf.items.len + n > 256 * 1024 + 4) {
+                self.resetStream();
+                return;
+            }
             self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
         }
-        while (wire.tryPopFrameFromBuffer(self.allocator, &self.rx_buf, 256 * 1024) catch null) |frame| {
+        while (true) {
+            const maybe_frame = wire.tryPopFrameFromBuffer(self.allocator, &self.rx_buf, 256 * 1024) catch {
+                self.resetStream();
+                return;
+            };
+            const frame = maybe_frame orelse break;
             defer self.allocator.free(frame);
             self.handleRelayMessage(mgr, relay_sess, sid, ice, frame) catch {};
         }
@@ -818,6 +1017,31 @@ pub const RelayClient = struct {
         try wire.jsonEscapeAppend(self.allocator, &frame, payload.items);
         try frame.append(self.allocator, '}');
         try wire.writeFrameQuic(&sess.transport, sid, frame.items);
+        if (std.mem.eql(u8, kind, "ice_offer")) {
+            self.recordPendingOffer(target_did, compat.monoMs());
+        }
+    }
+
+    fn recordPendingOffer(self: *RelayClient, target_did: []const u8, now_ms: i64) void {
+        const h = std.hash.Wyhash.hash(0, target_did);
+        for (&self.pending_offers) |*slot| {
+            if (slot.did_hash == h and slot.last_ms != 0) {
+                slot.last_ms = now_ms;
+                return;
+            }
+        }
+        self.pending_offers[self.pending_offers_next] = .{ .did_hash = h, .last_ms = now_ms };
+        self.pending_offers_next = (self.pending_offers_next + 1) % self.pending_offers.len;
+    }
+
+    fn hasRecentOffer(self: *const RelayClient, from_did: []const u8, now_ms: i64) bool {
+        const h = std.hash.Wyhash.hash(0, from_did);
+        for (self.pending_offers) |slot| {
+            if (slot.did_hash == h and slot.last_ms != 0 and (now_ms - slot.last_ms) <= 30_000) {
+                return true;
+            }
+        }
+        return false;
     }
 
     fn handleRelayMessage(
@@ -840,7 +1064,8 @@ pub const RelayClient = struct {
             break :blk from_did;
         };
 
-        // Ignore signals from untrusted/revoked DIDs.
+        // Ignore self-signals and signals from untrusted/revoked DIDs.
+        if (std.mem.eql(u8, from_did, mgr.identity.did)) return;
         if (!mgr.roster.isTrustedDid(from_did)) return;
 
         const inner = std.json.parseFromSlice(std.json.Value, self.allocator, payload_str, .{}) catch return;
@@ -850,12 +1075,31 @@ pub const RelayClient = struct {
         const remote_ice = getStr(inner.value.object, "ice") orelse return;
 
         if (std.mem.eql(u8, kind, "ice_offer")) {
-            // Reply immediately with our candidates AND start punching simultaneously!
+            if (ice.hasActivePunch(from_did)) return;
+            if (!self.allowOffer(from_did, compat.monoMs())) return;
             self.sendIceSignal(relay_sess, sid, ice, from_did, "ice_answer") catch {};
             ice.startPunch(mgr.identity.did, from_did, from_name, remote_ice) catch {};
         } else if (std.mem.eql(u8, kind, "ice_answer")) {
+            const now_ms = compat.monoMs();
+            if (!self.hasRecentOffer(from_did, now_ms)) return;
+            if (ice.hasActivePunch(from_did)) return;
+            if (!self.allowOffer(from_did, now_ms)) return;
             ice.startPunch(mgr.identity.did, from_did, from_name, remote_ice) catch {};
         }
+    }
+
+    fn allowOffer(self: *RelayClient, from_did: []const u8, now_ms: i64) bool {
+        const h = std.hash.Wyhash.hash(0, from_did);
+        for (&self.offer_rl) |*slot| {
+            if (slot.did_hash == h and slot.last_ms != 0) {
+                if (now_ms - slot.last_ms < 5000) return false;
+                slot.last_ms = now_ms;
+                return true;
+            }
+        }
+        self.offer_rl[self.offer_rl_next] = .{ .did_hash = h, .last_ms = now_ms };
+        self.offer_rl_next = (self.offer_rl_next + 1) % self.offer_rl.len;
+        return true;
     }
 };
 
@@ -864,6 +1108,7 @@ pub fn stunDiscoverSelf(allocator: std.mem.Allocator, udp_fd: posix.socket_t, re
     const hp = try wire.parseHostPort(relay_addr, 7443);
     const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
     const dest = wire.sockaddrToStorage(sin);
+    const dest_key = wire.SrcKey.fromStorage(dest);
 
     var tx_id: libdice.StunTransactionId = undefined;
     compat.randomBytes(&tx_id);
@@ -872,11 +1117,12 @@ pub fn stunDiscoverSelf(allocator: std.mem.Allocator, udp_fd: posix.socket_t, re
     const req = try libdice.stun_build_binding_request(&req_buf, tx_id, null, null);
     _ = try wire.sendtoStorage(udp_fd, req, dest);
 
-    const deadline = compat.nowMs() + @as(i64, timeout_ms);
+    const deadline = compat.monoMs() + @as(i64, timeout_ms);
     var rx_buf: [512]u8 = undefined;
-    while (compat.nowMs() < deadline) {
+    while (compat.monoMs() < deadline) {
         if (wire.pollFdReadable(udp_fd, 20)) {
             const pkt = wire.recvfromStorage(udp_fd, &rx_buf, true) catch continue;
+            if (!wire.SrcKey.fromStorage(pkt.src).eql(dest_key)) continue;
             const view = libdice.parse_stun_message(rx_buf[0..pkt.len]) catch continue;
             if (!libdice.stun_is_binding_response(view)) continue;
             if (!libdice.stun_tx_equals(view.header.transaction_id, tx_id)) continue;

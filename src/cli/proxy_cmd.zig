@@ -180,6 +180,10 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
             }
             while (!g_tunnel_stop.load(.acquire)) {
                 while (forward.acceptNonblock(listen_fd)) |cfd| {
+                    if (active.items.len >= 64) {
+                        compat.closeFd(cfd);
+                        continue;
+                    }
                     var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
                         compat.closeFd(cfd);
                         continue;
@@ -224,6 +228,7 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
         defer mgr.deinit();
         const sess = try mgr.dial(ep, null, 5000);
+        const cid_key = wire.cidKey(sess.local_cid);
 
         var active: std.ArrayList(forward.QuicBridge) = .empty;
         defer {
@@ -233,22 +238,33 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
         while (!g_tunnel_stop.load(.acquire)) {
             try mgr.tick(10);
+            const cur = mgr.sessions.get(cid_key) orelse break;
             while (forward.acceptNonblock(listen_fd)) |cfd| {
-                const sid = forward.openProxyStream(allocator, &mgr, sess, mapping.remote.kind, mapping.remote.target, 5000) catch {
+                if (active.items.len >= 64) {
+                    compat.closeFd(cfd);
+                    continue;
+                }
+                const live = mgr.sessions.get(cid_key) orelse {
+                    compat.closeFd(cfd);
+                    break;
+                };
+                const sid = forward.openProxyStream(allocator, &mgr, live, mapping.remote.kind, mapping.remote.target, 5000) catch {
                     compat.closeFd(cfd);
                     continue;
                 };
                 try active.append(allocator, .{ .local_fd = cfd, .sid = sid });
             }
+            const live = mgr.sessions.get(cid_key) orelse break;
             var i: usize = 0;
             while (i < active.items.len) {
-                if (!active.items[i].pumpOnce(sess)) {
+                if (!active.items[i].pumpOnce(live)) {
                     compat.closeFd(active.items[i].local_fd);
                     _ = active.orderedRemove(i);
                 } else {
                     i += 1;
                 }
             }
+            _ = cur;
         }
         return;
     }
@@ -316,6 +332,7 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     const hp = try wire.parseHostPort(listen, 1080);
     var srv = try socks5.Socks5Server.bind(allocator, hp.host, hp.port);
     defer srv.deinit();
+    installTunnelSignals();
 
     const sock = try p.socketFile();
     defer allocator.free(sock);
@@ -335,17 +352,20 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     ui.printHint(allocator, "use with: ALL_PROXY=socks5h://{s}:{d} curl https://ifconfig.me", .{ hp.host, srv.port });
 
     if (use_daemon) {
-        const ActiveSocks = struct { tcp_fd: posix.socket_t, stream_fd: posix.socket_t };
-        var active: std.ArrayList(ActiveSocks) = .empty;
+        var active: std.ArrayList(forward.FdBridge) = .empty;
         defer {
             for (active.items) |c| {
-                compat.closeFd(c.tcp_fd);
+                compat.closeFd(c.local_fd);
                 compat.closeFd(c.stream_fd);
             }
             active.deinit(allocator);
         }
-        while (true) {
+        while (!g_tunnel_stop.load(.acquire)) {
             while (forward.acceptTcpNonblock(srv.listen_fd)) |cfd| {
+                if (active.items.len >= 64) {
+                    compat.closeFd(cfd);
+                    continue;
+                }
                 var target = socks5.handshakeServer(allocator, cfd) catch {
                     compat.closeFd(cfd);
                     continue;
@@ -375,14 +395,13 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
                 };
                 const sfd = ds.fd;
                 allocator.free(ds.endpoint);
-                try active.append(allocator, .{ .tcp_fd = cfd, .stream_fd = sfd });
+                try active.append(allocator, .{ .local_fd = cfd, .stream_fd = sfd });
             }
             var i: usize = 0;
             while (i < active.items.len) {
-                const c = active.items[i];
-                if (!forward.pumpFdPairOnce(c.tcp_fd, c.stream_fd)) {
-                    compat.closeFd(c.tcp_fd);
-                    compat.closeFd(c.stream_fd);
+                if (!active.items[i].pumpOnce()) {
+                    compat.closeFd(active.items[i].local_fd);
+                    compat.closeFd(active.items[i].stream_fd);
                     _ = active.orderedRemove(i);
                 } else {
                     i += 1;
@@ -390,6 +409,7 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
             }
             compat.sleepMs(if (active.items.len > 0) 2 else 10);
         }
+        return;
     }
 
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
@@ -410,10 +430,12 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
     const sess = try mgr.dial(ep, null, 5000);
+    const cid_key = wire.cidKey(sess.local_cid);
 
-    while (true) {
+    while (!g_tunnel_stop.load(.acquire)) {
         try mgr.tick(10);
-        srv.tick(&mgr, sess);
+        const cur = mgr.sessions.get(cid_key) orelse break;
+        srv.tick(&mgr, cur);
     }
 }
 

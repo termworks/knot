@@ -11,6 +11,13 @@ pub const NodeRole = enum {
         return .peer;
     }
 
+    pub fn parseStrict(s: []const u8) !NodeRole {
+        if (std.ascii.eqlIgnoreCase(s, "peer")) return .peer;
+        if (std.ascii.eqlIgnoreCase(s, "relay")) return .relay;
+        if (std.ascii.eqlIgnoreCase(s, "admin")) return .admin;
+        return error.InvalidRole;
+    }
+
     pub fn asStr(self: NodeRole) []const u8 {
         return switch (self) {
             .peer => "peer",
@@ -54,6 +61,7 @@ pub const ToolSpec = struct {
     name: []u8,
     transport: PipeTransport = .fd,
     enabled: bool = true,
+    allow_args: bool = false,
     local_cmd: std.ArrayList([]u8) = .empty,
     remote_cmd: std.ArrayList([]u8) = .empty,
     sandbox: SandboxSpec = .{},
@@ -73,6 +81,7 @@ pub const AclRule = struct {
     match_tag: ?[]u8 = null,
     match_role: ?NodeRole = null,
     match_did: ?[]u8 = null,
+    match_any: bool = false,
     allow: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *AclRule, allocator: std.mem.Allocator) void {
@@ -229,6 +238,9 @@ pub const Config = struct {
 };
 
 fn ruleMatches(rule: AclRule, peer_did: []const u8, peer_role: NodeRole, peer_tags: []const []const u8) bool {
+    if (rule.match_did == null and rule.match_role == null and rule.match_tag == null and !rule.match_any) {
+        return false;
+    }
     if (rule.match_did) |did| {
         if (!std.mem.eql(u8, did, peer_did)) return false;
     }
