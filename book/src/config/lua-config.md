@@ -41,13 +41,13 @@ knot.vpn.dns = { enable = false, domain = "knot", port = 5354 }
 knot.vpn.exit_node = false
 knot.vpn.subnets = { "192.168.1.0/24" }
 
--- Zero-trust capability ACLs
-knot.acl("dev-mesh", {
+-- Zero-trust capability ACLs (keyed by rule name; default-deny once any rule exists)
+knot.acl["dev-mesh"] = {
   match = { tag = "dev" },
-  allow = { "ssh", "cp", "vpn", "tunnel", "pipe:*" },
-})
+  allow = { "ssh", "exec", "sftp", "vpn", "proxy", "pipe:*" },
+}
 
--- Named L4 TCP/UDP port forwards (`knot w tun up postgres`)
+-- Named L4 TCP/Unix forwards (`knot w tun up postgres`)
 knot.tunnel.postgres = {
   peer = "nova",
   kind = "local",
@@ -64,6 +64,7 @@ knot.expose.api = {
 knot.tool.mytool = {
   transport = "fd",
   enabled = true,
+  allow_args = false,
   local_cmd = { "mytool", "pipe" },
   remote_cmd = { "mytool", "pipe" },
   sandbox = {
@@ -81,21 +82,27 @@ Register Lua callbacks that fire live inside `knot n run` whenever peers connect
 ```lua
 local knot = require("knot")
 
-knot.on("peer_up", function(ev)
+knot.on.peer_up(function(ev)
   -- ev.name, ev.did, ev.path ("direct" | "relay")
   print("peer online:", ev.name, ev.path)
 end)
 
-knot.on("peer_down", function(ev)
+knot.on.peer_down(function(ev)
   -- ev.name, ev.did, ev.path
   print("peer offline:", ev.name)
 end)
 
-knot.on("peer_join", function(ev)
+knot.on.peer_join(function(ev)
   -- ev.name, ev.did
   print("new peer enrolled:", ev.name)
 end)
 ```
+
+## Runtime Safety & Validation
+
+- **Strict validation**: unknown `knot.node.role` values or unknown keys inside `knot.acl[...].match` (accepted keys: `tag`, `did`, `role`, `any`) fail config loading instead of silently weakening policy. Empty `match = {}` fails closed; use `match = { any = true }` to match all trusted peers.
+- **File permissions**: `init.lua` and `plugin/*.lua` must be owned by the current user or `root` and must not be group- or world-writable (`mode & 0o022 == 0`); symlinks are rejected unless resolving into `/nix/store/` or `/etc/static/`.
+- **Hook sandboxing**: `_G.debug` and `package.loadlib` are removed before loading user config, and every lifecycle hook is bounded by a `100,000`-instruction limit.
 
 ## Plugin & Module Discovery
 

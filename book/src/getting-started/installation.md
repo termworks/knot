@@ -4,16 +4,17 @@
 
 ## Prebuilt Static Releases
 
-Download the latest static binary from the [GitHub Releases](https://github.com/termworks/knot/releases) page for `linux-amd64` (`x86_64-linux-musl`) or `linux-arm64` (`aarch64-linux-musl`):
+Download the latest static binary from the [GitHub Releases](https://github.com/termworks/knot/releases) page (`knot-<version>-linux-amd64.tar.gz` or `knot-<version>-linux-arm64.tar.gz`):
 
 ```sh
-# Linux x86_64
-curl -L https://github.com/termworks/knot/releases/latest/download/knot-linux-amd64.tar.gz \
-  | tar -xz -C ~/.local/bin
+# Example for Linux x86_64 (replace VERSION, e.g. 0.6.2)
+VERSION=0.6.2
+curl -fL "https://github.com/termworks/knot/releases/download/v${VERSION}/knot-${VERSION}-linux-amd64.tar.gz" \
+  | tar -xz --strip-components=1 -C ~/.local/bin "knot-${VERSION}-linux-amd64/knot"
 
-# Linux aarch64 (ARM64)
-curl -L https://github.com/termworks/knot/releases/latest/download/knot-linux-arm64.tar.gz \
-  | tar -xz -C ~/.local/bin
+# Example for Linux aarch64 (ARM64)
+curl -fL "https://github.com/termworks/knot/releases/download/v${VERSION}/knot-${VERSION}-linux-arm64.tar.gz" \
+  | tar -xz --strip-components=1 -C ~/.local/bin "knot-${VERSION}-linux-arm64/knot"
 ```
 
 Verify the install:
@@ -58,9 +59,9 @@ zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux-musl --prefix ./dist-arm
 If you use `oslo` with `.make.lua`:
 
 ```sh
-oslo make test
-oslo make build
-oslo make install
+oslo make verify   # zig fmt --check + ReleaseSafe test suite
+oslo make build    # static musl binary -> zig-out/bin/knot
+oslo make install  # install to ~/.local/bin/knot
 ```
 
 ## Enabling Unprivileged L3 TUN (`knot0`)
@@ -73,4 +74,4 @@ If you also want the split-tunnel L3 `knot0` network interface (`--tun`) while r
 sudo setcap cap_net_admin+ep ~/.local/bin/knot
 ```
 
-> **Note:** Replacing the binary on disk clears Linux file capabilities, so re-run `setcap` after upgrading `~/.local/bin/knot` if you use `--userspace --tun`. On NixOS, `services.knot` grants `AmbientCapabilities = [ "CAP_NET_ADMIN" ]` automatically.
+> **Note:** `knot` drops all Linux capabilities (`CAP_NET_ADMIN` included) immediately and unconditionally right after initializing `knot0`. Replacing the binary on disk clears Linux file capabilities, so re-run `setcap` after upgrading `~/.local/bin/knot` if you use `--userspace --tun`. On NixOS, `services.knot` grants `AmbientCapabilities = [ "CAP_NET_ADMIN" ]` automatically when `vpn.enable = true`.

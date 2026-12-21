@@ -52,14 +52,18 @@ When a peer joins with an invite carrying `--for 3d`:
 On a temporary or borrowed machine, join in one command without installing a service or writing a single file to `~/.local/state/knot`:
 
 ```sh
-# Reads the invite URI directly from clipboard or stdin if omitted!
+# Reads the invite URI directly from KNOT_INVITE_URI, stdin, or clipboard when omitted
 knot m join --ephemeral
+
+# Pass via env var or stdin (keeps secret URI out of process argv / shell history)
+KNOT_INVITE_URI='knot://...' knot m join --ephemeral
+printf '%s\n' 'knot://...' | knot m join - --ephemeral
 
 # Or pass the URI explicitly (optionally enabling L3 TUN too)
 knot m join 'knot://...' --ephemeral --tun
 
-# Equivalent daemon invocation
-knot n run --ephemeral --join 'knot://...'
+# Equivalent daemon invocation (`--join -` reads stdin, `--join env` reads KNOT_INVITE_URI)
+knot n run --ephemeral --join env
 ```
 
 What `--ephemeral` guarantees:

@@ -76,7 +76,7 @@ knot p cp -r ./dist nova:/srv/dist
 
 # Forward a remote port or Unix socket
 knot w tun up nova 5432
-knot w tun up nova 2375:unix:/var/run/docker.sock
+knot w tun up nova unix:/tmp/hexe.sock:unix:/run/user/1000/hexe/daemon.sock
 
 # Open the interactive live TUI dashboard
 knot m top

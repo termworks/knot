@@ -49,34 +49,45 @@ When revoked on any online node:
 
 ## Zero-Trust Capability ACLs
 
-Capabilities follow a **default-deny** model controlled at two layers:
+Capabilities are enforced at two layers (fail-closed — unknown or untrusted DIDs are always denied):
 
-1. **Signed per-peer `allow` grants** embedded in the invite & roster attestation (e.g. `knot m invite --allow ssh,pipe:mytool`).
-2. **Local Lua ACL rules** in `~/.config/knot/init.lua`:
+1. **Signed per-peer `allow` grants** embedded in the invite & roster attestation (e.g. `knot m invite --allow ssh,exec,pipe:mytool`). When a peer carries an explicit `allow` list, it is enforced even for `role = "admin"` peers.
+2. **Local Lua ACL rules** in `~/.config/knot/init.lua` (once any `knot.acl[...]` rule is defined, non-admin peers are default-deny unless matched):
 
 ```lua
 local knot = require("knot")
 
-knot.acl("dev-nodes", {
+knot.acl["dev-nodes"] = {
   match = { tag = "dev" },
-  allow = { "ssh", "cp", "pipe:desk", "pipe:oslo", "vpn" },
-})
+  allow = { "ssh", "exec", "sftp", "pipe:desk", "pipe:oslo", "proxy", "vpn" },
+}
 
-knot.acl("backup-only", {
+knot.acl["backup-only"] = {
   match = { tag = "backup" },
   allow = { "pipe:besa" },
-})
+}
+
+-- To match every trusted peer explicitly, use `any = true` (empty `match = {}` fails closed)
+knot.acl["ping-only"] = {
+  match = { any = true },
+  allow = { "expose:health" },
+}
 ```
+
+> **Fail-Closed Validation:** Unknown keys inside `match` (only `tag`, `did`, `role`, `any` are accepted) or unknown `role` values cause `knot n config check` and daemon startup to fail closed instead of silently widening access.
 
 ### Capability Strings
 
 | Capability | Permits |
 |---|---|
-| `*` | All capabilities (or `role = "admin"`) |
-| `ssh` | Interactive PTY shell, `knot <peer> -- <cmd>`, and `knot p cp` |
+| `*` | All capabilities |
+| `ssh` | Interactive PTY shell (`knot <peer>` and `knot <peer> --tty -- <cmd>`) |
+| `exec` | Non-interactive remote command execution (`knot <peer> -- <cmd>`, `knot -- <cmd>`, `knot m facts`) |
+| `sftp` | File transfer (`knot p cp`) |
 | `pipe:<tool>` | Opening a QUIC pipe stream for `<tool>` (e.g. `pipe:desk`, `pipe:hexe`) |
 | `pipe:*` | Any registered tool pipe |
-| `proxy` / `tunnel` | L4 TCP/UDP port forwards and SOCKS5 proxy streams |
+| `proxy` | L4 TCP/Unix forwards (`knot w tun`), raw netcat (`knot p nc`), and SOCKS5 (`knot w proxy`) |
+| `expose:<name>` | Reaching a specific `knot.expose["<name>"]` service without granting broad `proxy` |
 | `vpn` | L3 `knot0` TUN datagrams |
 
 ### Inspecting & Testing ACLs
@@ -90,4 +101,4 @@ knot m acl check nova ssh
 knot m acl check nova pipe:mytool
 ```
 
-> **Relay Hardening:** Nodes running with `role = "relay"` automatically reject all interactive shell, `run`, and `cp` streams (`RelayNoShellAccess`) regardless of peer capabilities.
+> **Relay Hardening:** Nodes running with `role = "relay"` automatically reject all `ssh`, `exec`, `sftp`, `pipe`, `vpn`, and raw `tcp`/`unix` proxy streams regardless of peer capabilities — only named `knot.expose[...]` services matching `allow` tags are permitted. Admin-enrolled relays also have zero roster write authority; bootstrap-hub relays can only enroll/revoke `.peer` roles and never `.admin`.

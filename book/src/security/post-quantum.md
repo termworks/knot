@@ -25,29 +25,31 @@ Client (Joiner / Dialer)                             Server (Responder)
    (pk = 1216 B, sk = 32 B seed)
 2. Build ClientHello:
    [0xC1][KNT][mode][cid][kem_pub:1216]
-   [mldsa65_pub:1952][nonce][did][name]
-   [invite_id][hmac_sha3_proof:32]
+   [mldsa65_pub:1952][nonce:16][ts:8]
+   [did][name][invite_id][hmac_sha3_proof:32]
    + Ed25519 sig (64 B) + ML-DSA-65 sig (3309 B)
-3. Chunk into <=1150 B 0xC3 UDP frames ───────────► 4. Reassemble ClientHello
-                                                    5. Verify BOTH Ed25519 & ML-DSA-65 sigs
-                                                    6. Verify pinned mldsa65_pub in roster
-                                                       (or redeem PQ invite proof)
-                                                    7. Encapsulate X-Wing shared secret
+3. Chunk into <=1150 B 0xC3 UDP frames ───────────► 4. Reassemble ClientHello (source-bound)
+                                                    5. Check |now - ts| <= 60s (pre-crypto)
+                                                       & drop unknown DID/invite silently (0 B)
+                                                    6. Verify BOTH Ed25519 & ML-DSA-65 sigs
+                                                    7. Verify pinned mldsa65_pub in roster
+                                                       (or redeem PQ invite proof) + ReplayCache
+                                                    8. Encapsulate X-Wing shared secret
                                                        -> (shared:32 B, kem_ct:1120 B)
-                                                    8. Build ServerHello bound to
+                                                    9. Build ServerHello bound to
                                                        SHA3-256(ClientHello):
                                                        [0xC2][KNT][status][scid][ccid]
                                                        [kem_ct:1120][mldsa65_pub:1952]
                                                        [nonce][did][name]
                                                        + Ed25519 sig + ML-DSA-65 sig
-9. Reassemble ServerHello              ◄─────────── 9. Chunk into <=1150 B 0xC3 UDP frames
-10. Verify BOTH Ed25519 & ML-DSA-65 sigs
-11. Verify server pq_pin (on join) or
+10. Reassemble ServerHello             ◄─────────── 10. Chunk into <=1150 B 0xC3 UDP frames
+11. Verify BOTH Ed25519 & ML-DSA-65 sigs
+12. Verify server pq_pin (on join) or
     pinned mldsa65_pub in roster (on connect)
-12. Decapsulate X-Wing shared secret (32 B)
-13. Derive 256-bit client/server keys via
+13. Decapsulate X-Wing shared secret (32 B)
+14. Derive 256-bit client/server keys via
     HKDF-SHA3-256(SHA3-256(CH || SH), shared)
-14. Switch immediately to 1-RTT AES-256-GCM QUIC ◄═► Encrypted QUIC streams & datagrams
+15. Switch immediately to 1-RTT AES-256-GCM QUIC ◄═► Encrypted QUIC streams & datagrams
 ```
 
 ## MTU-Safe UDP Handshake Chunking (`0xC3`)
@@ -57,8 +59,16 @@ Because `ML-DSA-65` public keys (1952 B), `ML-DSA-65` signatures (3309 B), and `
 `knot` avoids IP fragmentation completely using a lightweight handshake framing layer (`0xC3`):
 
 - Every handshake packet larger than **1150 bytes** is automatically split into `<= 1160 B` UDP datagrams with a 10-byte header: `[0xC3]['K']['N']['T'][msg_id:u32][frag_idx:u8][frag_total:u8]`.
-- `HandshakeReassembler` handles out-of-order delivery, duplicate retransmissions, and 6-second stale-slot eviction.
+- `HandshakeReassembler` binds slots to `(src_ip, src_port, msg_id)`, rejects undersized non-final chunks, caps per-IP (`2`) and global (`64`) slots, and evicts stale (6 s) or lowest-progress slots under load.
 - Each fragment fits comfortably inside standard 1500 B Ethernet MTUs, PPPoE/WireGuard links, and `knot`'s own blind relay tunnel (2048 B frame limit).
+
+## 1-RTT Session Protection
+
+Every decrypted 1-RTT QUIC packet passes through `PeerSession.feedPacketSafe`:
+
+- **64-bit sliding anti-replay window** drops replayed or far-behind packet numbers.
+- **Pre-transport frame validation** rejects invalid `ACK` packet numbers (`> u32::MAX`), caps streams (`128`) and out-of-order chunks (`256`), and rejects duplicate chunk offsets or receive-window overflows.
+- **Authenticated migration & PN exhaustion cutoff**: only strictly newer authenticated packet numbers may migrate `peer_address`, and sessions disconnect cleanly before 32-bit packet-number exhaustion (`2^30`).
 
 ## Unified Port Dispatch
 

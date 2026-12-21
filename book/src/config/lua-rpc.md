@@ -1,13 +1,14 @@
 # Cross-Process Lua Live RPC
 
-Any local sibling tool (`oslo`, `hexe`, `term`, `magi`, `desk`, or your own Lua scripts) can talk directly to a running `knot daemon` over its Unix domain socket without shelling out.
+Any local sibling tool (`oslo`, `hexe`, `term`, `magi`, `desk`, or your own Lua scripts) can talk directly to a running `knot n run` daemon over its Unix domain socket without shelling out.
 
 ## Socket Wire Protocol
 
-- **Socket path**: `$KNOT_SOCKET` → `$XDG_RUNTIME_DIR/knot/knot.sock` (userspace) or `/run/knot/knot.sock` (`--system`).
+- **Socket path**: `$KNOT_SOCKET` → `$XDG_RUNTIME_DIR/knot/knot.sock` (userspace, `0600`) or `/run/knot/knot.sock` (`--system`, `0660` for `knot` group access).
 - **Framing**: 4-byte big-endian unsigned length prefix followed by UTF-8 JSON (`{"call":"<verb>","arg":...}`).
 - **Reply**: 4-byte big-endian length prefix followed by JSON (`{"ok":true,"n":1,"result":[...]}` or `{"ok":false,"error":"..."}`).
-- **Authentication**: kernel `SO_PEERCRED` UID verification on every accepted local Unix connection.
+- **Authentication & privilege separation**: kernel `SO_PEERCRED` verification on every accepted local Unix connection. In `--system` mode, `knot` group members can query status/peers, ping, and open `0x10`/`0x20`/`0x40` streams, while mutating `admin.*` (`admin.invite`, `admin.revoke`, `admin.join`, `admin.dial`) and `vpn.*` (`vpn.up`, `vpn.down`, `vpn.exit`) RPCs are restricted to the daemon UID or `root`. `stream.open` rejects `0x00` (ctrl) and `0x50` (relay).
+- **CLI RPC helper**: scripts can also invoke `knot _rpc [--socket PATH] --stdin` (or `-`) to pass request JSON over stdin without exposing payloads in `argv`.
 
 ## Exporting the Built-in Lua Client Stub
 
@@ -49,9 +50,10 @@ end
 | `tools` | — | Registered QUIC pipe tools (`[{ name, transport, landlock }]`) |
 | `stream.open` | `{ peer, kind }` | Promotes the Unix connection into a raw bidirectional bridge directly onto a new QUIC stream (`0x10` ssh, `0x20` pipe, `0x40` proxy) |
 | `fleet.exec` | `{ peer, cmd, cd, timeout_ms }` | Executes a command via SSH-over-QUIC and returns `{ exit_code, stdout, stderr, endpoint, path }` |
+| `admin.invite` | `{ name, role, tags, allow, ttl_sec, peer_ttl_sec, addr }` | Mints and persists a signed PQ invite URI via the daemon (daemon UID / `root` only) |
 | `admin.punch` | `string` (peer) | Triggers ICE hole-punching and waits for session |
-| `admin.join` | `string` (`knot://...`) | Redeems PQ invite and joins mesh via daemon |
-| `admin.dial` | `string` (`host:port`) | Dials a known peer directly |
-| `admin.revoke` | `string` (peer/DID) | Issues dual-signed revocation, gossips, and disconnects peer |
-| `vpn.up` / `vpn.down` | — | Enables or pauses the `knot0` TUN dataplane |
-| `vpn.exit` | `string` (`peer` or `"off"`) | Sets or clears exit-node default routing |
+| `admin.join` | `string` (`knot://...`) | Redeems PQ invite and joins mesh via daemon (daemon UID / `root` only) |
+| `admin.dial` | `string` (`host:port`) | Dials a known peer directly (daemon UID / `root` only) |
+| `admin.revoke` | `string` (peer/DID) | Issues dual-signed revocation, gossips, and disconnects peer (daemon UID / `root` only) |
+| `vpn.up` / `vpn.down` | — | Enables or pauses the `knot0` TUN dataplane (daemon UID / `root` only) |
+| `vpn.exit` | `string` (`peer` or `"off"`) | Sets or clears exit-node default routing (daemon UID / `root` only) |

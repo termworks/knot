@@ -12,9 +12,9 @@ knot n run --userspace --relay --listen 0.0.0.0:7443
 
 A relay performs three jobs on the single UDP port `7443`:
 
-1. **STUN Responder (`libdice`, RFC 5389)**: tells peers behind NAT their public reflexive `IP:port` (`srflx`) and detects NAT behavior (`cone-nat` vs `symmetric-nat`).
-2. **ICE Candidate Signaling (Stream `0x50`)**: forwards signed peer candidate descriptions (`ice_offer` / `ice_answer`) so two NATed peers punch UDP holes simultaneously.
-3. **Blind E2E Relay Bridge (Stream `0x50`)**: when direct UDP punching cannot traverse a symmetric/CGNAT router, the relay splices raw encrypted UDP frames between the two peers. Because peers still perform a full **X-Wing + ML-DSA-65** handshake and **AES-256-GCM** QUIC encryption end-to-end inside the bridge, the relay sees only opaque ciphertext.
+1. **STUN Responder (`libdice`, RFC 5389)**: tells peers behind NAT their public reflexive `IP:port` (`srflx`) and detects NAT behavior (`cone-nat` vs `symmetric-nat`). Only `.relay` nodes answer unauthenticated public STUN probes.
+2. **ICE Candidate Signaling (Stream `0x50`)**: forwards peer candidate descriptions (`ice_offer` / `ice_answer`) so two NATed peers punch UDP holes simultaneously. Relay `lookup` responses strip ICE `pwd`, peers drop unsolicited `ice_answer` signals without a recent `ice_offer`, and every ICE connectivity check & response requires valid `MESSAGE-INTEGRITY` HMACs and source-address matching.
+3. **Blind E2E Relay Bridge (Stream `0x50`)**: when direct UDP punching cannot traverse a symmetric/CGNAT router, the relay splices raw encrypted UDP frames between the two peers (binding injected 1-RTT DCIDs to the tunnel's authenticated `peer_did`). Because peers still perform a full **X-Wing + ML-DSA-65** handshake and **AES-256-GCM** QUIC encryption end-to-end inside the bridge, the relay sees only opaque ciphertext.
 
 ## Direct Upgrade & Roaming Recovery
 
@@ -47,7 +47,7 @@ knot m ping
 Example output:
 
 ```text
-◆ knot ping [nova]  PQ QUIC latency probe
+◆ knot m ping [nova]  PQ QUIC latency probe
 ----------------------------------------------------------------
   ● seq=1    direct      6ms  82.170.120.92:7443
   ● seq=2    direct      7ms  82.170.120.92:7443
