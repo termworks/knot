@@ -11,6 +11,7 @@ When enabled (`--tun` or `--system`), `knot` creates a named Linux TUN interface
 - **Default CIDR:** `100.100.0.0/16` (configurable via `--cidr`, `knot.vpn.cidr`, or NixOS `services.knot.vpn.cidr`).
 - **Only mesh traffic enters `knot0`**: normal internet and LAN routes are untouched unless you explicitly opt into an exit node (`knot w vpn exit <peer>`).
 - **Zero DNS touching by default**: `knot` never modifies `/etc/resolv.conf` or `systemd-resolved` unless you explicitly pass `--dns` (or set `knot.vpn.dns.enable = true`).
+- **Least privilege & packet validation**: `CAP_NET_ADMIN` is dropped unconditionally right after TUN setup (even on failure). Inbound IPv4 datagrams enforce strict longest-prefix-match RPF against the authenticated peer's route, `IHL == 5` (no IP options), valid `total_len`, `TTL > 0`, bounce-loop dropping, and overlay CIDR / collision checks on peer `/32` routes.
 
 ### Starting with `knot0`
 
@@ -69,7 +70,7 @@ knot w tun up nova 5432:10.0.0.12:5432
 knot w tun up nova unix:/tmp/nova-hexe.sock:unix:/run/user/1000/hexe/daemon.sock
 
 # Local TCP port -> remote Unix domain socket
-knot w tun up nova 2375:unix:/var/run/docker.sock
+knot w tun up nova 8090:unix:/run/user/1000/app/api.sock
 
 # Local Unix domain socket -> remote TCP port
 knot w tun up nova unix:/tmp/nova-pg.sock:5432
@@ -97,6 +98,8 @@ In `~/.config/knot/init.lua`:
 knot.expose["api"]  = { port = 8080, allow = { "dev" } }
 knot.expose["hexe"] = { socket = "/run/user/1000/hexe/daemon.sock", allow = { "dev" } }
 ```
+
+> **SSRF & Socket Protections:** Remote TCP forwarding blocks unspecified (`0/8`), multicast/broadcast (`>=224`), and cloud metadata IPs (`169.254.0.0/16`, `100.100.100.200`). Remote Unix socket forwarding canonicalizes paths via deepest existing ancestor and blocks symlinks, `..` traversal, `knot.sock`, runtime dirs, `docker.sock`, `/run/containerd/`, `/run/systemd/`, `/run/dbus/`, `/run/user/*/bus|keyring|podman`, `/proc/`, `$SSH_AUTH_SOCK`, and abstract Unix sockets.
 
 ## Userspace SOCKS5 Proxy (`knot w proxy`)
 

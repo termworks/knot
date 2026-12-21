@@ -16,7 +16,7 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 
 | Command | Usage & Key Flags |
 |---|---|
-| `knot n run` | `knot n run [--userspace\|--system] [--ephemeral] [--join URI] [--tun] [--cidr CIDR] [--dns] [--dns-port PORT] [--relay] [--listen ADDR]` |
+| `knot n run` | `knot n run [--userspace\|--system] [--ephemeral] [--join URI\|-\|env] [--tun] [--cidr CIDR] [--dns] [--dns-port PORT] [--relay] [--listen ADDR]` |
 | `knot n status` | `knot n status [--json] [--system]` — Local `did:key`, `pq_pin`, overlay IPs, PQ suite & live daemon status (works online & offline) |
 | `knot n doctor` | `knot n doctor [--system]` — Full local health check (identity, PQ suite, roster, config, daemon, TUN) |
 | `knot n logs` | `knot n logs [-f\|--follow] [-n N] [--json]` — View or stream daemon activity ring buffer |
@@ -29,7 +29,7 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 | `knot m ls` | `knot m ls [peer] [-W\|--wide] [--all] [--json]` — Live table, wide table, or single-peer detail card |
 | `knot m top` | `knot m top [--all] [--system]` — Interactive live mesh TUI dashboard with RTT sparklines |
 | `knot m invite` | `knot m invite [--name N] [--for DUR] [--role R] [--tags CSV] [--allow CSV] [--ttl 15m] [--addr HOST:PORT] [-c\|--copy] [--qr] [--raw] [--json]` |
-| `knot m join` | `knot m join [knot://...] [--ephemeral] [--tun] [--cidr CIDR] [--dns] [--timeout MS]` (reads stdin/clipboard if URI omitted) |
+| `knot m join` | `knot m join [knot://...\|-] [--ephemeral] [--tun] [--cidr CIDR] [--dns] [--timeout MS]` (reads `KNOT_INVITE_URI`, stdin, or clipboard if URI omitted) |
 | `knot m revoke` | `knot m revoke <peer\|did> [-y\|--yes]` — Dual-signed permanent revocation & immediate disconnect |
 | `knot m ping` | `knot m ping [peer] [-c N] [--timeout MS]` — Probe all peers (no arg) or continuous NAT-aware PQ QUIC ping `<peer>` |
 | `knot m facts` | `knot m facts [peer...] [--tag TAG]` — Parallel hardware/OS/RAM/uptime inventory (no arg = all peers) |
@@ -51,12 +51,21 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 | `knot p ls` | `knot p ls` — List registered QUIC pipe tools, transports, and Landlock policies |
 | `knot p cp` | `knot p cp [-r] <local\|-> <peer:remote>` · `knot p cp [-r] <peer:remote> <local\|->` |
 | `knot p nc` | `knot p nc <peer> <port\|host:port\|unix:/path\|expose:name>` · `knot p nc -l [--bind ADDR] [--addr HOST:PORT] [--for 15m] [--qr] [-c]` · `knot p nc <knot-share://...>` |
-| `knot p share` | `knot p share serve <port\|host:port\|unix:/path\|--sh> [--for 1h] [--once] [--cd DIR] [--qr] [-c]` · `knot p share connect [uri] [bind] [--stdio]` |
+| `knot p share` | `knot p share serve <port\|host:port\|unix:/path\|--sh> [--for 1h] [--once] [--cd DIR] [--qr] [-c]` · `knot p share connect [uri\|-] [bind] [--stdio]` (reads `KNOT_SHARE_URI`, stdin, or clipboard if omitted) |
+
+## Internal Helpers
+
+| Command | Usage |
+|---|---|
+| `knot _rpc` | `knot _rpc [--socket PATH] [--stdin \| <json>]` — Send a framed JSON RPC request to the local daemon |
+| `knot _complete` | `knot _complete <groups\|subcommands\|peers\|peers-colon\|tools\|tunnels>` — Dynamic shell completion backend |
 
 ## Environment Variables
 
 | Variable | Effect |
 |---|---|
+| `KNOT_INVITE_URI` | Supply a signed `knot://...` invite URI without passing it in `argv` (`knot m join`, `knot n run --join env`) |
+| `KNOT_SHARE_URI` | Supply a signed `knot-share://...` capability URI without passing it in `argv` (`knot p share connect`) |
 | `KNOT_NODE_NAME` | Override default node name (defaults to short hostname) |
 | `KNOT_CONFIG` | Override path to `init.lua` |
 | `KNOT_CONFIG_DIR` | Override config directory (default `~/.config/knot` or `/etc/knot`) |

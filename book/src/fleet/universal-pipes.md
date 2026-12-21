@@ -49,6 +49,7 @@ local knot = require("knot")
 knot.tool.mytool = {
   transport = "fd",
   enabled = true,
+  allow_args = true,   -- false by default; must be true to accept remote `-- ARGS...`
   local_cmd = { "mytool" },
   remote_cmd = { "mytool" },
   sandbox = {
@@ -75,4 +76,8 @@ knot p open nova mytool -- --flag value
 echo '{"op":"ping"}' | knot p open nova mytool --stdio
 ```
 
-Before executing `remote_cmd` on the server side, `knot` applies a **Linux Landlock LSM** ruleset (`libvoid` / kernel syscalls) restricting filesystem access strictly to the tool's declared `sandbox.read` and `sandbox.read_write` paths.
+Before executing `remote_cmd` on the server side, `knot` isolates the child process with:
+
+- **Direct Linux Landlock LSM syscalls (ABI v1–v6)**: restricts filesystem access strictly to declared `sandbox.read` / `sandbox.read_write` paths plus individual `/dev/null`, `/dev/urandom`, `/dev/zero` rules (no `/dev/pts`), handles `TRUNCATE` & `IOCTL_DEV`, denies TCP bind/connect on ABI >= 4, scopes signals & abstract Unix sockets on ABI >= 6, and aborts (`exit 126`) fail-closed if ruleset enforcement fails.
+- **Process & environment isolation**: `clearenv` to a minimal allowlist, `close_range` FD sweep, `setpgid`, `PR_SET_PDEATHSIG(SIGKILL)`, `RLIMIT_CORE = 0`, `RLIMIT_FSIZE = 64 MiB`, unconditional `dropAllCaps`, and `PR_SET_NO_NEW_PRIVS`.
+- **Argument gating**: remote arguments passed after `--` are rejected (`ArgsNotAllowed`) unless `allow_args = true` is explicitly configured on the tool.

@@ -47,11 +47,11 @@ services.knot = {
 };
 ```
 
-`services.knot` runs under a dedicated unprivileged `knot:knot` system user with `UMask=0077`, `StateDirectoryMode=0700`, `RuntimeDirectoryMode=0750` (allowing `knot` group CLI/RPC access without `sudo`), empty `CapabilityBoundingSet=` on relays (and immediate ambient cap drop after TUN setup on VPN peers), `IPAddressDeny=link-local` on relays, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateDevices=true` (when VPN is disabled), `MemoryDenyWriteExecute=true`, `RestrictAddressFamilies`, `SystemCallFilter`, and `MemoryMax=256M`.
+`services.knot` validates `vpn.cidr`, `vpn.interface`, and `vpn.dns.domain` via NixOS assertions, runs under a dedicated unprivileged `knot:knot` system user with `UMask=0077`, `StateDirectoryMode=0700`, `RuntimeDirectoryMode=0750` (allowing `knot` group status/stream CLI access while restricting `admin.*` and `vpn.*` RPCs to the daemon UID or `root`), empty `CapabilityBoundingSet=` on relays (and unconditional capability drop after TUN setup on VPN peers), `IPAddressDeny=link-local multicast` on relays, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateDevices=true` (when VPN is disabled), `MemoryDenyWriteExecute=true`, `RestrictAddressFamilies`, `SystemCallFilter`, and `MemoryMax=256M`.
 
 ## 5. Auditing a Live Node
 
-Run `knot n doctor` (or `knot n doctor --system`) to verify key/socket/config ownership and permissions, Landlock availability, `auto_trust` status, ACL rules, `allow_args` / `landlock = false` tools, wildcard exposes, exit-node status, unpinned/expired peers, and active invites:
+Run `knot n doctor` (or `knot n doctor --system`) to verify key/socket/config ownership and permissions (audited before Lua config loads), Landlock availability, `auto_trust` status, ACL rules, `allow_args` / `landlock = false` tools, wildcard exposes, exit-node status, unpinned/expired peers, and active invites:
 
 ```sh
 knot n doctor --system

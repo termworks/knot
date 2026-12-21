@@ -46,10 +46,10 @@ services.knot = {
   };
 
   extraLuaConfig = ''
-    knot.acl("dev", {
+    knot.acl["dev"] = {
       match = { tag = "dev" },
-      allow = { "ssh", "cp", "vpn", "tunnel", "pipe:*" },
-    })
+      allow = { "ssh", "exec", "sftp", "vpn", "proxy", "pipe:*" },
+    }
   '';
 };
 ```
@@ -82,7 +82,7 @@ services.knot = {
 | `services.knot.openFirewall` | `bool` | `true` | Open `port` in `networking.firewall.allowedUDPPorts` |
 | `services.knot.relays` | `listOf str` | `[ ]` | Self-hosted relay endpoints (`host:port`) |
 | `services.knot.fallbackHttp3` | `bool` | `true` | Enable `libflux` HTTP/3 fallback |
-| `services.knot.vpn.enable` | `bool` | `true` | Enable `knot0` L3 TUN (grants `CAP_NET_ADMIN`) |
+| `services.knot.vpn.enable` | `bool` | `role != "relay"` | Enable `knot0` L3 TUN (grants `CAP_NET_ADMIN`; auto-disabled & asserted off on relays) |
 | `services.knot.vpn.interface` | `str` | `"knot0"` | TUN interface name |
 | `services.knot.vpn.cidr` | `str` | `"100.100.0.0/16"` | Split-tunnel IPv4 overlay CIDR |
 | `services.knot.vpn.dns.enable` | `bool` | `false` | Opt-in local `*.knot` MagicDNS (`systemd-resolved` hook) |
@@ -94,4 +94,8 @@ services.knot = {
 
 ## Systemd Security Hardening
 
-The generated `knot.service` unit runs with `NoNewPrivileges = true`, `PrivateTmp = true`, `StateDirectoryMode = "0700"`, and grants only `AmbientCapabilities = [ "CAP_NET_ADMIN" ]` when `vpn.enable = true`.
+The generated `knot.service` unit runs under a dedicated unprivileged `knot:knot` system user with defense-in-depth systemd sandboxing:
+
+- **Assertions**: validates `vpn.cidr`, `vpn.interface`, and `vpn.dns.domain` format and refuses `vpn`/`dns`/`exitNode` when `role = "relay"`.
+- **Capabilities & devices**: empty `CapabilityBoundingSet = [ "" ]` and `PrivateDevices = true` on relays; `AmbientCapabilities = [ "CAP_NET_ADMIN" ]` only when `vpn.enable = true` (dropped immediately inside `knot` after TUN setup), `DevicePolicy = "closed"`, and `DeviceAllow` scoped to `/dev/net/tun` (VPN) and `/dev/ptmx` / `char-pts` (non-relay peers).
+- **Filesystem & network isolation**: `UMask = "0077"`, `StateDirectoryMode = "0700"`, `RuntimeDirectoryMode = "0750"` (allowing `knot` group read/stream access while admin/VPN RPCs stay daemon-UID/`root`-only), `ProtectSystem = "strict"`, `ProtectHome = true`, `PrivateTmp = true`, `ProtectProc = "invisible"`, `MemoryDenyWriteExecute = true`, `IPAddressDeny = [ "link-local" "multicast" ]` on relays, `RestrictAddressFamilies`, `SystemCallFilter`, `LimitNOFILE = 4096`, `TasksMax = 128`, and `MemoryMax = "256M"`.

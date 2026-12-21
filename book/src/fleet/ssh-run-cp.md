@@ -48,7 +48,7 @@ knot --tag gpu -- nvidia-smi
 knot --serial -- df -h /
 ```
 
-Example `--compact` output:
+Example `--compact` output (remote output in `-1` and `knot m facts` is terminal-escape sanitized):
 
 ```text
   ✓ nova         Linux x86_64
@@ -99,3 +99,5 @@ knot p cp nova:/etc/os-release - | grep PRETTY_NAME
 ```
 
 Transfers larger than 64 KB automatically display a single-line ANSI block progress bar on stderr when stderr is a TTY, and clear the line cleanly upon completion.
+
+> **File Transfer Guardrails:** `knot p cp` caps single-file transfers at 32 MiB, masks file modes to `& 0o777` (no SUID/SGID), uses `O_NOFOLLOW` regular-file reads on downloads, rejects symlinks and `..` traversal in `-r` pulls, and blocks reads/writes targeting `knot`'s own state/config/data/runtime directories (`node.key`, `invites.json`, `roster.lock`, `init.lua`, `plugin/`, `knot.sock`) as well as `/proc`, `/sys`, and `/dev`.

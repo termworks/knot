@@ -22,9 +22,9 @@ knot p nc nova 5432
 # Explicit host:port on the remote peer
 knot p nc nova 10.0.0.5:80
 
-# Remote Unix domain socket (hexe, Docker, Postgres, custom IPC)
+# Remote Unix domain socket (hexe, Postgres, custom IPC)
 knot p nc nova unix:/run/user/1000/hexe/daemon.sock
-knot p nc nova /var/run/docker.sock
+knot p nc nova /run/user/1000/app/rpc.sock
 
 # Remote named service from knot.expose[...]
 knot p nc nova expose:api
@@ -87,15 +87,19 @@ knot p share serve --sh --cd /srv/demo --once --for 15m
 
 ### Connecting to a Share (Guest — `knot p share connect`)
 
-Omit the URI to auto-read a `knot-share://...` token from the clipboard:
+Pass the URI via `KNOT_SHARE_URI`, stdin (`-`), clipboard (when omitted), or directly as an argument:
 
 ```sh
+# Pass via env var or stdin (keeps secret URI out of process argv)
+KNOT_SHARE_URI='knot-share://...' knot p share connect
+printf '%s\n' 'knot-share://...' | knot p share connect -
+
 # TCP share: binds 127.0.0.1:<port_hint> (or specify custom local port/socket)
 knot p share connect 'knot-share://...'
 knot p share connect 'knot-share://...' 8080
 knot p share connect 'knot-share://...' unix:/tmp/remote-svc.sock
 
-# Unix socket share: binds /tmp/knot-share-<id>.sock by default (cleaned up on Ctrl+C)
+# Unix socket share: binds $XDG_RUNTIME_DIR/knot/share-<id>.sock by default (cleaned up on Ctrl+C)
 knot p share connect 'knot-share://...'
 
 # Connect raw stdin/stdout directly to any tcp/unix/nc share
