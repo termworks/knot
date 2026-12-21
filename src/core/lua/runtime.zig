@@ -325,7 +325,7 @@ fn getIntField(lua: *Lua, tbl_idx: i32, field: [:0]const u8, default: i64) i64 {
 fn readStringList(allocator: std.mem.Allocator, lua: *Lua, tbl_idx: i32, out: *std.ArrayList([]u8)) !void {
     if (lua.typeOf(tbl_idx) != .table) return;
     var i: i64 = 1;
-    while (true) : (i += 1) {
+    while (i <= 256) : (i += 1) {
         _ = lua.getIndexRaw(tbl_idx, i);
         defer lua.pop(1);
         if (lua.typeOf(-1) == .nil) break;
@@ -357,7 +357,7 @@ fn parseDurationSec(raw: []const u8) !u32 {
     const num_s = if (last >= '0' and last <= '9') s else s[0 .. s.len - 1];
     if (num_s.len == 0) return error.InvalidDuration;
     const val = std.fmt.parseInt(u64, num_s, 10) catch return error.InvalidDuration;
-    const total = val * mult;
+    const total = std.math.mul(u64, val, mult) catch return error.InvalidDuration;
     if (total == 0 or total > 86400) return error.InvalidDuration;
     return @intCast(total);
 }
@@ -367,6 +367,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     defer lua.setTop(base);
 
     _ = lua.getGlobal("knot");
+    if (lua.typeOf(-1) != .table) return error.InvalidConfig;
     const root_idx = lua.getTop();
 
     var host_buf: [256]u8 = undefined;
@@ -422,9 +423,31 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     _ = lua.getField(root_idx, "ssh");
     if (lua.typeOf(-1) == .table) {
         const sidx = lua.getTop();
-        const ttl_s = try getStrField(allocator, lua, sidx, "detach_ttl", "30m");
-        defer allocator.free(ttl_s);
-        ssh_detach_ttl_sec = try parseDurationSec(ttl_s);
+        lua.pushNil();
+        while (lua.next(sidx)) {
+            defer lua.pop(1);
+            if (lua.typeOf(-2) != .string) return error.InvalidConfigKey;
+            const k = lua.toString(-2) catch return error.InvalidConfigKey;
+            if (!std.mem.eql(u8, k, "detach_ttl")) return error.InvalidConfigKey;
+        }
+        _ = lua.getField(sidx, "detach_ttl");
+        defer lua.pop(1);
+        switch (lua.typeOf(-1)) {
+            .nil => {},
+            .string => {
+                const ttl_s = lua.toString(-1) catch return error.InvalidDuration;
+                ssh_detach_ttl_sec = try parseDurationSec(ttl_s);
+            },
+            .number => {
+                const n = lua.toInteger(-1) catch return error.InvalidDuration;
+                if (n < 0 or n > 86400) return error.InvalidDuration;
+                ssh_detach_ttl_sec = @intCast(n);
+            },
+            else => return error.InvalidConfigType,
+        }
+    } else if (lua.typeOf(-1) != .nil) {
+        lua.pop(1);
+        return error.InvalidConfigType;
     }
     lua.pop(1);
 
@@ -507,6 +530,10 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     lua.pop(1);
 
     var tools: std.ArrayList(cfg.ToolSpec) = .empty;
+    errdefer {
+        for (tools.items) |*t| t.deinit(allocator);
+        tools.deinit(allocator);
+    }
     _ = lua.getField(root_idx, "tool");
     if (lua.typeOf(-1) == .table) {
         const tidx = lua.getTop();
@@ -525,6 +552,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                     .enabled = getBoolField(lua, spec_idx, "enabled", true),
                     .allow_args = getBoolField(lua, spec_idx, "allow_args", false),
                 };
+                errdefer tool.deinit(allocator);
                 try readStringListField(allocator, lua, spec_idx, "local_cmd", &tool.local_cmd);
                 try readStringListField(allocator, lua, spec_idx, "remote_cmd", &tool.remote_cmd);
 
@@ -543,6 +571,10 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     lua.pop(1);
 
     var tunnels: std.ArrayList(cfg.TunnelSpec) = .empty;
+    errdefer {
+        for (tunnels.items) |*t| t.deinit(allocator);
+        tunnels.deinit(allocator);
+    }
     _ = lua.getField(root_idx, "tunnel");
     if (lua.typeOf(-1) == .table) {
         const tidx = lua.getTop();
@@ -554,18 +586,24 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                 const sidx = lua.getTop();
                 const kind_str = try getStrField(allocator, lua, sidx, "kind", "local");
                 defer allocator.free(kind_str);
-                try tunnels.append(allocator, .{
+                var ts = cfg.TunnelSpec{
                     .name = try allocator.dupe(u8, name),
                     .peer = try getStrField(allocator, lua, sidx, "peer", ""),
                     .kind = cfg.TunnelKind.parse(kind_str),
                     .spec = try getStrField(allocator, lua, sidx, "spec", ""),
-                });
+                };
+                errdefer ts.deinit(allocator);
+                try tunnels.append(allocator, ts);
             }
         }
     }
     lua.pop(1);
 
     var exposes: std.ArrayList(cfg.ExposeSpec) = .empty;
+    errdefer {
+        for (exposes.items) |*e| e.deinit(allocator);
+        exposes.deinit(allocator);
+    }
     _ = lua.getField(root_idx, "expose");
     if (lua.typeOf(-1) == .table) {
         const eidx = lua.getTop();
@@ -583,6 +621,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                     .local_socket = if (sock_s.len > 0) sock_s else null,
                 };
                 if (sock_s.len == 0) allocator.free(sock_s);
+                errdefer exp.deinit(allocator);
                 try readStringListField(allocator, lua, sidx, "allow", &exp.allow_tags);
                 try exposes.append(allocator, exp);
             }
@@ -601,40 +640,115 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         lua.pushNil();
         while (lua.next(hidx)) {
             defer lua.pop(1);
-            if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
-                const hname = lua.toString(-2) catch continue;
-                const sidx = lua.getTop();
-                var hp = cfg.HostPreset{ .name = try allocator.dupe(u8, hname) };
-                errdefer hp.deinit(allocator);
-                const cd_s = try getStrField(allocator, lua, sidx, "cd", "");
-                if (cd_s.len > 0) hp.cd = cd_s else allocator.free(cd_s);
-                const sh_s = try getStrField(allocator, lua, sidx, "shell", "");
-                if (sh_s.len > 0) hp.shell = sh_s else allocator.free(sh_s);
-                _ = lua.getField(sidx, "resume");
-                if (lua.typeOf(-1) == .boolean) hp.resume_enabled = lua.toBoolean(-1);
-                lua.pop(1);
-                try readStringListField(allocator, lua, sidx, "forward", &hp.forward);
-                try readStringListField(allocator, lua, sidx, "expose", &hp.expose);
-                _ = lua.getField(sidx, "env");
-                if (lua.typeOf(-1) == .table) {
-                    const eidx = lua.getTop();
-                    lua.pushNil();
-                    while (lua.next(eidx)) {
-                        defer lua.pop(1);
-                        if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .string) {
-                            const ek = lua.toString(-2) catch continue;
-                            const ev = lua.toString(-1) catch continue;
-                            const dk = try allocator.dupe(u8, ek);
-                            errdefer allocator.free(dk);
-                            const dv = try allocator.dupe(u8, ev);
-                            try hp.env.append(allocator, .{ .key = dk, .val = dv });
-                        }
-                    }
+            if (hosts.items.len >= 64) return error.TooManyHosts;
+            if (lua.typeOf(-2) != .string or lua.typeOf(-1) != .table) return error.InvalidConfigType;
+            const hname = lua.toString(-2) catch return error.InvalidConfigType;
+            const sidx = lua.getTop();
+            lua.pushNil();
+            while (lua.next(sidx)) {
+                defer lua.pop(1);
+                if (lua.typeOf(-2) != .string) return error.InvalidConfigKey;
+                const hk = lua.toString(-2) catch return error.InvalidConfigKey;
+                if (!std.mem.eql(u8, hk, "cd") and
+                    !std.mem.eql(u8, hk, "shell") and
+                    !std.mem.eql(u8, hk, "env") and
+                    !std.mem.eql(u8, hk, "resume") and
+                    !std.mem.eql(u8, hk, "forward") and
+                    !std.mem.eql(u8, hk, "expose"))
+                {
+                    return error.InvalidConfigKey;
                 }
-                lua.pop(1);
-                try hosts.append(allocator, hp);
             }
+            var hp = cfg.HostPreset{ .name = try allocator.dupe(u8, hname) };
+            errdefer hp.deinit(allocator);
+
+            _ = lua.getField(sidx, "cd");
+            if (lua.typeOf(-1) == .string) {
+                const s = lua.toString(-1) catch "";
+                if (s.len > 0) hp.cd = try allocator.dupe(u8, s);
+            } else if (lua.typeOf(-1) != .nil) {
+                lua.pop(1);
+                return error.InvalidConfigType;
+            }
+            lua.pop(1);
+
+            _ = lua.getField(sidx, "shell");
+            if (lua.typeOf(-1) == .string) {
+                const s = lua.toString(-1) catch "";
+                if (s.len > 0) hp.shell = try allocator.dupe(u8, s);
+            } else if (lua.typeOf(-1) != .nil) {
+                lua.pop(1);
+                return error.InvalidConfigType;
+            }
+            lua.pop(1);
+
+            _ = lua.getField(sidx, "resume");
+            if (lua.typeOf(-1) == .boolean) {
+                hp.resume_enabled = lua.toBoolean(-1);
+            } else if (lua.typeOf(-1) != .nil) {
+                lua.pop(1);
+                return error.InvalidConfigType;
+            }
+            lua.pop(1);
+
+            _ = lua.getField(sidx, "forward");
+            if (lua.typeOf(-1) == .table) {
+                try readStringList(allocator, lua, lua.getTop(), &hp.forward);
+                if (hp.forward.items.len > 16) {
+                    lua.pop(1);
+                    return error.TooManyForwards;
+                }
+            } else if (lua.typeOf(-1) != .nil) {
+                lua.pop(1);
+                return error.InvalidConfigType;
+            }
+            lua.pop(1);
+
+            _ = lua.getField(sidx, "expose");
+            if (lua.typeOf(-1) == .table) {
+                try readStringList(allocator, lua, lua.getTop(), &hp.expose);
+                if (hp.expose.items.len > 16) {
+                    lua.pop(1);
+                    return error.TooManyForwards;
+                }
+            } else if (lua.typeOf(-1) != .nil) {
+                lua.pop(1);
+                return error.InvalidConfigType;
+            }
+            lua.pop(1);
+
+            _ = lua.getField(sidx, "env");
+            if (lua.typeOf(-1) == .table) {
+                const eidx = lua.getTop();
+                lua.pushNil();
+                while (lua.next(eidx)) {
+                    defer lua.pop(1);
+                    if (hp.env.items.len >= 32) {
+                        lua.pop(1);
+                        return error.TooManyEnvVars;
+                    }
+                    if (lua.typeOf(-2) != .string or lua.typeOf(-1) != .string) {
+                        lua.pop(1);
+                        return error.InvalidConfigType;
+                    }
+                    const ek = lua.toString(-2) catch continue;
+                    const ev = lua.toString(-1) catch continue;
+                    const dk = try allocator.dupe(u8, ek);
+                    errdefer allocator.free(dk);
+                    const dv = try allocator.dupe(u8, ev);
+                    errdefer allocator.free(dv);
+                    try hp.env.append(allocator, .{ .key = dk, .val = dv });
+                }
+            } else if (lua.typeOf(-1) != .nil) {
+                lua.pop(1);
+                return error.InvalidConfigType;
+            }
+            lua.pop(1);
+            try hosts.append(allocator, hp);
         }
+    } else if (lua.typeOf(-1) != .nil) {
+        lua.pop(1);
+        return error.InvalidConfigType;
     }
     lua.pop(1);
 
@@ -772,5 +886,24 @@ test "lua runtime loads registration-style init.lua and hooks" {
     try std.testing.expectError(error.InvalidDuration, LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
         \\knot.ssh.detach_ttl = "bad"
+    ));
+    try std.testing.expectError(error.InvalidDuration, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.ssh.detach_ttl = "999999999999999999d"
+    ));
+    try std.testing.expectError(error.InvalidConfig, LuaRuntime.initFromSource(allocator,
+        \\_G.knot = nil
+    ));
+    try std.testing.expectError(error.InvalidConfigKey, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.ssh.typo = "10m"
+    ));
+    try std.testing.expectError(error.InvalidConfigKey, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.host.nova = { cwd = "/tmp" }
+    ));
+    try std.testing.expectError(error.InvalidConfigType, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.host.nova = { resume = "false" }
     ));
 }

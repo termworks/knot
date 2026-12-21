@@ -385,18 +385,49 @@ pub const PeerManager = struct {
                 if (changed) to_gossip = true;
             }
 
-            // Dispatch newly accepted peer streams (0x10..0x50).
+            // Dispatch newly accepted peer streams (0x10..0x50), queuing streams whose first byte is reordered.
+            const accept_now = compat.monoMs();
             while (sess.transport.acceptRemoteStream()) |sid| {
                 var kind_byte: [1]u8 = undefined;
-                const n = sess.transport.receiveFromStream(sid, &kind_byte) catch 0;
+                const n = sess.transport.receiveFromStream(sid, &kind_byte) catch {
+                    sess.transport.closeStream(sid) catch {};
+                    continue;
+                };
                 if (n == 1) {
                     if (wire.StreamKind.fromByte(kind_byte[0])) |kind| {
                         if (self.on_stream) |cb| cb(self.hook_ctx, sess, sid, kind);
                     } else {
                         sess.transport.closeStream(sid) catch {};
                     }
+                } else if (sess.pending_accept_streams.items.len < 32) {
+                    sess.pending_accept_streams.append(sess.allocator, .{ .sid = sid, .created_ms = accept_now }) catch {
+                        sess.transport.closeStream(sid) catch {};
+                    };
                 } else {
                     sess.transport.closeStream(sid) catch {};
+                }
+            }
+            var pi: usize = 0;
+            while (pi < sess.pending_accept_streams.items.len) {
+                const pa = sess.pending_accept_streams.items[pi];
+                var kind_byte: [1]u8 = undefined;
+                const n = sess.transport.receiveFromStream(pa.sid, &kind_byte) catch {
+                    sess.transport.closeStream(pa.sid) catch {};
+                    _ = sess.pending_accept_streams.orderedRemove(pi);
+                    continue;
+                };
+                if (n == 1) {
+                    _ = sess.pending_accept_streams.orderedRemove(pi);
+                    if (wire.StreamKind.fromByte(kind_byte[0])) |kind| {
+                        if (self.on_stream) |cb| cb(self.hook_ctx, sess, pa.sid, kind);
+                    } else {
+                        sess.transport.closeStream(pa.sid) catch {};
+                    }
+                } else if (accept_now - pa.created_ms > 2_000) {
+                    sess.transport.closeStream(pa.sid) catch {};
+                    _ = sess.pending_accept_streams.orderedRemove(pi);
+                } else {
+                    pi += 1;
                 }
             }
 

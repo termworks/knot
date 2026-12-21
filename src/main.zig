@@ -50,6 +50,13 @@ pub const vpn_dns = @import("vpn/dns.zig");
 pub const lua_rpc = @import("core/lua/rpc.zig");
 
 pub fn main(init: std.process.Init.Minimal) !void {
+    const ign_pipe = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &ign_pipe, null);
+
     var gpa = std.heap.DebugAllocator(.{}).init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();

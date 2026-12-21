@@ -682,6 +682,51 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
             error.ProxyRejected,
             forward.openReverseListenStream(allocator, &mgr_cli, sess, bad_unix, 2000),
         );
+
+        // Non-loopback TCP reverse_listen (0.0.0.0) must be rejected!
+        var bad_tcp = forward.Endpoint{ .tcp = .{ .host = try allocator.dupe(u8, "0.0.0.0"), .port = 0 } };
+        defer bad_tcp.deinit(allocator);
+        try std.testing.expectError(
+            error.ProxyRejected,
+            forward.openReverseListenStream(allocator, &mgr_cli, sess, bad_tcp, 2000),
+        );
+
+        // Remote Unix reverse_listen must NEVER delete an existing regular file!
+        const precious = "/tmp/knot-rev-precious-file.txt";
+        try compat.writeFileAtomic(allocator, precious, "keep-me", 0o600);
+        defer compat.deleteFile(precious);
+        var clobber_unix = forward.Endpoint{ .unix = try allocator.dupe(u8, precious) };
+        defer clobber_unix.deinit(allocator);
+        try std.testing.expectError(
+            error.ProxyRejected,
+            forward.openReverseListenStream(allocator, &mgr_cli, sess, clobber_unix, 2000),
+        );
+        const still_there = try compat.readFileAlloc(allocator, precious, 64);
+        defer allocator.free(still_there);
+        try std.testing.expectEqualStrings("keep-me", still_there);
+
+        // cp_stat_req on forbidden path returns uniform exists=false (no existence oracle).
+        const stat_sid = try sess.transport.openStream();
+        try sess.transport.sendOnStream(stat_sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+        try link.sendStreamFrame(&sess.transport, stat_sid, .cp_stat_req, "/var/lib/knot/node.key");
+        var stat_rx: std.ArrayList(u8) = .empty;
+        defer stat_rx.deinit(allocator);
+        var stmp_b: [256]u8 = undefined;
+        var got_stat = false;
+        const stl = compat.monoMs() + 2000;
+        while (compat.monoMs() < stl and !got_stat) {
+            try mgr_cli.tick(5);
+            const sn = sess.transport.receiveFromStream(stat_sid, &stmp_b) catch 0;
+            if (sn > 0) try stat_rx.appendSlice(allocator, stmp_b[0..sn]);
+            while (try link.tryPopStreamFrame(allocator, &stat_rx)) |fv| {
+                var sf = fv;
+                defer sf.deinit(allocator);
+                try std.testing.expectEqual(link.StreamMsgType.cp_stat_resp, sf.msg_type);
+                try std.testing.expectEqualStrings("{\"exists\":false,\"size\":0,\"mtime\":0}", sf.payload);
+                got_stat = true;
+            }
+        }
+        try std.testing.expect(got_stat);
     }
 
     // 3. 2 MiB binary file cp push & pull over QUIC stream 0x10.

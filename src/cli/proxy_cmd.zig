@@ -199,12 +199,14 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 try mgr.tick(10);
                 const cur = mgr.sessions.get(cid_key) orelse break;
                 var ctrl_closed = false;
-                while (true) {
+                var r_rounds: usize = 0;
+                while (r_rounds < 16) : (r_rounds += 1) {
                     const n = cur.transport.receiveFromStream(rev.sid, &rtmp) catch |err| {
                         if (err == error.StreamClosed) ctrl_closed = true;
                         break;
                     };
                     if (n == 0) break;
+                    if (ctrl_rx.items.len + n > 64 * 1024 + 4) return error.FrameTooLarge;
                     try ctrl_rx.appendSlice(allocator, rtmp[0..n]);
                 }
                 while (try wire.tryPopFrameFromBuffer(allocator, &ctrl_rx, 64 * 1024)) |ev_raw| {
@@ -584,6 +586,7 @@ pub fn runReverseDaemonLoop(
                 ctrl_dead = true;
                 break;
             }
+            if (rx_buf.items.len + rc > 64 * 1024 + 4) return error.FrameTooLarge;
             try rx_buf.appendSlice(allocator, tmp[0..rc]);
         }
         while (try wire.tryPopFrameFromBuffer(allocator, &rx_buf, 64 * 1024)) |ev_raw| {

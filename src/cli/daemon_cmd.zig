@@ -196,6 +196,7 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
                     b.pending_to_cfd.items.len = rem;
                 }
             } else if (e != .AGAIN and e != .INTR) {
+                sess.transport.closeStream(b.sid) catch {};
                 b.deinit(allocator);
                 _ = list.orderedRemove(i);
                 continue;
@@ -203,6 +204,7 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
         }
 
         if (b.quic_eof and b.pending_to_cfd.items.len == 0) {
+            if (!b.cfd_eof) sess.transport.closeStream(b.sid) catch {};
             b.deinit(allocator);
             _ = list.orderedRemove(i);
             continue;
@@ -302,6 +304,7 @@ fn tryHandleStreamOpenInner(
 
     const sess_key = findSessionKey(mgr, sess) orelse return error.SessionNotFound;
     const sid = try sess.transport.openStream();
+    errdefer sess.transport.closeStream(sid) catch {};
     try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(kind)});
 
     const ep_str = if (sess.transport.peer_address) |pa|

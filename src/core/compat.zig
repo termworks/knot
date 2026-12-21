@@ -278,21 +278,29 @@ pub const FileLock = struct {
 };
 
 pub fn killAndReap(pid: posix.pid_t) void {
-    if (pid <= 0) return;
+    if (pid <= 1) return;
     var status: i32 = 0;
     const rc0 = linux.waitpid(pid, &status, linux.W.NOHANG);
-    if (linux.errno(rc0) == .SUCCESS and rc0 == pid) return;
+    const e0 = linux.errno(rc0);
+    if (e0 == .CHILD or (e0 == .SUCCESS and rc0 == pid)) return;
     _ = linux.kill(-pid, posix.SIG.TERM);
     _ = linux.kill(pid, posix.SIG.TERM);
     var tries: usize = 0;
     while (tries < 5) : (tries += 1) {
         const rc = linux.waitpid(pid, &status, linux.W.NOHANG);
-        if (linux.errno(rc) == .SUCCESS and rc == pid) return;
+        const e = linux.errno(rc);
+        if (e == .CHILD or (e == .SUCCESS and rc == pid)) return;
         sleepMs(5);
     }
     _ = linux.kill(-pid, posix.SIG.KILL);
     _ = linux.kill(pid, posix.SIG.KILL);
-    _ = linux.waitpid(pid, &status, 0);
+    var reap_tries: usize = 0;
+    while (reap_tries < 20) : (reap_tries += 1) {
+        const rc = linux.waitpid(pid, &status, linux.W.NOHANG);
+        const e = linux.errno(rc);
+        if (e == .CHILD or (e == .SUCCESS and rc == pid)) return;
+        if (e != .INTR) sleepMs(2);
+    }
 }
 
 pub fn chmodStrict(path: []const u8, mode: u32) !void {
@@ -544,6 +552,15 @@ pub fn readFromClipboard(allocator: std.mem.Allocator) ?[]u8 {
         }
     }
     return null;
+}
+
+pub fn sanitizeTerminalSlice(allocator: std.mem.Allocator, raw: []const u8, max_len: usize) ![]u8 {
+    const n = @min(raw.len, max_len);
+    const out = try allocator.alloc(u8, n);
+    for (raw[0..n], 0..) |c, i| {
+        out[i] = if (c >= 0x20 and c < 0x7f) c else ' ';
+    }
+    return out;
 }
 
 pub fn makeRawTermios(orig: posix.termios) posix.termios {

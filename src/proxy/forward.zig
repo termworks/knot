@@ -232,7 +232,7 @@ const ProxyState = enum {
 };
 
 pub const PendingReverseConn = struct {
-    conn_id: [16]u8,
+    conn_id: [32]u8,
     fd: posix.socket_t,
     created_ms: i64,
 };
@@ -241,16 +241,24 @@ pub const ReverseListener = struct {
     allocator: std.mem.Allocator,
     listener_id: [32]u8,
     owner_did: []u8,
+    attached_stream: ?*ActiveProxyStream = null,
     listen_fd: posix.socket_t,
     unix_path: ?[]u8 = null,
     pending: std.ArrayList(PendingReverseConn) = .empty,
 
     pub fn deinit(self: *ReverseListener) void {
+        if (self.attached_stream) |as| {
+            as.reverse_listener = null;
+            as.state = .done;
+            self.attached_stream = null;
+        }
         for (self.pending.items) |p| compat.closeFd(p.fd);
         self.pending.deinit(self.allocator);
         if (self.listen_fd >= 0) compat.closeFd(self.listen_fd);
         if (self.unix_path) |up| {
-            compat.deleteFile(up);
+            if (compat.lstatPath(up)) |st| {
+                if (st.isSock() and st.uid == compat.getUid()) compat.deleteFile(up);
+            }
             self.allocator.free(up);
         }
         self.allocator.free(self.owner_did);
@@ -258,7 +266,7 @@ pub const ReverseListener = struct {
     }
 
     pub fn takePending(self: *ReverseListener, conn_id: []const u8) ?posix.socket_t {
-        if (conn_id.len != 16) return null;
+        if (conn_id.len != 32) return null;
         for (self.pending.items, 0..) |p, i| {
             if (std.mem.eql(u8, &p.conn_id, conn_id)) {
                 const fd = p.fd;
@@ -272,7 +280,7 @@ pub const ReverseListener = struct {
     pub fn expireStale(self: *ReverseListener, now_ms: i64) void {
         var i: usize = 0;
         while (i < self.pending.items.len) {
-            if (now_ms - self.pending.items[i].created_ms > 10_000) {
+            if (now_ms - self.pending.items[i].created_ms > 5_000) {
                 compat.closeFd(self.pending.items[i].fd);
                 _ = self.pending.orderedRemove(i);
             } else {
@@ -285,6 +293,8 @@ pub const ReverseListener = struct {
 pub const ReverseListenerPool = struct {
     pub const MAX_PER_PEER: usize = 8;
     pub const MAX_GLOBAL: usize = 32;
+    pub const MAX_PENDING_PER_LISTENER: usize = 8;
+    pub const MAX_GLOBAL_PENDING: usize = 64;
 
     allocator: std.mem.Allocator,
     listeners: std.ArrayList(*ReverseListener) = .empty,
@@ -296,6 +306,12 @@ pub const ReverseListenerPool = struct {
     pub fn deinit(self: *ReverseListenerPool) void {
         for (self.listeners.items) |rl| rl.deinit();
         self.listeners.deinit(self.allocator);
+    }
+
+    pub fn totalPending(self: *const ReverseListenerPool) usize {
+        var sum: usize = 0;
+        for (self.listeners.items) |rl| sum += rl.pending.items.len;
+        return sum;
     }
 
     fn randomHex(comptime len: usize) [len]u8 {
@@ -323,10 +339,10 @@ pub const ReverseListenerPool = struct {
         if (per_peer >= MAX_PER_PEER or self.listeners.items.len >= MAX_GLOBAL) {
             return error.TooManyListeners;
         }
+        try self.listeners.ensureUnusedCapacity(self.allocator, 1);
         const rl = try self.allocator.create(ReverseListener);
         errdefer self.allocator.destroy(rl);
         const did_dup = try self.allocator.dupe(u8, owner_did);
-        errdefer self.allocator.free(did_dup);
         rl.* = .{
             .allocator = self.allocator,
             .listener_id = randomHex(32),
@@ -334,7 +350,7 @@ pub const ReverseListenerPool = struct {
             .listen_fd = listen_fd,
             .unix_path = unix_path,
         };
-        try self.listeners.append(self.allocator, rl);
+        self.listeners.appendAssumeCapacity(rl);
         return rl;
     }
 
@@ -361,8 +377,15 @@ pub const ReverseListenerPool = struct {
     pub fn purgePeer(self: *ReverseListenerPool, owner_did: []const u8) void {
         var i: usize = 0;
         while (i < self.listeners.items.len) {
-            if (std.mem.eql(u8, self.listeners.items[i].owner_did, owner_did)) {
-                self.listeners.items[i].deinit();
+            const rl = self.listeners.items[i];
+            if (std.mem.eql(u8, rl.owner_did, owner_did)) {
+                if (rl.attached_stream) |as| {
+                    as.session.transport.closeStream(as.stream_id) catch {};
+                    as.reverse_listener = null;
+                    as.state = .done;
+                    rl.attached_stream = null;
+                }
+                rl.deinit();
                 _ = self.listeners.orderedRemove(i);
             } else {
                 i += 1;
@@ -496,7 +519,7 @@ pub const ActiveProxyStream = struct {
         }
 
         if (self.state == .reverse_control) {
-            if (self.quic_eof) {
+            if (self.quic_eof or mgr.roster.isRevokedDid(self.session.peer_did) or mgr.roster.isExpiredDid(self.session.peer_did)) {
                 self.state = .done;
                 return false;
             }
@@ -504,9 +527,19 @@ pub const ActiveProxyStream = struct {
                 rl.expireStale(now);
                 var accepts: usize = 0;
                 while (accepts < 8) : (accepts += 1) {
-                    if (rl.pending.items.len >= 16) break;
+                    if (rl.pending.items.len >= ReverseListenerPool.MAX_PENDING_PER_LISTENER) break;
+                    if (self.reverse_pool) |pool| {
+                        if (pool.totalPending() >= ReverseListenerPool.MAX_GLOBAL_PENDING) break;
+                    }
+                    if (self.session.streamWritableBytes(self.stream_id) < 128) break;
                     const cfd = acceptNonblock(rl.listen_fd) orelse break;
-                    const cid = ReverseListenerPool.randomHex(16);
+                    const cid = ReverseListenerPool.randomHex(32);
+                    var frame_buf: [128]u8 = undefined;
+                    const ev = std.fmt.bufPrint(frame_buf[4..], "{{\"event\":\"accept\",\"conn_id\":\"{s}\"}}", .{cid}) catch {
+                        compat.closeFd(cfd);
+                        break;
+                    };
+                    std.mem.writeInt(u32, frame_buf[0..4], @intCast(ev.len), .big);
                     rl.pending.append(rl.allocator, .{
                         .conn_id = cid,
                         .fd = cfd,
@@ -515,9 +548,7 @@ pub const ActiveProxyStream = struct {
                         compat.closeFd(cfd);
                         break;
                     };
-                    var ev_buf: [96]u8 = undefined;
-                    const ev = std.fmt.bufPrint(&ev_buf, "{{\"event\":\"accept\",\"conn_id\":\"{s}\"}}", .{cid}) catch continue;
-                    wire.writeFrameQuic(&self.session.transport, self.stream_id, ev) catch {
+                    self.session.sendOnStreamNonblock(self.stream_id, frame_buf[0 .. 4 + ev.len]) catch {
                         self.state = .done;
                         return false;
                     };
@@ -632,11 +663,20 @@ pub const ActiveProxyStream = struct {
             const bind_s = getStr(obj, "bind") orelse return error.MissingBind;
             var listen_fd: posix.socket_t = -1;
             var unix_path: ?[]u8 = null;
+            errdefer {
+                if (listen_fd >= 0) compat.closeFd(listen_fd);
+                if (unix_path) |up| {
+                    if (compat.lstatPath(up)) |st| {
+                        if (st.isSock() and st.uid == compat.getUid()) compat.deleteFile(up);
+                    }
+                    self.allocator.free(up);
+                }
+            }
             var bound_disp: []u8 = undefined;
             if (std.mem.eql(u8, proto, "unix")) {
                 const canon = try resolveSafeUnixTarget(self.allocator, stripUnixPrefix(bind_s));
                 defer self.allocator.free(canon);
-                const l = try bindUnixListener(self.allocator, canon);
+                const l = try bindUnixListenerRemote(self.allocator, canon);
                 listen_fd = l.fd;
                 unix_path = l.path;
                 bound_disp = try std.fmt.allocPrint(self.allocator, "unix:{s}", .{l.path});
@@ -650,23 +690,26 @@ pub const ActiveProxyStream = struct {
                 } else {
                     bind_port = try std.fmt.parseInt(u16, bind_s, 10);
                 }
-                const sin = try wire.parseIpv4Sockaddr(bind_host, bind_port);
-                if (isBlockedProxyIpv4(sin.addr) and !std.mem.eql(u8, bind_host, "0.0.0.0")) return error.AccessDenied;
-                const l = try bindTcpListener(bind_host, bind_port);
+                const ip = if (std.mem.eql(u8, bind_host, "localhost"))
+                    [4]u8{ 127, 0, 0, 1 }
+                else
+                    wire.parseIpv4Literal(bind_host) orelse return error.AccessDenied;
+                if (ip[0] != 127) return error.AccessDenied;
+                if (bind_port > 0 and bind_port < 1024 and peer.role != .admin) return error.AccessDenied;
+                var ip_buf: [20]u8 = undefined;
+                const lit_host = try std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] });
+                const l = try bindTcpListener(lit_host, bind_port);
                 listen_fd = l.fd;
-                bound_disp = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ bind_host, l.port });
+                bound_disp = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ lit_host, l.port });
             } else {
                 return error.InvalidProxyHeader;
             }
             defer self.allocator.free(bound_disp);
-            errdefer {
-                if (listen_fd >= 0) compat.closeFd(listen_fd);
-                if (unix_path) |up| {
-                    compat.deleteFile(up);
-                    self.allocator.free(up);
-                }
-            }
             const rl = try pool.add(self.session.peer_did, listen_fd, unix_path);
+            // Ownership of listen_fd and unix_path transferred to ReverseListenerPool.
+            listen_fd = -1;
+            unix_path = null;
+            rl.attached_stream = self;
             self.reverse_listener = rl;
             var resp: std.ArrayList(u8) = .empty;
             defer resp.deinit(self.allocator);
@@ -718,6 +761,17 @@ fn isSharedDir(p: []const u8) bool {
     return std.mem.eql(u8, p, "/tmp") or std.mem.eql(u8, p, "/var/tmp") or std.mem.eql(u8, p, "/run") or std.mem.eql(u8, p, "/");
 }
 
+var g_umask_lock = std.atomic.Value(bool).init(false);
+
+fn bindUnixLocked(fd: posix.socket_t, addr: *const posix.sockaddr.un) linux.E {
+    while (g_umask_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {}
+    defer g_umask_lock.store(false, .release);
+    const old_mask = compat.setUmask(0o077);
+    const rc = linux.bind(fd, @ptrCast(addr), @sizeOf(posix.sockaddr.un));
+    _ = compat.setUmask(old_mask);
+    return linux.errno(rc);
+}
+
 pub fn bindUnixListener(allocator: std.mem.Allocator, raw_path: []const u8) !struct { fd: posix.socket_t, path: []u8 } {
     const path = try compat.expandTilde(allocator, stripUnixPrefix(raw_path));
     errdefer allocator.free(path);
@@ -732,9 +786,9 @@ pub fn bindUnixListener(allocator: std.mem.Allocator, raw_path: []const u8) !str
         }
     }
     if (compat.lstatPath(path)) |existing| {
-        if (existing.isDir() or existing.isLink()) return error.InvalidPath;
+        if (!existing.isSock()) return error.InvalidPath;
+        compat.deleteFile(path);
     }
-    compat.deleteFile(path);
 
     const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
@@ -742,10 +796,36 @@ pub fn bindUnixListener(allocator: std.mem.Allocator, raw_path: []const u8) !str
     errdefer compat.closeFd(fd);
 
     var addr = try makeUnixAddr(path);
-    const old_mask = compat.setUmask(0o077);
-    const bind_rc = linux.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
-    _ = compat.setUmask(old_mask);
-    if (linux.errno(bind_rc) != .SUCCESS) return error.BindFailed;
+    if (bindUnixLocked(fd, &addr) != .SUCCESS) return error.BindFailed;
+    errdefer compat.deleteFile(path);
+    try compat.chmodStrict(path, 0o600);
+    if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) return error.ListenFailed;
+
+    return .{ .fd = fd, .path = path };
+}
+
+// Remote reverse_listen Unix bind: never creates directories and never deletes existing paths.
+fn bindUnixListenerRemote(allocator: std.mem.Allocator, canon_path: []const u8) !struct { fd: posix.socket_t, path: []u8 } {
+    const path = try allocator.dupe(u8, canon_path);
+    errdefer allocator.free(path);
+
+    const parent = std.fs.path.dirname(path) orelse return error.AccessDenied;
+    const pst = compat.lstatPath(parent) orelse return error.InvalidRuntimeDir;
+    if (!pst.isDir() or pst.isLink()) return error.InvalidRuntimeDir;
+    if (!isSharedDir(parent)) {
+        const my_uid = compat.getUid();
+        if (pst.uid != my_uid and my_uid != 0) return error.AccessDenied;
+    }
+    if (compat.lstatPath(path) != null) return error.PathExists;
+
+    const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    errdefer compat.closeFd(fd);
+
+    var addr = try makeUnixAddr(path);
+    if (bindUnixLocked(fd, &addr) != .SUCCESS) return error.BindFailed;
+    errdefer compat.deleteFile(path);
     try compat.chmodStrict(path, 0o600);
     if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) return error.ListenFailed;
 
@@ -825,13 +905,13 @@ fn resolveSafeUnixTarget(allocator: std.mem.Allocator, raw_path: []const u8) ![]
     if (raw_path.len == 0 or std.mem.indexOfScalar(u8, raw_path, 0) != null) return error.AccessDenied;
     const expanded = compat.expandTilde(allocator, raw_path) catch return error.AccessDenied;
     defer allocator.free(expanded);
-    if (isForbiddenUnixPath(expanded)) return error.AccessDenied;
+    if (isForbiddenUnixPath(expanded) or link.isProtectedKnotPath(allocator, expanded)) return error.AccessDenied;
     if (compat.lstatPath(expanded)) |lst| {
         if (lst.isLink()) return error.AccessDenied;
     }
     const canon = link.canonicalizePathWithAncestor(allocator, expanded) catch return error.AccessDenied;
     errdefer allocator.free(canon);
-    if (isForbiddenUnixPath(canon)) return error.AccessDenied;
+    if (isForbiddenUnixPath(canon) or link.isProtectedKnotPath(allocator, canon)) return error.AccessDenied;
     if (compat.lstatPath(canon)) |lst| {
         if (lst.isLink()) return error.AccessDenied;
     }
