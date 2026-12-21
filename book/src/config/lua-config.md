@@ -60,6 +60,17 @@ knot.expose.api = {
   allow = { "dev" },
 }
 
+-- Roaming SSH settings & per-host presets (defaults overridden by CLI flags)
+knot.ssh.detach_ttl = "30m"
+knot.host.nova = {
+  cd = "/srv/app",
+  shell = "oslo",
+  env = { EDITOR = "hx" },
+  resume = true,
+  forward = { "5432" },
+  expose = { "3000" },
+}
+
 -- Register a Landlock-sandboxed QUIC pipe tool
 knot.tool.mytool = {
   transport = "fd",

@@ -78,6 +78,13 @@ knot w tun up nova unix:/tmp/nova-pg.sock:5432
 # Forward to a named `knot.expose[...]` service
 knot w tun up nova 8080:expose:api
 
+# Reverse-forward (--reverse / -R): bind on nova and tunnel back to your local machine
+knot w tun up --reverse nova 8080:3000
+knot w tun up --reverse nova unix:/tmp/remote.sock:3000
+
+# Session-bound local & reverse forwards tied to an interactive shell
+knot nova --forward 5432 --expose 8080:3000
+
 # Named tunnels configured in ~/.config/knot/init.lua
 knot w tun ls
 knot w tun up postgres

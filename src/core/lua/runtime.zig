@@ -33,6 +33,10 @@ pub const KnotPrelude: [:0]const u8 =
     \\knot.tunnel = {}
     \\knot.expose = {}
     \\knot.tool = {}
+    \\knot.host = {}
+    \\knot.ssh = {
+    \\  detach_ttl = "30m",
+    \\}
     \\
     \\knot.on = { _peer_join = {}, _peer_connect = {}, _peer_up = {}, _peer_down = {} }
     \\local function add_hook(bucket, fn, name)
@@ -338,6 +342,26 @@ fn readStringListField(allocator: std.mem.Allocator, lua: *Lua, tbl_idx: i32, fi
     try readStringList(allocator, lua, lua.getTop(), out);
 }
 
+fn parseDurationSec(raw: []const u8) !u32 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return error.InvalidDuration;
+    const last = s[s.len - 1];
+    const mult: u64 = switch (last) {
+        's', 'S' => 1,
+        'm', 'M' => 60,
+        'h', 'H' => 3600,
+        'd', 'D' => 86400,
+        '0'...'9' => 1,
+        else => return error.InvalidDuration,
+    };
+    const num_s = if (last >= '0' and last <= '9') s else s[0 .. s.len - 1];
+    if (num_s.len == 0) return error.InvalidDuration;
+    const val = std.fmt.parseInt(u64, num_s, 10) catch return error.InvalidDuration;
+    const total = val * mult;
+    if (total == 0 or total > 86400) return error.InvalidDuration;
+    return @intCast(total);
+}
+
 fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     const base = lua.getTop();
     defer lua.setTop(base);
@@ -391,6 +415,16 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     _ = lua.getField(root_idx, "fallback");
     if (lua.typeOf(-1) == .table) {
         fallback_http3 = getBoolField(lua, lua.getTop(), "http3", true);
+    }
+    lua.pop(1);
+
+    var ssh_detach_ttl_sec: u32 = 1800;
+    _ = lua.getField(root_idx, "ssh");
+    if (lua.typeOf(-1) == .table) {
+        const sidx = lua.getTop();
+        const ttl_s = try getStrField(allocator, lua, sidx, "detach_ttl", "30m");
+        defer allocator.free(ttl_s);
+        ssh_detach_ttl_sec = try parseDurationSec(ttl_s);
     }
     lua.pop(1);
 
@@ -556,6 +590,54 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     }
     lua.pop(1);
 
+    var hosts: std.ArrayList(cfg.HostPreset) = .empty;
+    errdefer {
+        for (hosts.items) |*h| h.deinit(allocator);
+        hosts.deinit(allocator);
+    }
+    _ = lua.getField(root_idx, "host");
+    if (lua.typeOf(-1) == .table) {
+        const hidx = lua.getTop();
+        lua.pushNil();
+        while (lua.next(hidx)) {
+            defer lua.pop(1);
+            if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
+                const hname = lua.toString(-2) catch continue;
+                const sidx = lua.getTop();
+                var hp = cfg.HostPreset{ .name = try allocator.dupe(u8, hname) };
+                errdefer hp.deinit(allocator);
+                const cd_s = try getStrField(allocator, lua, sidx, "cd", "");
+                if (cd_s.len > 0) hp.cd = cd_s else allocator.free(cd_s);
+                const sh_s = try getStrField(allocator, lua, sidx, "shell", "");
+                if (sh_s.len > 0) hp.shell = sh_s else allocator.free(sh_s);
+                _ = lua.getField(sidx, "resume");
+                if (lua.typeOf(-1) == .boolean) hp.resume_enabled = lua.toBoolean(-1);
+                lua.pop(1);
+                try readStringListField(allocator, lua, sidx, "forward", &hp.forward);
+                try readStringListField(allocator, lua, sidx, "expose", &hp.expose);
+                _ = lua.getField(sidx, "env");
+                if (lua.typeOf(-1) == .table) {
+                    const eidx = lua.getTop();
+                    lua.pushNil();
+                    while (lua.next(eidx)) {
+                        defer lua.pop(1);
+                        if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .string) {
+                            const ek = lua.toString(-2) catch continue;
+                            const ev = lua.toString(-1) catch continue;
+                            const dk = try allocator.dupe(u8, ek);
+                            errdefer allocator.free(dk);
+                            const dv = try allocator.dupe(u8, ev);
+                            try hp.env.append(allocator, .{ .key = dk, .val = dv });
+                        }
+                    }
+                }
+                lua.pop(1);
+                try hosts.append(allocator, hp);
+            }
+        }
+    }
+    lua.pop(1);
+
     return .{
         .allocator = allocator,
         .node_name = node_name,
@@ -566,11 +648,13 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         .fallback_http3 = fallback_http3,
         .auto_trust = auto_trust,
         .timeout_ms = timeout_ms,
+        .ssh_detach_ttl_sec = ssh_detach_ttl_sec,
         .vpn = vpn,
         .acls = acls,
         .tools = tools,
         .tunnels = tunnels,
         .exposes = exposes,
+        .hosts = hosts,
     };
 }
 
@@ -660,5 +744,33 @@ test "lua runtime loads registration-style init.lua and hooks" {
     try std.testing.expectError(error.InvalidRole, LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
         \\knot.node.role = "admn"
+    ));
+
+    // Host presets and ssh detach_ttl parsing.
+    var rt_host = try LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.ssh.detach_ttl = "45m"
+        \\knot.host.nova = {
+        \\  cd = "/srv/app",
+        \\  shell = "oslo",
+        \\  env = { EDITOR = "hx", FOO = "bar" },
+        \\  resume = false,
+        \\  forward = { "5432", "8080:3000" },
+        \\  expose = { "3000" },
+        \\}
+    );
+    defer rt_host.deinit();
+    try std.testing.expectEqual(@as(u32, 2700), rt_host.config.ssh_detach_ttl_sec);
+    const hp = rt_host.config.findHost("nova").?;
+    try std.testing.expectEqualStrings("/srv/app", hp.cd.?);
+    try std.testing.expectEqualStrings("oslo", hp.shell.?);
+    try std.testing.expectEqual(false, hp.resume_enabled.?);
+    try std.testing.expectEqual(@as(usize, 2), hp.env.items.len);
+    try std.testing.expectEqual(@as(usize, 2), hp.forward.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hp.expose.items.len);
+
+    try std.testing.expectError(error.InvalidDuration, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.ssh.detach_ttl = "bad"
     ));
 }

@@ -275,17 +275,18 @@ pub const ALL_GROUPS = [_]GroupDoc{
             },
             .{
                 .name = "tun",
-                .summary = "List, open, or generate Lua expose rules for L4 TCP & Unix socket forwards",
-                .usage = "knot w tun <ls | up <name | peer spec> | expose <port|unix:path> --as NAME>",
+                .summary = "List, open (forward or --reverse), or generate Lua expose rules for L4 TCP & Unix forwards",
+                .usage = "knot w tun <ls | up [--reverse] <name | peer spec> | expose <port|unix:path> --as NAME>",
                 .options = &.{
                     .{ .flag = "ls", .desc = "List named tunnels configured in init.lua" },
                     .{ .flag = "up NAME", .desc = "Start a named tunnel from init.lua" },
                     .{ .flag = "up PEER SPEC", .desc = "Forward TCP or unix:/path.sock (5432, 8080:3000, unix:/a:unix:/b)" },
+                    .{ .flag = "--reverse, -R", .desc = "Reverse-forward: bind on PEER and tunnel back to local target" },
                     .{ .flag = "expose TARGET", .desc = "Print init.lua knot.expose[...] snippet (--as NAME --allow TAG)" },
                 },
                 .examples = &.{
                     .{ .cmd = "knot w tun up nova 5432", .note = "forward 127.0.0.1:5432 -> nova:5432" },
-                    .{ .cmd = "knot w tun up nova 2375:unix:/var/run/docker.sock", .note = "expose remote Unix socket on local TCP" },
+                    .{ .cmd = "knot w tun up --reverse nova 8080:3000", .note = "bind nova:8080 -> local :3000" },
                     .{ .cmd = "knot w tun up nova unix:/tmp/hexe.sock:unix:/run/user/1000/hexe/daemon.sock", .note = "Unix-to-Unix socket tunnel" },
                     .{ .cmd = "knot w tun expose unix:/run/app.sock --as app", .note = "generate Lua expose snippet" },
                 },
@@ -337,15 +338,16 @@ pub const ALL_GROUPS = [_]GroupDoc{
             },
             .{
                 .name = "cp",
-                .summary = "Copy files, recursive directories (-r), or stdin/stdout (-) over QUIC",
-                .usage = "knot p cp [-r] <local|-> <peer:remote>  |  knot p cp [-r] <peer:remote> <local|->",
+                .summary = "Stream multi-GB files, recursive directories (-r), or stdin/stdout (-) over QUIC",
+                .usage = "knot p cp [-r] [-u|--update] <local|-> <peer:remote>  |  knot p cp [-r] [-u] <peer:remote> <local|->",
                 .options = &.{
                     .{ .flag = "-r, --recursive", .desc = "Recursively copy directories with file counter" },
+                    .{ .flag = "-u, --update", .desc = "Skip unchanged files matching remote size and mtime" },
                     .{ .flag = "--timeout MS", .desc = "Transfer timeout in ms (default 30000)" },
                 },
                 .examples = &.{
-                    .{ .cmd = "knot p cp ./app.bin nova:/tmp/app.bin", .note = "push file with live progress bar" },
-                    .{ .cmd = "knot p cp -r ./dist nova:/srv/dist", .note = "push directory recursively" },
+                    .{ .cmd = "knot p cp ./app.bin nova:/tmp/app.bin", .note = "stream file with live progress bar + ETA" },
+                    .{ .cmd = "knot p cp -r --update ./dist nova:/srv/dist", .note = "incremental directory push" },
                     .{ .cmd = "cat dump.sql | knot p cp - nova:/tmp/dump.sql", .note = "stream stdin to remote file" },
                 },
             },
@@ -547,8 +549,10 @@ pub fn printOverview(allocator: std.mem.Allocator) void {
     compat.writeStdout("\n");
     ui.printRule(allocator, 72);
     compat.printStdout(allocator, "  {s}{s}Quick start:{s}\n", .{ st.bold(), st.teal(), st.reset() });
-    compat.printStdout(allocator, "    {s}knot nova{s}                      {s}# interactive PQ shell on nova{s}\n", .{ st.ok(), st.reset(), st.mute(), st.reset() });
-    compat.printStdout(allocator, "    {s}knot nova -- uname -sm{s}         {s}# run a command on nova{s}\n", .{ st.ok(), st.reset(), st.mute(), st.reset() });
+    compat.printStdout(allocator, "    {s}knot nova{s}                      {s}# roaming PQ shell (OSC & pixel passthrough){s}\n", .{ st.ok(), st.reset(), st.mute(), st.reset() });
+    compat.printStdout(allocator, "    {s}knot nova --resume{s}             {s}# reattach detached PTY with lossless replay{s}\n", .{ st.ok(), st.reset(), st.mute(), st.reset() });
+    compat.printStdout(allocator, "    {s}knot nova --forward 5432 --expose 3000{s} {s}# session-bound forwards{s}\n", .{ st.ok(), st.reset(), st.mute(), st.reset() });
+    compat.printStdout(allocator, "    {s}knot nova -- uname -sm{s}         {s}# live-streaming exec + stdin + signals{s}\n", .{ st.ok(), st.reset(), st.mute(), st.reset() });
     compat.printStdout(allocator, "    {s}knot -1 -- uname -sm{s}           {s}# run in parallel across all peers{s}\n", .{ st.ok(), st.reset(), st.mute(), st.reset() });
     compat.printStdout(allocator, "    {s}knot m top{s}                     {s}# interactive live mesh TUI{s}\n", .{ st.accent(), st.reset(), st.mute(), st.reset() });
     compat.printStdout(allocator, "    {s}knot p share serve 3000 --qr{s}   {s}# zero-roster single-target PQ share{s}\n\n", .{ st.pink(), st.reset(), st.mute(), st.reset() });

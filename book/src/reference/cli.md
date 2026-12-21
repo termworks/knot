@@ -8,8 +8,8 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 
 | Command | Usage & Key Flags |
 |---|---|
-| `knot <peer>` | `knot <peer> [--cd DIR]` — Interactive PQ PTY shell on `<peer>` |
-| `knot <peer> -- <cmd...>` | `knot <peer> [--cd DIR] [--tty] [--timeout MS] -- <cmd...>` — Execute command on `<peer>` (flags after `--` pass through untouched) |
+| `knot <peer>` | `knot <peer> [--cd DIR] [--shell SH] [--env K=V] [--resume [ID]] [--new] [--no-resume] [--grace DUR] [--forward SPEC] [--expose SPEC]` — Roaming PQ PTY shell with full OSC & pixel passthrough |
+| `knot <peer> -- <cmd...>` | `knot <peer> [--cd DIR] [--shell SH] [--env K=V] [--tty\|--no-tty] [--forward SPEC] [--expose SPEC] -- <cmd...>` — Live-streaming remote command with binary stdin & signal forwarding |
 | `knot -- <cmd...>` | `knot [-1\|--compact] [--serial] [--tag TAG] [--cd DIR] [--timeout MS] -- <cmd...>` — Execute in parallel across all trusted peers (or `--tag TAG`) |
 
 ## `n` — Node (Local Daemon, Status, Health, Logs & Config)
@@ -40,7 +40,7 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 | Command | Usage & Key Flags |
 |---|---|
 | `knot w vpn` | `knot w vpn <up \| down \| exit <peer \| off>> [--system]` — Control `knot0` L3 overlay & exit-node routing |
-| `knot w tun` | `knot w tun <ls \| up <name \| peer spec> \| expose <port\|unix:/path> --as NAME [--allow TAG]>` |
+| `knot w tun` | `knot w tun <ls \| up [--reverse\|-R] <name \| peer spec> \| expose <port\|unix:/path> --as NAME [--allow TAG]>` |
 | `knot w proxy` | `knot w proxy <peer> [port\|addr]` · `knot w proxy --via <peer> [--socks5 127.0.0.1:1080]` |
 
 ## `p` — Pipe (Pure Byte Pipes, File Copy, Raw Netcat & Zero-Roster Share)
@@ -49,7 +49,7 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 |---|---|
 | `knot p open` | `knot p open <peer> <tool> [--stdio] [--timeout MS] [-- ARGS...]` — Landlock-sandboxed QUIC byte pipe |
 | `knot p ls` | `knot p ls` — List registered QUIC pipe tools, transports, and Landlock policies |
-| `knot p cp` | `knot p cp [-r] <local\|-> <peer:remote>` · `knot p cp [-r] <peer:remote> <local\|->` |
+| `knot p cp` | `knot p cp [-r] [-u\|--update] <local\|-> <peer:remote>` · `knot p cp [-r] [-u\|--update] <peer:remote> <local\|->` (streaming up to 4 GiB) |
 | `knot p nc` | `knot p nc <peer> <port\|host:port\|unix:/path\|expose:name>` · `knot p nc -l [--bind ADDR] [--addr HOST:PORT] [--for 15m] [--qr] [-c]` · `knot p nc <knot-share://...>` |
 | `knot p share` | `knot p share serve <port\|host:port\|unix:/path\|--sh> [--for 1h] [--once] [--cd DIR] [--qr] [-c]` · `knot p share connect [uri\|-] [bind] [--stdio]` (reads `KNOT_SHARE_URI`, stdin, or clipboard if omitted) |
 

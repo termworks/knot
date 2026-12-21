@@ -122,6 +122,118 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         };
         defer mapping.deinit(allocator);
 
+        const is_reverse = parsed.hasFlag("reverse") or parsed.hasFlag("R");
+        const sock = try p.socketFile();
+        defer allocator.free(sock);
+        const use_daemon = blk: {
+            if (client.callDaemon(allocator, sock, "{\"call\":\"status\"}")) |r| {
+                allocator.free(r);
+                break :blk true;
+            } else |_| break :blk false;
+        };
+
+        installTunnelSignals();
+
+        if (is_reverse) {
+            const local_target_display = try mapping.remote.formatDisplay(allocator);
+            defer allocator.free(local_target_display);
+            const st = ui.Style.init();
+
+            if (use_daemon) {
+                var ctrl = try client.openDaemonStream(allocator, sock, peer_q, .proxy);
+                defer ctrl.deinit(allocator);
+                var rhandle = try forward.openReverseListenOverFd(allocator, ctrl.fd, mapping.local);
+                defer rhandle.deinit(allocator);
+
+                ui.printHeadingBadge(allocator, "knot tunnel", "QUIC reverse", .pink, "reverse forward active");
+                ui.printFactColored(allocator, "remote listen", .ok, rhandle.bound);
+                compat.printStdout(allocator, "  {s}route{s}          {s}{s}{s}:{s}{s}{s} {s}→{s} local {s}{s}{s}\n", .{
+                    st.mute(), st.reset(),           st.accent(), peer_q,    st.reset(),
+                    st.ok(),   rhandle.bound,        st.reset(),  st.warn(), st.reset(),
+                    st.info(), local_target_display, st.reset(),
+                });
+
+                try runReverseDaemonLoop(allocator, sock, peer_q, ctrl.fd, rhandle.listener_id, mapping.remote, &g_tunnel_stop);
+                return;
+            }
+
+            var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+            defer id.deinit();
+            const rp = try p.rosterLockFile();
+            defer allocator.free(rp);
+            var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
+            defer roster.deinit();
+            var invites = invite_mod.InviteStore.init(allocator);
+            defer invites.deinit();
+
+            const ep = resolveEndpoint(&roster, peer_q) orelse {
+                ui.printErr(allocator, "unknown peer: {s}", .{peer_q});
+                std.process.exit(1);
+            };
+            var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
+            defer mgr.deinit();
+            const sess = try mgr.dial(ep, null, 5000);
+            const cid_key = wire.cidKey(sess.local_cid);
+
+            var rev = try forward.openReverseListenStream(allocator, &mgr, sess, mapping.local, 5000);
+            defer rev.handle.deinit(allocator);
+
+            ui.printHeadingBadge(allocator, "knot tunnel", "QUIC reverse", .pink, "reverse forward active");
+            ui.printFactColored(allocator, "remote listen", .ok, rev.handle.bound);
+            compat.printStdout(allocator, "  {s}route{s}          {s}{s}{s}:{s}{s}{s} {s}→{s} local {s}{s}{s}\n", .{
+                st.mute(), st.reset(),           st.accent(), peer_q,    st.reset(),
+                st.ok(),   rev.handle.bound,     st.reset(),  st.warn(), st.reset(),
+                st.info(), local_target_display, st.reset(),
+            });
+
+            var active: std.ArrayList(forward.QuicBridge) = .empty;
+            defer {
+                for (active.items) |c| compat.closeFd(c.local_fd);
+                active.deinit(allocator);
+            }
+            var ctrl_rx: std.ArrayList(u8) = .empty;
+            defer ctrl_rx.deinit(allocator);
+            var rtmp: [4096]u8 = undefined;
+
+            while (!g_tunnel_stop.load(.acquire)) {
+                try mgr.tick(10);
+                const cur = mgr.sessions.get(cid_key) orelse break;
+                var ctrl_closed = false;
+                while (true) {
+                    const n = cur.transport.receiveFromStream(rev.sid, &rtmp) catch |err| {
+                        if (err == error.StreamClosed) ctrl_closed = true;
+                        break;
+                    };
+                    if (n == 0) break;
+                    try ctrl_rx.appendSlice(allocator, rtmp[0..n]);
+                }
+                while (try wire.tryPopFrameFromBuffer(allocator, &ctrl_rx, 64 * 1024)) |ev_raw| {
+                    defer allocator.free(ev_raw);
+                    if (forward.parseAcceptConnId(allocator, ev_raw)) |conn_id| {
+                        defer allocator.free(conn_id);
+                        if (active.items.len >= 64) continue;
+                        const live = mgr.sessions.get(cid_key) orelse break;
+                        const lfd = forward.connectLocalTarget(allocator, mapping.remote) catch continue;
+                        const csid = forward.claimReverseStream(allocator, &mgr, live, rev.handle.listener_id, conn_id, 5000) catch {
+                            compat.closeFd(lfd);
+                            continue;
+                        };
+                        try active.append(allocator, .{ .local_fd = lfd, .sid = csid });
+                    }
+                }
+                const live = mgr.sessions.get(cid_key) orelse break;
+                var i: usize = 0;
+                while (i < active.items.len) {
+                    if (!active.items[i].pumpOnce(live)) {
+                        compat.closeFd(active.items[i].local_fd);
+                        _ = active.orderedRemove(i);
+                    } else i += 1;
+                }
+                if (ctrl_closed) break;
+            }
+            return;
+        }
+
         var listen_fd: posix.socket_t = -1;
         var listen_display: []u8 = undefined;
         var unix_cleanup_path: ?[]u8 = null;
@@ -146,19 +258,9 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 allocator.free(up);
             }
         }
-        installTunnelSignals();
 
         const remote_display = try mapping.remote.formatDisplay(allocator);
         defer allocator.free(remote_display);
-
-        const sock = try p.socketFile();
-        defer allocator.free(sock);
-        const use_daemon = blk: {
-            if (client.callDaemon(allocator, sock, "{\"call\":\"status\"}")) |r| {
-                allocator.free(r);
-                break :blk true;
-            } else |_| break :blk false;
-        };
 
         const st = ui.Style.init();
         ui.printHeadingBadge(allocator, "knot tunnel", if (use_daemon) "QUIC daemon" else "QUIC L4", .warn, "forward active");
@@ -170,45 +272,7 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         });
 
         if (use_daemon) {
-            var active: std.ArrayList(forward.FdBridge) = .empty;
-            defer {
-                for (active.items) |c| {
-                    compat.closeFd(c.local_fd);
-                    compat.closeFd(c.stream_fd);
-                }
-                active.deinit(allocator);
-            }
-            while (!g_tunnel_stop.load(.acquire)) {
-                while (forward.acceptNonblock(listen_fd)) |cfd| {
-                    if (active.items.len >= 64) {
-                        compat.closeFd(cfd);
-                        continue;
-                    }
-                    var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
-                        compat.closeFd(cfd);
-                        continue;
-                    };
-                    forward.openProxyOverFd(allocator, ds.fd, mapping.remote.kind, mapping.remote.target) catch {
-                        ds.deinit(allocator);
-                        compat.closeFd(cfd);
-                        continue;
-                    };
-                    const sfd = ds.fd;
-                    allocator.free(ds.endpoint);
-                    try active.append(allocator, .{ .local_fd = cfd, .stream_fd = sfd });
-                }
-                var i: usize = 0;
-                while (i < active.items.len) {
-                    if (!active.items[i].pumpOnce()) {
-                        compat.closeFd(active.items[i].local_fd);
-                        compat.closeFd(active.items[i].stream_fd);
-                        _ = active.orderedRemove(i);
-                    } else {
-                        i += 1;
-                    }
-                }
-                compat.sleepMs(if (active.items.len > 0) 2 else 10);
-            }
+            try runForwardDaemonLoop(allocator, sock, peer_q, listen_fd, mapping.remote, &g_tunnel_stop);
             return;
         }
 
@@ -436,6 +500,124 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
         try mgr.tick(10);
         const cur = mgr.sessions.get(cid_key) orelse break;
         srv.tick(&mgr, cur);
+    }
+}
+
+pub fn runForwardDaemonLoop(
+    allocator: std.mem.Allocator,
+    sock: []const u8,
+    peer_q: []const u8,
+    listen_fd: posix.socket_t,
+    remote: forward.RemoteTarget,
+    stop: *const std.atomic.Value(bool),
+) !void {
+    var active: std.ArrayList(forward.FdBridge) = .empty;
+    defer {
+        for (active.items) |c| {
+            compat.closeFd(c.local_fd);
+            compat.closeFd(c.stream_fd);
+        }
+        active.deinit(allocator);
+    }
+    while (!stop.load(.acquire)) {
+        while (forward.acceptNonblock(listen_fd)) |cfd| {
+            if (active.items.len >= 64) {
+                compat.closeFd(cfd);
+                continue;
+            }
+            var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
+                compat.closeFd(cfd);
+                continue;
+            };
+            forward.openProxyOverFd(allocator, ds.fd, remote.kind, remote.target) catch {
+                ds.deinit(allocator);
+                compat.closeFd(cfd);
+                continue;
+            };
+            const sfd = ds.fd;
+            allocator.free(ds.endpoint);
+            try active.append(allocator, .{ .local_fd = cfd, .stream_fd = sfd });
+        }
+        var i: usize = 0;
+        while (i < active.items.len) {
+            if (!active.items[i].pumpOnce()) {
+                compat.closeFd(active.items[i].local_fd);
+                compat.closeFd(active.items[i].stream_fd);
+                _ = active.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+        compat.sleepMs(if (active.items.len > 0) 2 else 10);
+    }
+}
+
+pub fn runReverseDaemonLoop(
+    allocator: std.mem.Allocator,
+    sock: []const u8,
+    peer_q: []const u8,
+    ctrl_fd: posix.socket_t,
+    listener_id: []const u8,
+    local_target: forward.RemoteTarget,
+    stop: *const std.atomic.Value(bool),
+) !void {
+    var active: std.ArrayList(forward.FdBridge) = .empty;
+    defer {
+        for (active.items) |c| {
+            compat.closeFd(c.local_fd);
+            compat.closeFd(c.stream_fd);
+        }
+        active.deinit(allocator);
+    }
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var tmp: [4096]u8 = undefined;
+
+    while (!stop.load(.acquire)) {
+        var ctrl_dead = false;
+        var rounds: usize = 0;
+        while (rounds < 8) : (rounds += 1) {
+            const rc = linux.read(ctrl_fd, &tmp, tmp.len);
+            const e = linux.errno(rc);
+            if (e == .AGAIN or e == .INTR) break;
+            if (e != .SUCCESS or rc == 0) {
+                ctrl_dead = true;
+                break;
+            }
+            try rx_buf.appendSlice(allocator, tmp[0..rc]);
+        }
+        while (try wire.tryPopFrameFromBuffer(allocator, &rx_buf, 64 * 1024)) |ev_raw| {
+            defer allocator.free(ev_raw);
+            if (forward.parseAcceptConnId(allocator, ev_raw)) |conn_id| {
+                defer allocator.free(conn_id);
+                if (active.items.len >= 64) continue;
+                const lfd = forward.connectLocalTarget(allocator, local_target) catch continue;
+                var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
+                    compat.closeFd(lfd);
+                    continue;
+                };
+                forward.claimReverseOverFd(allocator, ds.fd, listener_id, conn_id) catch {
+                    ds.deinit(allocator);
+                    compat.closeFd(lfd);
+                    continue;
+                };
+                const sfd = ds.fd;
+                allocator.free(ds.endpoint);
+                try active.append(allocator, .{ .local_fd = lfd, .stream_fd = sfd });
+            }
+        }
+        var i: usize = 0;
+        while (i < active.items.len) {
+            if (!active.items[i].pumpOnce()) {
+                compat.closeFd(active.items[i].local_fd);
+                compat.closeFd(active.items[i].stream_fd);
+                _ = active.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if (ctrl_dead) break;
+        compat.sleepMs(if (active.items.len > 0) 2 else 10);
     }
 }
 

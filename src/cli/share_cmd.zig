@@ -543,13 +543,7 @@ fn runShareGuest(
         const is_tty = posix.tcgetattr(posix.STDIN_FILENO) catch null;
         if (is_tty) |t| {
             orig_termios = t;
-            var raw = t;
-            raw.lflag.ICANON = false;
-            raw.lflag.ECHO = false;
-            raw.lflag.ISIG = false;
-            raw.iflag.ICRNL = false;
-            raw.iflag.IXON = false;
-            posix.tcsetattr(posix.STDIN_FILENO, .NOW, raw) catch {};
+            posix.tcsetattr(posix.STDIN_FILENO, .NOW, compat.makeRawTermios(t)) catch {};
         }
         defer if (is_tty != null) {
             posix.tcsetattr(posix.STDIN_FILENO, .NOW, orig_termios) catch {};

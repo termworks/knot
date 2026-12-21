@@ -546,6 +546,31 @@ pub fn readFromClipboard(allocator: std.mem.Allocator) ?[]u8 {
     return null;
 }
 
+pub fn makeRawTermios(orig: posix.termios) posix.termios {
+    var raw = orig;
+    raw.iflag.IGNBRK = false;
+    raw.iflag.BRKINT = false;
+    raw.iflag.PARMRK = false;
+    raw.iflag.ISTRIP = false;
+    raw.iflag.INLCR = false;
+    raw.iflag.IGNCR = false;
+    raw.iflag.ICRNL = false;
+    raw.iflag.IXON = false;
+    raw.iflag.IXOFF = false;
+    raw.iflag.INPCK = false;
+    raw.oflag.OPOST = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ECHONL = false;
+    raw.lflag.ICANON = false;
+    raw.lflag.ISIG = false;
+    raw.lflag.IEXTEN = false;
+    raw.cflag.PARENB = false;
+    raw.cflag.CSIZE = .CS8;
+    raw.cc[@backingInt(posix.V.MIN)] = 1;
+    raw.cc[@backingInt(posix.V.TIME)] = 0;
+    return raw;
+}
+
 pub fn writeStdout(data: []const u8) void {
     writeAllFd(posix.STDOUT_FILENO, data) catch {};
 }
@@ -576,4 +601,36 @@ test "compat atomic write and read round-trip" {
     const got = try readFileAlloc(allocator, path, 1024);
     defer allocator.free(got);
     try std.testing.expectEqualStrings("hello-knot\n", got);
+}
+
+test "makeRawTermios clears OPOST, IEXTEN, ISTRIP, ICRNL, ECHO, ICANON, ISIG" {
+    var orig: posix.termios = std.mem.zeroes(posix.termios);
+    orig.oflag.OPOST = true;
+    orig.lflag.IEXTEN = true;
+    orig.lflag.ICANON = true;
+    orig.lflag.ECHO = true;
+    orig.lflag.ISIG = true;
+    orig.iflag.ISTRIP = true;
+    orig.iflag.ICRNL = true;
+    orig.iflag.IXON = true;
+    orig.cflag.PARENB = true;
+
+    const raw = makeRawTermios(orig);
+    try std.testing.expect(!raw.oflag.OPOST);
+    try std.testing.expect(!raw.lflag.IEXTEN);
+    try std.testing.expect(!raw.lflag.ICANON);
+    try std.testing.expect(!raw.lflag.ECHO);
+    try std.testing.expect(!raw.lflag.ECHONL);
+    try std.testing.expect(!raw.lflag.ISIG);
+    try std.testing.expect(!raw.iflag.ISTRIP);
+    try std.testing.expect(!raw.iflag.ICRNL);
+    try std.testing.expect(!raw.iflag.INLCR);
+    try std.testing.expect(!raw.iflag.IGNCR);
+    try std.testing.expect(!raw.iflag.IXON);
+    try std.testing.expect(!raw.iflag.IXOFF);
+    try std.testing.expect(!raw.iflag.BRKINT);
+    try std.testing.expect(!raw.cflag.PARENB);
+    try std.testing.expectEqual(posix.CSIZE.CS8, raw.cflag.CSIZE);
+    try std.testing.expectEqual(@as(u8, 1), raw.cc[@backingInt(posix.V.MIN)]);
+    try std.testing.expectEqual(@as(u8, 0), raw.cc[@backingInt(posix.V.TIME)]);
 }
