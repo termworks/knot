@@ -241,7 +241,7 @@ fn ensurePeerSession(
             }
         } else |_| {}
     }
-    if (std.mem.indexOfScalar(u8, peer_q, ':') != null) {
+    if (!std.mem.startsWith(u8, peer_q, "did:") and std.mem.indexOfScalar(u8, peer_q, ':') != null) {
         return try mgr.dial(peer_q, null, 3000);
     }
     return error.PeerOffline;

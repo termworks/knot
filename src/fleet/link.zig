@@ -408,6 +408,7 @@ pub const PtyExt = struct {
     last_rx_seq: u64 = 0,
     resumable: bool = true,
     grace_sec: u32 = 0,
+    peer_label: []const u8 = "",
 };
 
 pub const DecodedPtyExt = struct {
@@ -1423,14 +1424,22 @@ pub const ActiveSshStream = struct {
         return self.mode != .done;
     }
 
-    fn sendSessionInfo(self: *ActiveSshStream, ps: *const DetachedPty, seq: u64, resumed: bool) !void {
-        var buf: [160]u8 = undefined;
-        const msg = try std.fmt.bufPrint(&buf, "{{\"id\":\"{s}\",\"seq\":{d},\"resumed\":{s}}}", .{
-            ps.id_hex,
+    fn sendSessionInfo(self: *ActiveSshStream, mgr: *peer_mgr.PeerManager, id_hex: []const u8, seq: u64, resumed: bool) !void {
+        var msg: std.ArrayList(u8) = .empty;
+        defer msg.deinit(self.allocator);
+        try msg.appendSlice(self.allocator, "{\"id\":");
+        try wire.jsonEscapeAppend(self.allocator, &msg, id_hex);
+        var sbuf: [64]u8 = undefined;
+        const tail = try std.fmt.bufPrint(&sbuf, ",\"seq\":{d},\"resumed\":{s},\"did\":", .{
             seq,
             if (resumed) "true" else "false",
         });
-        try sendStreamFrame(&self.session.transport, self.stream_id, .session_info, msg);
+        try msg.appendSlice(self.allocator, tail);
+        try wire.jsonEscapeAppend(self.allocator, &msg, mgr.identity.did);
+        try msg.appendSlice(self.allocator, ",\"home\":");
+        try wire.jsonEscapeAppend(self.allocator, &msg, compat.getHome());
+        try msg.append(self.allocator, '}');
+        try sendStreamFrame(&self.session.transport, self.stream_id, .session_info, msg.items);
     }
 
     fn handleFrame(self: *ActiveSshStream, mgr: *peer_mgr.PeerManager, frame: StreamFrame) !void {
@@ -1483,7 +1492,7 @@ pub const ActiveSshStream = struct {
                             const start_seq = @min(@max(dec.ext.last_rx_seq, ps.ring.baseSeq()), ps.ring.head_seq);
                             self.sent_seq = start_seq;
                             setPtyWindowSize(ps.pty.master_fd, sz);
-                            try self.sendSessionInfo(ps, start_seq, true);
+                            try self.sendSessionInfo(mgr, &ps.id_hex, start_seq, true);
                             self.mode = .pty_running;
                             return;
                         }
@@ -1532,8 +1541,7 @@ pub const ActiveSshStream = struct {
                 },
                 .cp_stat_req => {
                     if (!peer.allowsCapability(mgr.config, "sftp")) return error.AccessDenied;
-                    // Return uniform exists=false for forbidden, symlink, or missing paths to avoid an existence oracle.
-                    var buf: [160]u8 = undefined;
+                    var buf: [192]u8 = undefined;
                     const msg: []const u8 = if (isForbiddenSftpPath(self.allocator, frame.payload))
                         "{\"exists\":false,\"size\":0,\"mtime\":0}"
                     else blk: {
@@ -1541,7 +1549,10 @@ pub const ActiveSshStream = struct {
                         defer self.allocator.free(exp);
                         if (compat.lstatPath(exp)) |st| {
                             if (st.isReg()) {
-                                break :blk try std.fmt.bufPrint(&buf, "{{\"exists\":true,\"size\":{d},\"mtime\":{d}}}", .{ st.size, st.mtime_sec });
+                                break :blk try std.fmt.bufPrint(&buf, "{{\"exists\":true,\"kind\":\"file\",\"size\":{d},\"mtime\":{d}}}", .{ st.size, st.mtime_sec });
+                            }
+                            if (st.isDir()) {
+                                break :blk try std.fmt.bufPrint(&buf, "{{\"exists\":true,\"kind\":\"dir\",\"size\":0,\"mtime\":{d}}}", .{st.mtime_sec});
                             }
                         }
                         break :blk "{\"exists\":false,\"size\":0,\"mtime\":0}";
@@ -1672,7 +1683,7 @@ pub const ActiveSshStream = struct {
             self.pty_session = ps;
             self.resumable = true;
             self.sent_seq = 0;
-            self.sendSessionInfo(ps, 0, false) catch |err| {
+            self.sendSessionInfo(mgr, &ps.id_hex, 0, false) catch |err| {
                 self.resumable = false;
                 ps.attached_stream = null;
                 pool.removeAndDestroy(ps);
@@ -1685,6 +1696,9 @@ pub const ActiveSshStream = struct {
         self.child_pid = spawned.pid;
         self.pty = spawned.pty;
         self.resumable = false;
+        if (ext.has_ext) {
+            self.sendSessionInfo(mgr, "", 0, false) catch {};
+        }
         self.mode = .pty_running;
     }
 
@@ -2339,6 +2353,15 @@ pub fn clientPtyCommandExt(
     var tmp: [16384]u8 = undefined;
     var in_tmp: [16384]u8 = undefined;
     var stdin_eof = false;
+    var emitted_knot_osc = false;
+    const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
+    const allow_knot_osc = interactive_stdio and stdout_tty and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
+    defer if (emitted_knot_osc) {
+        if (formatKnotSessionOsc(allocator, false, "", "", "")) |seq| {
+            defer allocator.free(seq);
+            compat.writeStdout(seq);
+        } else |_| {}
+    };
 
     while (interactive_stdio or compat.monoMs() < deadline) {
         try mgr.tick(10);
@@ -2388,6 +2411,11 @@ pub fn clientPtyCommandExt(
                     } else {
                         if (out_buf.items.len + frame.payload.len > MAX_CLIENT_CAPTURE_BYTES) return error.FrameTooLarge;
                         try out_buf.appendSlice(allocator, frame.payload);
+                    }
+                },
+                .session_info => {
+                    if (allow_knot_osc) {
+                        if (emitKnotSessionFromJson(allocator, frame.payload, ext.peer_label)) emitted_knot_osc = true;
                     }
                 },
                 .err => return error.RemotePtyFailed,
@@ -2495,6 +2523,15 @@ pub fn clientPtyOverFdExt(
     var session_id: [32]u8 = @splat(0);
     var has_session_id = false;
     var rx_seq: u64 = 0;
+    var emitted_knot_osc = false;
+    const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
+    const allow_knot_osc = stdout_tty and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
+    defer if (emitted_knot_osc) {
+        if (formatKnotSessionOsc(allocator, false, "", "", "")) |seq| {
+            defer allocator.free(seq);
+            compat.writeStdout(seq);
+        } else |_| {}
+    };
 
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
@@ -2703,6 +2740,17 @@ pub fn clientPtyOverFdExt(
                                 if (parsed.value.object.get("seq")) |sv| {
                                     if (sv == .integer and sv.integer >= 0) rx_seq = @intCast(sv.integer);
                                 }
+                                if (allow_knot_osc) {
+                                    const did_s = if (parsed.value.object.get("did")) |v| (if (v == .string) v.string else "") else "";
+                                    const home_s = if (parsed.value.object.get("home")) |v| (if (v == .string) v.string else "") else "";
+                                    if (did_s.len > 0) {
+                                        if (formatKnotSessionOsc(allocator, true, opts.peer_label, did_s, home_s)) |osc_seq| {
+                                            defer allocator.free(osc_seq);
+                                            compat.writeStdout(osc_seq);
+                                            emitted_knot_osc = true;
+                                        } else |_| {}
+                                    }
+                                }
                             }
                         } else |_| {}
                     },
@@ -2757,8 +2805,70 @@ fn enterReconnectState(
     }
 }
 
+pub fn termExtOscHas(spec: []const u8, code: []const u8) bool {
+    if (spec.len == 0 or code.len == 0) return false;
+    var it = std.mem.splitScalar(u8, spec, ',');
+    while (it.next()) |raw_entry| {
+        const entry = std.mem.trim(u8, raw_entry, " \t");
+        const colon = std.mem.indexOfScalar(u8, entry, ':') orelse continue;
+        const k = entry[0..colon];
+        const v = entry[colon + 1 ..];
+        if (std.mem.eql(u8, k, code) and v.len > 0) return true;
+    }
+    return false;
+}
+
+fn appendSanitizedOscJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), raw: []const u8, max_len: usize) !void {
+    const clean = try compat.sanitizeTerminalSlice(allocator, raw, max_len);
+    defer allocator.free(clean);
+    try wire.jsonEscapeAppend(allocator, out, clean);
+}
+
+pub fn formatKnotSessionOsc(
+    allocator: std.mem.Allocator,
+    active: bool,
+    peer: []const u8,
+    did: []const u8,
+    home: []const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (!active) {
+        try out.appendSlice(allocator, "\x1b]44401;event;remote.session;{\"active\":false}\x1b\\");
+        return out.toOwnedSlice(allocator);
+    }
+    try out.appendSlice(allocator, "\x1b]44401;event;remote.session;{\"active\":true,\"scheme\":\"knot\",\"host\":");
+    try appendSanitizedOscJsonString(allocator, &out, did, 256);
+    try out.appendSlice(allocator, ",\"label\":");
+    try appendSanitizedOscJsonString(allocator, &out, peer, 128);
+    try out.appendSlice(allocator, ",\"did\":");
+    try appendSanitizedOscJsonString(allocator, &out, did, 256);
+    try out.appendSlice(allocator, ",\"peer\":");
+    try appendSanitizedOscJsonString(allocator, &out, peer, 128);
+    try out.appendSlice(allocator, ",\"home\":");
+    try appendSanitizedOscJsonString(allocator, &out, home, 512);
+    try out.appendSlice(allocator, "}\x1b\\");
+    return out.toOwnedSlice(allocator);
+}
+
+fn emitKnotSessionFromJson(allocator: std.mem.Allocator, payload: []const u8, peer_label: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const did_s = if (parsed.value.object.get("did")) |v| (if (v == .string) v.string else "") else "";
+    const home_s = if (parsed.value.object.get("home")) |v| (if (v == .string) v.string else "") else "";
+    if (did_s.len == 0) return false;
+    const seq = formatKnotSessionOsc(allocator, true, peer_label, did_s, home_s) catch return false;
+    defer allocator.free(seq);
+    compat.writeStdout(seq);
+    return true;
+}
+
+pub const CpStatKind = enum { none, file, dir };
+
 pub const CpStatResult = struct {
     exists: bool = false,
+    kind: CpStatKind = .none,
     size: u64 = 0,
     mtime: i64 = 0,
 };
@@ -2789,6 +2899,14 @@ pub fn clientCpStatOverFd(allocator: std.mem.Allocator, stream_fd: posix.socket_
                     if (parsed.value.object.get("exists")) |v| if (v == .bool) {
                         res.exists = v.bool;
                     };
+                    if (parsed.value.object.get("kind")) |v| if (v == .string) {
+                        if (std.mem.eql(u8, v.string, "file")) {
+                            res.kind = .file;
+                        } else if (std.mem.eql(u8, v.string, "dir")) {
+                            res.kind = .dir;
+                        }
+                    };
+                    if (res.exists and res.kind == .none) res.kind = .file;
                     if (parsed.value.object.get("size")) |v| if (v == .integer and v.integer >= 0) {
                         res.size = @intCast(v.integer);
                     };
@@ -2990,13 +3108,31 @@ fn renderProgressBar(allocator: std.mem.Allocator, label: []const u8, done: u64,
     }
 }
 
+fn emitJsonProgress(allocator: std.mem.Allocator, done: u64, total: u64, file_label: []const u8) void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(allocator);
+    var nbuf: [96]u8 = undefined;
+    const head = std.fmt.bufPrint(&nbuf, "{{\"done\":{d},\"total\":{d},\"file\":", .{ done, total }) catch return;
+    line.appendSlice(allocator, head) catch return;
+    wire.jsonEscapeAppend(allocator, &line, file_label) catch return;
+    line.appendSlice(allocator, "}\n") catch return;
+    compat.writeStderr(line.items);
+}
+
+pub const CpTransferOpts = struct {
+    label: []const u8 = "cp",
+    json_progress: bool = false,
+    file_label: []const u8 = "",
+    total_hint: u64 = 0,
+};
+
 pub fn clientCpPushOverFd(
     allocator: std.mem.Allocator,
     stream_fd: posix.socket_t,
     local_path: []const u8,
     remote_path: []const u8,
 ) !u64 {
-    return clientCpPushOverFdLabeled(allocator, stream_fd, local_path, remote_path, "push");
+    return clientCpPushOverFdExt(allocator, stream_fd, local_path, remote_path, .{ .label = "push", .file_label = local_path });
 }
 
 pub fn clientCpPushOverFdLabeled(
@@ -3006,10 +3142,20 @@ pub fn clientCpPushOverFdLabeled(
     remote_path: []const u8,
     label: []const u8,
 ) !u64 {
+    return clientCpPushOverFdExt(allocator, stream_fd, local_path, remote_path, .{ .label = label, .file_label = local_path });
+}
+
+pub fn clientCpPushOverFdExt(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    local_path: []const u8,
+    remote_path: []const u8,
+    opts: CpTransferOpts,
+) !u64 {
     const is_stdin = std.mem.eql(u8, local_path, "-");
     var src_fd: posix.fd_t = posix.STDIN_FILENO;
     var close_src = false;
-    var total_size: u64 = 0;
+    var total_size: u64 = opts.total_hint;
     var mode: u32 = 0o644;
 
     if (!is_stdin) {
@@ -3035,7 +3181,7 @@ pub fn clientCpPushOverFdLabeled(
     defer allocator.free(req);
     try writeStreamFrameFd(stream_fd, .req_cp_put, req);
 
-    const show_prog = (total_size >= 64 * 1024 or is_stdin) and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
+    const show_prog = !opts.json_progress and (total_size >= 64 * 1024 or is_stdin) and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
     const start_ms = compat.nowMs();
     var last_draw: i64 = 0;
     var sent: u64 = 0;
@@ -3050,15 +3196,21 @@ pub fn clientCpPushOverFdLabeled(
         if (sent + rc > ActiveSshStream.MAX_CP_BYTES) return error.FileTooLarge;
         try writeStreamFrameFd(stream_fd, .data, buf[0..rc]);
         sent += rc;
-        if (show_prog and sent >= 64 * 1024) {
-            const now = compat.nowMs();
+        const now = compat.nowMs();
+        if (opts.json_progress) {
+            if ((total_size > 0 and sent == total_size) or now - last_draw >= 80) {
+                last_draw = now;
+                emitJsonProgress(allocator, sent, total_size, opts.file_label);
+            }
+        } else if (show_prog and sent >= 64 * 1024) {
             if ((total_size > 0 and sent == total_size) or now - last_draw >= 60) {
                 last_draw = now;
-                renderProgressBar(allocator, label, sent, total_size, start_ms);
+                renderProgressBar(allocator, opts.label, sent, total_size, start_ms);
             }
         }
     }
     if (show_prog) compat.writeStderr("\r\x1b[2K");
+    if (opts.json_progress) emitJsonProgress(allocator, sent, total_size, opts.file_label);
     try writeStreamFrameFd(stream_fd, .eof, "");
 
     var rx_buf: std.ArrayList(u8) = .empty;
@@ -3086,7 +3238,7 @@ pub fn clientCpPullOverFd(
     remote_path: []const u8,
     local_path: []const u8,
 ) !u64 {
-    return clientCpPullOverFdLabeled(allocator, stream_fd, remote_path, local_path, "pull");
+    return clientCpPullOverFdExt(allocator, stream_fd, remote_path, local_path, .{ .label = "pull", .file_label = remote_path });
 }
 
 pub fn clientCpPullOverFdLabeled(
@@ -3095,6 +3247,16 @@ pub fn clientCpPullOverFdLabeled(
     remote_path: []const u8,
     local_path: []const u8,
     label: []const u8,
+) !u64 {
+    return clientCpPullOverFdExt(allocator, stream_fd, remote_path, local_path, .{ .label = label, .file_label = remote_path });
+}
+
+pub fn clientCpPullOverFdExt(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    remote_path: []const u8,
+    local_path: []const u8,
+    opts: CpTransferOpts,
 ) !u64 {
     const is_stdout = std.mem.eql(u8, local_path, "-");
     try writeStreamFrameFd(stream_fd, .req_cp_get, remote_path);
@@ -3109,7 +3271,7 @@ pub fn clientCpPullOverFdLabeled(
         }
     }
 
-    const show_prog = !is_stdout and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
+    const show_prog = !opts.json_progress and !is_stdout and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
     const start_ms = compat.nowMs();
     var last_draw: i64 = 0;
 
@@ -3141,11 +3303,16 @@ pub fn clientCpPullOverFdLabeled(
                         try compat.writeAllFd(tmp_fd, frame.payload);
                     }
                     total_bytes += frame.payload.len;
-                    if (show_prog and total_bytes >= 64 * 1024) {
-                        const now = compat.nowMs();
+                    const now = compat.nowMs();
+                    if (opts.json_progress) {
+                        if (now - last_draw >= 80) {
+                            last_draw = now;
+                            emitJsonProgress(allocator, total_bytes, opts.total_hint, opts.file_label);
+                        }
+                    } else if (show_prog and total_bytes >= 64 * 1024) {
                         if (now - last_draw >= 60) {
                             last_draw = now;
-                            renderProgressBar(allocator, label, total_bytes, 0, start_ms);
+                            renderProgressBar(allocator, opts.label, total_bytes, opts.total_hint, start_ms);
                         }
                     }
                 },
@@ -3155,6 +3322,7 @@ pub fn clientCpPullOverFdLabeled(
                 },
                 .exit => {
                     if (show_prog) compat.writeStderr("\r\x1b[2K");
+                    if (opts.json_progress) emitJsonProgress(allocator, total_bytes, opts.total_hint, opts.file_label);
                     if (!is_stdout) {
                         if (tmp_fd < 0) {
                             const opened = try openAtomicTempFile(allocator, local_path, 0o644);
@@ -3172,6 +3340,97 @@ pub fn clientCpPullOverFdLabeled(
                 },
                 else => {},
             }
+        }
+    }
+}
+
+// Stream a file directly from src_fd (peer A) to dst_fd (peer B) in memory without local disk staging.
+pub fn clientCpRelayOverFd(
+    allocator: std.mem.Allocator,
+    src_fd: posix.socket_t,
+    src_path: []const u8,
+    dst_fd: posix.socket_t,
+    dst_path: []const u8,
+    mode: u32,
+    opts: CpTransferOpts,
+) !u64 {
+    try writeStreamFrameFd(src_fd, .req_cp_get, src_path);
+    const req = try attached.encodeCpPutReq(allocator, if ((mode & 0o777) != 0) mode & 0o777 else 0o644, dst_path);
+    defer allocator.free(req);
+    try writeStreamFrameFd(dst_fd, .req_cp_put, req);
+
+    const show_prog = !opts.json_progress and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
+    const start_ms = compat.nowMs();
+    var last_draw: i64 = 0;
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var total_bytes: u64 = 0;
+    var tmp: [65536]u8 = undefined;
+    var src_done = false;
+
+    while (!src_done) {
+        const rc = linux.read(src_fd, &tmp, tmp.len);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.ConnectionClosed;
+        if (rx_buf.items.len + rc > MAX_CLIENT_RX_BUF) return error.FrameTooLarge;
+        try rx_buf.appendSlice(allocator, tmp[0..rc]);
+        while (try tryPopStreamFrame(allocator, &rx_buf)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            switch (frame.msg_type) {
+                .data => {
+                    if (total_bytes + frame.payload.len > ActiveSshStream.MAX_CP_BYTES) return error.FileTooLarge;
+                    if (frame.payload.len > 0) {
+                        try writeStreamFrameFd(dst_fd, .data, frame.payload);
+                        total_bytes += frame.payload.len;
+                        const now = compat.nowMs();
+                        if (opts.json_progress) {
+                            if (now - last_draw >= 80) {
+                                last_draw = now;
+                                emitJsonProgress(allocator, total_bytes, opts.total_hint, opts.file_label);
+                            }
+                        } else if (show_prog and total_bytes >= 64 * 1024) {
+                            if (now - last_draw >= 60) {
+                                last_draw = now;
+                                renderProgressBar(allocator, opts.label, total_bytes, opts.total_hint, start_ms);
+                            }
+                        }
+                    }
+                },
+                .err => {
+                    if (show_prog) compat.writeStderr("\r\x1b[2K");
+                    return error.RemoteCpFailed;
+                },
+                .exit => {
+                    src_done = true;
+                    break;
+                },
+                else => {},
+            }
+        }
+    }
+
+    if (show_prog) compat.writeStderr("\r\x1b[2K");
+    if (opts.json_progress) emitJsonProgress(allocator, total_bytes, opts.total_hint, opts.file_label);
+    try writeStreamFrameFd(dst_fd, .eof, "");
+
+    var dst_rx: std.ArrayList(u8) = .empty;
+    defer dst_rx.deinit(allocator);
+    var dtmp: [4096]u8 = undefined;
+    while (true) {
+        const rc = linux.read(dst_fd, &dtmp, dtmp.len);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.ConnectionClosed;
+        if (dst_rx.items.len + rc > MAX_CLIENT_RX_BUF) return error.FrameTooLarge;
+        try dst_rx.appendSlice(allocator, dtmp[0..rc]);
+        while (try tryPopStreamFrame(allocator, &dst_rx)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            if (frame.msg_type == .err) return error.RemoteCpFailed;
+            if (frame.msg_type == .exit) return total_bytes;
         }
     }
 }
@@ -3329,4 +3588,79 @@ test "resolveRemoteTerm falls back to xterm-256color for unknown or traversal te
     try std.testing.expect(!isValidShellSpec("/bin/../sh"));
     try std.testing.expect(!isValidShellSpec("-c"));
     try std.testing.expect(!isValidShellSpec("/bin/sh -i"));
+}
+
+test "termExtOscHas and formatKnotSessionOsc sanitize control bytes" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(termExtOscHas("44000:1,44401:1,44500:1", "44401"));
+    try std.testing.expect(!termExtOscHas("44000:1,144401:1,44400:1", "44401"));
+    try std.testing.expect(!termExtOscHas("44401:", "44401"));
+    try std.testing.expect(!termExtOscHas("", "44401"));
+
+    const active = try formatKnotSessionOsc(allocator, true, "nova\x1b]52;evil", "did:key:z6MkTest", "/home/u\n/bad");
+    defer allocator.free(active);
+    try std.testing.expect(std.mem.startsWith(u8, active, "\x1b]44401;event;remote.session;{"));
+    try std.testing.expect(std.mem.endsWith(u8, active, "}\x1b\\"));
+    // Interior must not contain raw ESC or newline bytes.
+    const body = active[2 .. active.len - 2];
+    try std.testing.expect(std.mem.indexOfScalar(u8, body, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, body, '\n') == null);
+
+    const inactive = try formatKnotSessionOsc(allocator, false, "", "", "");
+    defer allocator.free(inactive);
+    try std.testing.expectEqualStrings("\x1b]44401;event;remote.session;{\"active\":false}\x1b\\", inactive);
+}
+
+test "clientCpRelayOverFd streams chunks peer-to-peer in memory" {
+    const allocator = std.testing.allocator;
+    var src_pair: [2]posix.socket_t = undefined;
+    var dst_pair: [2]posix.socket_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &src_pair)));
+    defer {
+        compat.closeFd(src_pair[0]);
+        compat.closeFd(src_pair[1]);
+    }
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &dst_pair)));
+    defer {
+        compat.closeFd(dst_pair[0]);
+        compat.closeFd(dst_pair[1]);
+    }
+
+    // Preload mock peer A response: two data chunks + exit.
+    try writeStreamFrameFd(src_pair[1], .data, "hello ");
+    try writeStreamFrameFd(src_pair[1], .data, "knot-dnd!");
+    try writeStreamFrameFd(src_pair[1], .exit, &[_]u8{0});
+    // Preload mock peer B ack: exit 0.
+    try writeStreamFrameFd(dst_pair[1], .exit, &[_]u8{0});
+
+    const bytes = try clientCpRelayOverFd(allocator, src_pair[0], "/src/a.txt", dst_pair[0], "/dst/b.txt", 0o644, .{ .file_label = "a.txt" });
+    try std.testing.expectEqual(@as(u64, 15), bytes);
+
+    // Read frames written to peer B and verify req_cp_put + data + eof.
+    var dst_rx: std.ArrayList(u8) = .empty;
+    defer dst_rx.deinit(allocator);
+    var buf: [4096]u8 = undefined;
+    forward.setNonBlock(dst_pair[1]);
+    while (true) {
+        const rc = linux.read(dst_pair[1], &buf, buf.len);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        try dst_rx.appendSlice(allocator, buf[0..rc]);
+    }
+    var got_put = false;
+    var got_eof = false;
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(allocator);
+    while (try tryPopStreamFrame(allocator, &dst_rx)) |fv| {
+        var f = fv;
+        defer f.deinit(allocator);
+        switch (f.msg_type) {
+            .req_cp_put => got_put = true,
+            .data => try payload.appendSlice(allocator, f.payload),
+            .eof => got_eof = true,
+            else => {},
+        }
+    }
+    try std.testing.expect(got_put);
+    try std.testing.expect(got_eof);
+    try std.testing.expectEqualStrings("hello knot-dnd!", payload.items);
 }
