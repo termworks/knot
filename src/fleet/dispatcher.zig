@@ -20,8 +20,10 @@ pub const ExtraStreamHandler = *const fn (ctx: ?*anyopaque, session: *qs.PeerSes
 pub const StreamDispatcher = struct {
     allocator: std.mem.Allocator,
     ssh_streams: std.ArrayList(*link.ActiveSshStream) = .empty,
+    pty_pool: link.PtySessionPool,
     pipe_streams: std.ArrayList(*pipe.ActivePipeStream) = .empty,
     proxy_streams: std.ArrayList(*forward.ActiveProxyStream) = .empty,
+    reverse_pool: forward.ReverseListenerPool,
     relay_service: relay.RelayService,
     relay_client: relay.RelayClient,
     ice_mgr: ice_mod.IceManager,
@@ -37,6 +39,8 @@ pub const StreamDispatcher = struct {
     pub fn init(allocator: std.mem.Allocator) StreamDispatcher {
         return .{
             .allocator = allocator,
+            .pty_pool = link.PtySessionPool.init(allocator),
+            .reverse_pool = forward.ReverseListenerPool.init(allocator),
             .relay_service = relay.RelayService.init(allocator),
             .relay_client = relay.RelayClient.init(allocator),
             .ice_mgr = ice_mod.IceManager.init(allocator, 7443) catch unreachable,
@@ -65,10 +69,12 @@ pub const StreamDispatcher = struct {
         }
         for (self.ssh_streams.items) |s| s.deinit();
         self.ssh_streams.deinit(self.allocator);
+        self.pty_pool.deinit();
         for (self.pipe_streams.items) |p| p.deinit();
         self.pipe_streams.deinit(self.allocator);
         for (self.proxy_streams.items) |px| px.deinit();
         self.proxy_streams.deinit(self.allocator);
+        self.reverse_pool.deinit();
         self.relay_service.deinit();
         self.relay_client.deinit();
         self.ice_mgr.deinit();
@@ -144,6 +150,13 @@ pub const StreamDispatcher = struct {
                 _ = self.proxy_streams.orderedRemove(i);
             } else i += 1;
         }
+        // Purge detached PTYs and reverse listeners immediately if peer is revoked or expired.
+        if (self.mgr_ref) |m| {
+            if (m.roster.isRevokedDid(dead.peer_did) or m.roster.isExpiredDid(dead.peer_did)) {
+                self.pty_pool.purgePeer(dead.peer_did);
+                self.reverse_pool.purgePeer(dead.peer_did);
+            }
+        }
     }
 
     fn onDatagramCallback(ctx: ?*anyopaque, session: *qs.PeerSession, kind: wire.DatagramKind, payload: []const u8) void {
@@ -188,7 +201,7 @@ pub const StreamDispatcher = struct {
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
-                const s = link.ActiveSshStream.init(self.allocator, session, stream_id) catch return;
+                const s = link.ActiveSshStream.initWithPool(self.allocator, session, stream_id, &self.pty_pool) catch return;
                 self.ssh_streams.append(self.allocator, s) catch s.deinit();
             },
             .pipe => {
@@ -212,7 +225,7 @@ pub const StreamDispatcher = struct {
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
-                const px = forward.ActiveProxyStream.init(self.allocator, session, stream_id) catch return;
+                const px = forward.ActiveProxyStream.initWithReversePool(self.allocator, session, stream_id, &self.reverse_pool) catch return;
                 self.proxy_streams.append(self.allocator, px) catch px.deinit();
             },
             .relay => {
@@ -254,6 +267,7 @@ pub const StreamDispatcher = struct {
                 i += 1;
             }
         }
+        self.pty_pool.tick(mgr);
         var j: usize = 0;
         while (j < self.pipe_streams.items.len) {
             const p = self.pipe_streams.items[j];
@@ -446,11 +460,274 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
     try std.testing.expect(std.mem.indexOf(u8, ex.stdout, "knot-quic-exec") != null);
     try std.testing.expect(std.mem.indexOf(u8, ex.stdout, "/tmp") != null);
 
+    // 1b. ExecExt forwards safe env and blocks LD_PRELOAD.
+    const ex_envs = [_]link.EnvPair{
+        .{ .key = "COLORTERM", .val = "truecolor" },
+        .{ .key = "TERM_PROGRAM", .val = "term" },
+        .{ .key = "LD_PRELOAD", .val = "/tmp/evil.so" },
+    };
+    var ex_env = try link.clientExecExt(allocator, &mgr_cli, sess, "/tmp", "printf '%s|%s|%s' \"$COLORTERM\" \"$TERM_PROGRAM\" \"$LD_PRELOAD\"", .{ .env = &ex_envs }, 4000);
+    defer ex_env.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), ex_env.exit_code);
+    try std.testing.expectEqualStrings("truecolor|term|", ex_env.stdout);
+
+    // 1c. 0x16 SIGINT signal terminates a remote exec child cleanly.
+    {
+        const sig_sid = try sess.transport.openStream();
+        try sess.transport.sendOnStream(sig_sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+        const sreq = try link.encodeExecReqExt(allocator, "/tmp", "echo ready; sleep 30", .{});
+        defer allocator.free(sreq);
+        try link.sendStreamFrame(&sess.transport, sig_sid, .req_exec, sreq);
+        try link.sendStreamFrame(&sess.transport, sig_sid, .eof, "");
+        var srx: std.ArrayList(u8) = .empty;
+        defer srx.deinit(allocator);
+        var stmp: [1024]u8 = undefined;
+        var sent_sig = false;
+        var got_exit: ?u8 = null;
+        const sdl = compat.monoMs() + 4000;
+        while (compat.monoMs() < sdl and got_exit == null) {
+            try mgr_cli.tick(10);
+            while (true) {
+                const n = sess.transport.receiveFromStream(sig_sid, &stmp) catch break;
+                if (n == 0) break;
+                try srx.appendSlice(allocator, stmp[0..n]);
+            }
+            while (try link.tryPopStreamFrame(allocator, &srx)) |fv| {
+                var f = fv;
+                defer f.deinit(allocator);
+                if (f.msg_type == .data and !sent_sig and std.mem.indexOf(u8, f.payload, "ready") != null) {
+                    const sb = [_]u8{2}; // SIGINT
+                    try link.sendStreamFrame(&sess.transport, sig_sid, .signal, &sb);
+                    sent_sig = true;
+                }
+                if (f.msg_type == .exit) {
+                    got_exit = if (f.payload.len > 0) f.payload[0] else 0;
+                }
+            }
+        }
+        try std.testing.expect(sent_sig);
+        try std.testing.expect(got_exit != null);
+        try std.testing.expect(got_exit.? != 0);
+    }
+
     // 2. Interactive PTY shell command over QUIC stream 0x10 (liblink.platform.pty).
     var pty_out = try link.clientPtyCommand(allocator, &mgr_cli, sess, 24, 80, "/tmp", "echo pty-ok; exit 0", false, 4000);
     defer pty_out.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), pty_out.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, pty_out.stdout, "pty-ok") != null);
+
+    // 2b. Resumable PTY: detach on stream close, keep running & buffering, resume with exact byte offset!
+    {
+        const sid1 = try sess.transport.openStream();
+        try sess.transport.sendOnStream(sid1, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+        const preq = try link.encodePtyReqExt(allocator, .{ .rows = 30, .cols = 100, .xpixel = 1200, .ypixel = 720 }, "xterm-256color", "/tmp", "", .{
+            .xpixel = 1200,
+            .ypixel = 720,
+            .shell = "/bin/sh",
+            .env = &ex_envs,
+            .resumable = true,
+            .grace_sec = 60,
+        });
+        defer allocator.free(preq);
+        try link.sendStreamFrame(&sess.transport, sid1, .req_pty, preq);
+
+        var rx1: std.ArrayList(u8) = .empty;
+        defer rx1.deinit(allocator);
+        var ptmp: [4096]u8 = undefined;
+        var sess_id: [32]u8 = undefined;
+        var got_id = false;
+        var rx_seq: u64 = 0;
+        var sent_cmd = false;
+        var got_before = false;
+        const dl1 = compat.monoMs() + 4000;
+        while (compat.monoMs() < dl1) {
+            try mgr_cli.tick(10);
+            while (true) {
+                const n = sess.transport.receiveFromStream(sid1, &ptmp) catch break;
+                if (n == 0) break;
+                try rx1.appendSlice(allocator, ptmp[0..n]);
+            }
+            while (try link.tryPopStreamFrame(allocator, &rx1)) |fv| {
+                var f = fv;
+                defer f.deinit(allocator);
+                if (f.msg_type == .session_info) {
+                    const pj = try std.json.parseFromSlice(std.json.Value, allocator, f.payload, .{});
+                    defer pj.deinit();
+                    const id_s = pj.value.object.get("id").?.string;
+                    @memcpy(&sess_id, id_s);
+                    got_id = true;
+                } else if (f.msg_type == .data) {
+                    rx_seq += f.payload.len;
+                    if (std.mem.indexOf(u8, f.payload, "BEFORE_DROP") != null) got_before = true;
+                }
+            }
+            if (got_id and !sent_cmd) {
+                try link.sendStreamFrame(&sess.transport, sid1, .data, "echo BEFORE_DROP; sleep 0.25; echo AFTER_RECONNECT_EXACT; exit 0\n");
+                sent_cmd = true;
+            }
+            if (got_before) break;
+        }
+        try std.testing.expect(got_id);
+        try std.testing.expect(got_before);
+
+        // Simulate abrupt disconnect while command is still sleeping & printing AFTER_RECONNECT_EXACT!
+        try sess.transport.closeStream(sid1);
+        compat.sleepMs(350);
+
+        // Cross-peer attach check: a different DID cannot find this session.
+        try std.testing.expect(disp.pty_pool.findForResume("did:key:zOtherPeer", &sess_id, false) == null);
+
+        // Reconnect from same peer with resume_id + last_rx_seq and verify lossless replay + exit 0.
+        const sid2 = try sess.transport.openStream();
+        try sess.transport.sendOnStream(sid2, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+        const rreq = try link.encodePtyReqExt(allocator, .{ .rows = 30, .cols = 100, .xpixel = 1200, .ypixel = 720 }, "xterm-256color", "/tmp", "", .{
+            .xpixel = 1200,
+            .ypixel = 720,
+            .resume_id = &sess_id,
+            .last_rx_seq = rx_seq,
+            .resumable = true,
+        });
+        defer allocator.free(rreq);
+        try link.sendStreamFrame(&sess.transport, sid2, .req_pty, rreq);
+
+        var rx2: std.ArrayList(u8) = .empty;
+        defer rx2.deinit(allocator);
+        var replayed: std.ArrayList(u8) = .empty;
+        defer replayed.deinit(allocator);
+        var got_resumed = false;
+        var got_exit: ?u8 = null;
+        const dl2 = compat.monoMs() + 4000;
+        while (compat.monoMs() < dl2 and got_exit == null) {
+            try mgr_cli.tick(10);
+            while (true) {
+                const n = sess.transport.receiveFromStream(sid2, &ptmp) catch break;
+                if (n == 0) break;
+                try rx2.appendSlice(allocator, ptmp[0..n]);
+            }
+            while (try link.tryPopStreamFrame(allocator, &rx2)) |fv| {
+                var f = fv;
+                defer f.deinit(allocator);
+                if (f.msg_type == .session_info) {
+                    const pj = try std.json.parseFromSlice(std.json.Value, allocator, f.payload, .{});
+                    defer pj.deinit();
+                    got_resumed = pj.value.object.get("resumed").?.bool;
+                } else if (f.msg_type == .data) {
+                    try replayed.appendSlice(allocator, f.payload);
+                } else if (f.msg_type == .exit) {
+                    got_exit = if (f.payload.len > 0) f.payload[0] else 0;
+                }
+            }
+        }
+        try std.testing.expect(got_resumed);
+        try std.testing.expectEqual(@as(?u8, 0), got_exit);
+        try std.testing.expect(std.mem.indexOf(u8, replayed.items, "AFTER_RECONNECT_EXACT") != null);
+    }
+
+    // 2c. Reverse TCP forwarding over QUIC 0x40 (reverse_listen + accept + reverse_claim).
+    {
+        var rev_ep = forward.Endpoint{ .tcp = .{ .host = try allocator.dupe(u8, "127.0.0.1"), .port = 0 } };
+        defer rev_ep.deinit(allocator);
+        var rev = try forward.openReverseListenStream(allocator, &mgr_cli, sess, rev_ep, 2000);
+        defer rev.handle.deinit(allocator);
+        // Extract bound port on server and dial it.
+        const rev_hp = try wire.parseHostPort(rev.handle.bound, 0);
+        const remote_client_fd = try forward.connectTcpIpv4("127.0.0.1", rev_hp.port);
+        defer compat.closeFd(remote_client_fd);
+        try compat.writeAllFd(remote_client_fd, "ping-reverse");
+
+        var ctrl_rx: std.ArrayList(u8) = .empty;
+        defer ctrl_rx.deinit(allocator);
+        var ctmp: [1024]u8 = undefined;
+        var conn_id: ?[]u8 = null;
+        defer if (conn_id) |c| allocator.free(c);
+        const rdl = compat.monoMs() + 2000;
+        while (compat.monoMs() < rdl and conn_id == null) {
+            try mgr_cli.tick(5);
+            const n = sess.transport.receiveFromStream(rev.sid, &ctmp) catch 0;
+            if (n > 0) try ctrl_rx.appendSlice(allocator, ctmp[0..n]);
+            if (try wire.tryPopFrameFromBuffer(allocator, &ctrl_rx, 4096)) |ev| {
+                defer allocator.free(ev);
+                conn_id = forward.parseAcceptConnId(allocator, ev);
+            }
+        }
+        try std.testing.expect(conn_id != null);
+
+        const csid = try forward.claimReverseStream(allocator, &mgr_cli, sess, rev.handle.listener_id, conn_id.?, 2000);
+        var got_rev: [64]u8 = undefined;
+        var got_n: usize = 0;
+        const rdl2 = compat.monoMs() + 2000;
+        while (compat.monoMs() < rdl2 and got_n == 0) {
+            try mgr_cli.tick(5);
+            got_n = sess.transport.receiveFromStream(csid, &got_rev) catch 0;
+        }
+        try std.testing.expectEqualStrings("ping-reverse", got_rev[0..got_n]);
+        try sess.transport.sendOnStream(csid, "pong-reverse");
+        var back_buf: [64]u8 = undefined;
+        var back_n: usize = 0;
+        const rdl3 = compat.monoMs() + 2000;
+        while (compat.monoMs() < rdl3 and back_n == 0) {
+            try mgr_cli.tick(5);
+            if (wire.pollFdReadable(remote_client_fd, 5)) {
+                back_n = compat.readSomeFd(remote_client_fd, &back_buf) catch 0;
+            }
+        }
+        try std.testing.expectEqualStrings("pong-reverse", back_buf[0..back_n]);
+        try sess.transport.closeStream(csid);
+        try sess.transport.closeStream(rev.sid);
+
+        // Forbidden Unix path on reverse_listen must be rejected!
+        var bad_unix = forward.Endpoint{ .unix = try allocator.dupe(u8, "/run/knot/knot.sock") };
+        defer bad_unix.deinit(allocator);
+        try std.testing.expectError(
+            error.ProxyRejected,
+            forward.openReverseListenStream(allocator, &mgr_cli, sess, bad_unix, 2000),
+        );
+
+        // Non-loopback TCP reverse_listen (0.0.0.0) must be rejected!
+        var bad_tcp = forward.Endpoint{ .tcp = .{ .host = try allocator.dupe(u8, "0.0.0.0"), .port = 0 } };
+        defer bad_tcp.deinit(allocator);
+        try std.testing.expectError(
+            error.ProxyRejected,
+            forward.openReverseListenStream(allocator, &mgr_cli, sess, bad_tcp, 2000),
+        );
+
+        // Remote Unix reverse_listen must NEVER delete an existing regular file!
+        const precious = "/tmp/knot-rev-precious-file.txt";
+        try compat.writeFileAtomic(allocator, precious, "keep-me", 0o600);
+        defer compat.deleteFile(precious);
+        var clobber_unix = forward.Endpoint{ .unix = try allocator.dupe(u8, precious) };
+        defer clobber_unix.deinit(allocator);
+        try std.testing.expectError(
+            error.ProxyRejected,
+            forward.openReverseListenStream(allocator, &mgr_cli, sess, clobber_unix, 2000),
+        );
+        const still_there = try compat.readFileAlloc(allocator, precious, 64);
+        defer allocator.free(still_there);
+        try std.testing.expectEqualStrings("keep-me", still_there);
+
+        // cp_stat_req on forbidden path returns uniform exists=false (no existence oracle).
+        const stat_sid = try sess.transport.openStream();
+        try sess.transport.sendOnStream(stat_sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+        try link.sendStreamFrame(&sess.transport, stat_sid, .cp_stat_req, "/var/lib/knot/node.key");
+        var stat_rx: std.ArrayList(u8) = .empty;
+        defer stat_rx.deinit(allocator);
+        var stmp_b: [256]u8 = undefined;
+        var got_stat = false;
+        const stl = compat.monoMs() + 2000;
+        while (compat.monoMs() < stl and !got_stat) {
+            try mgr_cli.tick(5);
+            const sn = sess.transport.receiveFromStream(stat_sid, &stmp_b) catch 0;
+            if (sn > 0) try stat_rx.appendSlice(allocator, stmp_b[0..sn]);
+            while (try link.tryPopStreamFrame(allocator, &stat_rx)) |fv| {
+                var sf = fv;
+                defer sf.deinit(allocator);
+                try std.testing.expectEqual(link.StreamMsgType.cp_stat_resp, sf.msg_type);
+                try std.testing.expectEqualStrings("{\"exists\":false,\"size\":0,\"mtime\":0}", sf.payload);
+                got_stat = true;
+            }
+        }
+        try std.testing.expect(got_stat);
+    }
 
     // 3. 2 MiB binary file cp push & pull over QUIC stream 0x10.
     const tmp_dir = "/tmp/knot-slice2-cp";

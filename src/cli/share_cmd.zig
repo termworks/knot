@@ -539,26 +539,23 @@ fn runShareGuest(
             return;
         }
 
-        var orig_termios: posix.termios = undefined;
-        const is_tty = posix.tcgetattr(posix.STDIN_FILENO) catch null;
-        if (is_tty) |t| {
-            orig_termios = t;
-            var raw = t;
-            raw.lflag.ICANON = false;
-            raw.lflag.ECHO = false;
-            raw.lflag.ISIG = false;
-            raw.iflag.ICRNL = false;
-            raw.iflag.IXON = false;
-            posix.tcsetattr(posix.STDIN_FILENO, .NOW, raw) catch {};
-        }
-        defer if (is_tty != null) {
-            posix.tcsetattr(posix.STDIN_FILENO, .NOW, orig_termios) catch {};
-        };
+        const exit_code: u8 = blk: {
+            var orig_termios: posix.termios = undefined;
+            const is_tty = posix.tcgetattr(posix.STDIN_FILENO) catch null;
+            if (is_tty) |t| {
+                orig_termios = t;
+                posix.tcsetattr(posix.STDIN_FILENO, .NOW, compat.makeRawTermios(t)) catch {};
+            }
+            defer if (is_tty != null) {
+                posix.tcsetattr(posix.STDIN_FILENO, .NOW, orig_termios) catch {};
+            };
 
-        const sz = detectTerminalSize();
-        const res = try sc.runPty(sz.rows, sz.cols, "", "", true, timeout_ms);
-        defer allocator.free(res.stdout);
-        if (res.exit_code != 0) std.process.exit(res.exit_code);
+            const sz = detectTerminalSize();
+            const res = try sc.runPty(sz.rows, sz.cols, "", "", true, timeout_ms);
+            defer allocator.free(res.stdout);
+            break :blk res.exit_code;
+        };
+        if (exit_code != 0) std.process.exit(exit_code);
         return;
     }
 
@@ -612,9 +609,11 @@ fn runShareGuest(
     ui.printHeadingBadge(allocator, "knot p share", tok.kind.asStr(), .pink, "connected (zero-roster PQ)");
     ui.printRule(allocator, 64);
     ui.printFactColored(allocator, "listen", .ok, listen_display);
+    const safe_addr = try compat.sanitizeTerminalSlice(allocator, tok.host_addr, 128);
+    defer allocator.free(safe_addr);
     compat.printStdout(allocator, "  {s}route{s}          {s}{s}{s} {s}→{s} {s}{s}{s} ({s}shared {s}{s})\n", .{
         st.mute(), st.reset(),       st.ok(),     listen_display, st.reset(),
-        st.warn(), st.reset(),       st.accent(), tok.host_addr,  st.reset(),
+        st.warn(), st.reset(),       st.accent(), safe_addr,      st.reset(),
         st.info(), tok.kind.asStr(), st.reset(),
     });
 

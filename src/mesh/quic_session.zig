@@ -367,6 +367,11 @@ pub fn randomCid() [wire.CONN_ID_LEN]u8 {
     return cid;
 }
 
+pub const PendingAcceptStream = struct {
+    sid: u64,
+    created_ms: i64,
+};
+
 pub const PeerSession = struct {
     allocator: std.mem.Allocator,
     local_cid: [wire.CONN_ID_LEN]u8,
@@ -388,6 +393,7 @@ pub const PeerSession = struct {
     rx_pn_mask: u64 = 0,
     transport: libfast.quic_transport.QuicTransport,
     ctrl_rx_buf: std.ArrayList(u8) = .empty,
+    pending_accept_streams: std.ArrayList(PendingAcceptStream) = .empty,
 
     pub const MAX_CONN_STREAMS: usize = 128;
     pub const MAX_STREAM_OOO_CHUNKS: usize = 256;
@@ -440,6 +446,7 @@ pub const PeerSession = struct {
     }
 
     pub fn deinit(self: *PeerSession) void {
+        self.pending_accept_streams.deinit(self.allocator);
         self.ctrl_rx_buf.deinit(self.allocator);
         self.transport.deinit();
         self.allocator.free(self.peer_did);

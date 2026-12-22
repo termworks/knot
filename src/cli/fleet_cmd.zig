@@ -11,6 +11,8 @@ const invite_mod = @import("../mesh/invite.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const wire = @import("../mesh/wire.zig");
 const link = @import("../fleet/link.zig");
+const forward = @import("../proxy/forward.zig");
+const proxy_cmd = @import("proxy_cmd.zig");
 const client = @import("client.zig");
 
 const DaemonExecReply = struct {
@@ -106,43 +108,250 @@ fn resolvePeerEndpoint(allocator: std.mem.Allocator, roster: *const roster_mod.R
     return error.PeerEndpointUnknown;
 }
 
+const SessionForwardTask = struct {
+    sock: []u8,
+    peer_q: []u8,
+    spec: []u8,
+    reverse: bool,
+    stop: *const std.atomic.Value(bool),
+
+    fn run(self: *SessionForwardTask) void {
+        const alloc = std.heap.c_allocator;
+        var mapping = forward.parseTunnelSpec(alloc, self.spec) catch return;
+        defer mapping.deinit(alloc);
+        if (self.reverse) {
+            var ctrl = client.openDaemonStream(alloc, self.sock, self.peer_q, .proxy) catch return;
+            defer ctrl.deinit(alloc);
+            var rh = forward.openReverseListenOverFd(alloc, ctrl.fd, mapping.local) catch return;
+            defer rh.deinit(alloc);
+            proxy_cmd.runReverseDaemonLoop(alloc, self.sock, self.peer_q, ctrl.fd, rh.listener_id, mapping.remote, self.stop) catch {};
+        } else {
+            var listen_fd: posix.socket_t = -1;
+            var unix_path: ?[]u8 = null;
+            switch (mapping.local) {
+                .tcp => |t| {
+                    const l = forward.bindTcpListener(t.host, t.port) catch return;
+                    listen_fd = l.fd;
+                },
+                .unix => |u| {
+                    const l = forward.bindUnixListener(alloc, u) catch return;
+                    listen_fd = l.fd;
+                    unix_path = l.path;
+                },
+            }
+            defer {
+                compat.closeFd(listen_fd);
+                if (unix_path) |up| {
+                    compat.deleteFile(up);
+                    alloc.free(up);
+                }
+            }
+            proxy_cmd.runForwardDaemonLoop(alloc, self.sock, self.peer_q, listen_fd, mapping.remote, self.stop) catch {};
+        }
+    }
+};
+
+const SessionForwards = struct {
+    const MAX_SESSION_FORWARDS: usize = 16;
+
+    allocator: std.mem.Allocator,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    tasks: std.ArrayList(*SessionForwardTask) = .empty,
+    threads: std.ArrayList(std.Thread) = .empty,
+
+    fn start(
+        allocator: std.mem.Allocator,
+        sock: []const u8,
+        peer_q: []const u8,
+        forwards: []const []const u8,
+        exposes: []const []const u8,
+    ) !*SessionForwards {
+        const total = forwards.len + exposes.len;
+        if (total > MAX_SESSION_FORWARDS) return error.TooManyForwards;
+
+        const sf = try allocator.create(SessionForwards);
+        sf.* = .{ .allocator = allocator };
+        errdefer sf.deinit();
+
+        try sf.tasks.ensureTotalCapacity(allocator, total);
+        try sf.threads.ensureTotalCapacity(allocator, total);
+
+        for (forwards) |spec| {
+            const t = try allocTask(allocator, sock, peer_q, spec, false, &sf.stop);
+            sf.tasks.appendAssumeCapacity(t);
+            const th = try std.Thread.spawn(.{}, SessionForwardTask.run, .{t});
+            sf.threads.appendAssumeCapacity(th);
+        }
+        for (exposes) |spec| {
+            const t = try allocTask(allocator, sock, peer_q, spec, true, &sf.stop);
+            sf.tasks.appendAssumeCapacity(t);
+            const th = try std.Thread.spawn(.{}, SessionForwardTask.run, .{t});
+            sf.threads.appendAssumeCapacity(th);
+        }
+        return sf;
+    }
+
+    fn allocTask(
+        allocator: std.mem.Allocator,
+        sock: []const u8,
+        peer_q: []const u8,
+        spec: []const u8,
+        reverse: bool,
+        stop: *const std.atomic.Value(bool),
+    ) !*SessionForwardTask {
+        const t = try allocator.create(SessionForwardTask);
+        errdefer allocator.destroy(t);
+        const s_dup = try allocator.dupe(u8, sock);
+        errdefer allocator.free(s_dup);
+        const p_dup = try allocator.dupe(u8, peer_q);
+        errdefer allocator.free(p_dup);
+        const sp_dup = try allocator.dupe(u8, spec);
+        t.* = .{
+            .sock = s_dup,
+            .peer_q = p_dup,
+            .spec = sp_dup,
+            .reverse = reverse,
+            .stop = stop,
+        };
+        return t;
+    }
+
+    fn deinit(self: *SessionForwards) void {
+        self.stop.store(true, .release);
+        for (self.threads.items) |th| th.join();
+        self.threads.deinit(self.allocator);
+        for (self.tasks.items) |t| {
+            self.allocator.free(t.sock);
+            self.allocator.free(t.peer_q);
+            self.allocator.free(t.spec);
+            self.allocator.destroy(t);
+        }
+        self.tasks.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+};
+
+fn parseGraceSec(raw: []const u8) !u32 {
+    const ttl = try invite_mod.parseTtlSec(raw);
+    if (ttl <= 0 or ttl > 86400) return error.InvalidDuration;
+    return @intCast(ttl);
+}
+
 pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "cd", "timeout" });
+    const code = try handleSshInner(allocator, args);
+    if (code != 0) std.process.exit(code);
+}
+
+fn handleSshInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 {
+    var parsed = try cli.parse(allocator, args, &.{ "config", "cd", "timeout", "shell", "env", "grace", "forward", "expose" });
     defer parsed.deinit();
 
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot <peer> [--cd DIR] [-- CMD...]", .{});
+        ui.printErr(allocator, "usage: knot <peer> [--cd DIR] [--shell SH] [--env K=V] [--resume [ID]] [--forward SPEC] [--expose SPEC] [-- CMD...]", .{});
         ui.printHintStderr(allocator, "run `knot -h` for examples", .{});
-        std.process.exit(2);
+        return 2;
     }
     const peer_q = parsed.positionals.items[0];
+    var resume_id: []const u8 = parsed.getValue("resume") orelse "";
+    var resume_latest = parsed.hasFlag("resume");
     if (parsed.positionals.items.len > 1) {
         const extra = parsed.positionals.items[1];
-        ui.printErr(allocator, "unexpected argument '{s}' for peer '{s}' (missing `--`)", .{ extra, peer_q });
-        ui.printHintStderr(allocator, "use `knot {s} -- {s}` to run a command, or `knot {s}` for an interactive shell", .{ peer_q, extra, peer_q });
-        std.process.exit(2);
+        if (resume_latest and resume_id.len == 0 and parsed.positionals.items.len == 2 and wire.isStrictHex(extra, 32, 32)) {
+            resume_id = extra;
+            resume_latest = false;
+        } else {
+            ui.printErr(allocator, "unexpected argument '{s}' for peer '{s}' (missing `--`)", .{ extra, peer_q });
+            ui.printHintStderr(allocator, "use `knot {s} -- {s}` to run a command, or `knot {s}` for an interactive shell", .{ peer_q, extra, peer_q });
+            return 2;
+        }
     }
-    const cd = parsed.getValue("cd") orelse "";
-    const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 30_000;
-
-    const cmd = try std.mem.join(allocator, " ", parsed.passthrough.items);
-    defer allocator.free(cmd);
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
 
-    // Try daemon-bridged raw QUIC stream first (reuses NAT-punched P2P socket!).
+    // Load optional host preset defaults from init.lua before applying CLI overrides.
+    const explicit_cfg = parsed.getValue("config");
+    var preset_rt: ?lua_runtime.LuaRuntime = if (explicit_cfg != null)
+        try lua_runtime.LuaRuntime.init(allocator, &p, explicit_cfg)
+    else
+        (lua_runtime.LuaRuntime.init(allocator, &p, null) catch null);
+    defer if (preset_rt) |*rt| rt.deinit();
+    const host_preset = if (preset_rt) |*rt| rt.config.findHost(peer_q) else null;
+
+    const cd = parsed.getValue("cd") orelse (if (host_preset) |hp| (hp.cd orelse "") else "");
+    const shell = parsed.getValue("shell") orelse (if (host_preset) |hp| (hp.shell orelse "") else "");
+    const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 30_000;
+    const grace_sec: u32 = if (parsed.getValue("grace")) |g| try parseGraceSec(g) else 0;
+
+    var resumable = true;
+    if (host_preset) |hp| {
+        if (hp.resume_enabled) |re| resumable = re;
+    }
+    if (parsed.hasFlag("no-resume")) resumable = false;
+    if (parsed.hasFlag("new")) {
+        resume_id = "";
+        resume_latest = false;
+    }
+
+    // Collect auto-forwarded terminal env + host preset env + CLI --env overrides.
+    var preset_env_pairs: std.ArrayList(link.EnvPair) = .empty;
+    defer preset_env_pairs.deinit(allocator);
+    if (host_preset) |hp| {
+        for (hp.env.items) |kv| {
+            try preset_env_pairs.append(allocator, .{ .key = kv.key, .val = kv.val });
+        }
+    }
+    var env_owned = try link.collectLocalTerminalEnv(allocator, preset_env_pairs.items, parsed.getMulti("env"));
+    defer {
+        for (env_owned.items) |*e| e.deinit(allocator);
+        env_owned.deinit(allocator);
+    }
+    var env_pairs: std.ArrayList(link.EnvPair) = .empty;
+    defer env_pairs.deinit(allocator);
+    for (env_owned.items) |e| {
+        try env_pairs.append(allocator, .{ .key = e.key, .val = e.val });
+    }
+
+    // Merge host preset forwards/exposes with CLI --forward/--expose.
+    var all_forwards: std.ArrayList([]const u8) = .empty;
+    defer all_forwards.deinit(allocator);
+    var all_exposes: std.ArrayList([]const u8) = .empty;
+    defer all_exposes.deinit(allocator);
+    if (host_preset) |hp| {
+        for (hp.forward.items) |f| try all_forwards.append(allocator, f);
+        for (hp.expose.items) |e| try all_exposes.append(allocator, e);
+    }
+    for (parsed.getMulti("forward")) |f| try all_forwards.append(allocator, f);
+    for (parsed.getMulti("expose")) |e| try all_exposes.append(allocator, e);
+
+    const cmd = try std.mem.join(allocator, " ", parsed.passthrough.items);
+    defer allocator.free(cmd);
+
+    const want_tty = parsed.hasFlag("tty") or (cmd.len == 0 and !parsed.hasFlag("no-tty"));
+
     const sock = try p.socketFile();
     defer allocator.free(sock);
-    if (cmd.len > 0 and !parsed.hasFlag("tty")) {
-        if (tryDaemonExec(allocator, sock, peer_q, cd, cmd, timeout_ms)) |res_val| {
-            var res = res_val;
-            defer res.deinit(allocator);
-            compat.writeStdout(res.stdout);
-            compat.writeStderr(res.stderr);
-            if (res.exit_code != 0) std.process.exit(res.exit_code);
-            return;
-        }
+
+    // Start session-bound --forward / --expose helpers when daemon is running.
+    var sess_forwards: ?*SessionForwards = null;
+    defer if (sess_forwards) |sf| sf.deinit();
+    if (all_forwards.items.len > 0 or all_exposes.items.len > 0) {
+        if (client.callDaemon(allocator, sock, "{\"call\":\"status\"}")) |r| {
+            allocator.free(r);
+            sess_forwards = try SessionForwards.start(allocator, sock, peer_q, all_forwards.items, all_exposes.items);
+        } else |_| {}
+    }
+
+    // Try daemon-bridged raw QUIC stream first (reuses NAT-punched P2P socket!).
+    if (!want_tty and cmd.len > 0) {
+        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
+            var ds = ds_val;
+            defer ds.deinit(allocator);
+            return link.clientExecStreamOverFd(allocator, ds.fd, cd, cmd, .{
+                .shell = shell,
+                .env = env_pairs.items,
+            });
+        } else |_| {}
     } else if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
         var ds = ds_val;
         defer ds.deinit(allocator);
@@ -151,24 +360,44 @@ pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const is_tty = posix.tcgetattr(posix.STDIN_FILENO) catch null;
         if (is_tty) |t| {
             orig_termios = t;
-            var raw = t;
-            raw.lflag.ICANON = false;
-            raw.lflag.ECHO = false;
-            raw.lflag.ISIG = false;
-            raw.iflag.ICRNL = false;
-            raw.iflag.IXON = false;
-            posix.tcsetattr(posix.STDIN_FILENO, .NOW, raw) catch {};
+            posix.tcsetattr(posix.STDIN_FILENO, .NOW, compat.makeRawTermios(t)) catch {};
         }
         defer if (is_tty != null) {
             posix.tcsetattr(posix.STDIN_FILENO, .NOW, orig_termios) catch {};
         };
 
-        const code = try link.clientPtyOverFd(allocator, ds.fd, cd, cmd);
-        if (code != 0) std.process.exit(code);
-        return;
+        const ReconnectCtx = struct {
+            sock_path: []const u8,
+            peer: []const u8,
+            fn reopen(ctx_ptr: ?*anyopaque) ?posix.socket_t {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr orelse return null));
+                const alloc = std.heap.c_allocator;
+                const reopened = client.openDaemonStream(alloc, self.sock_path, self.peer, .ssh) catch return null;
+                alloc.free(reopened.endpoint);
+                return reopened.fd;
+            }
+        };
+        var rctx = ReconnectCtx{ .sock_path = sock, .peer = peer_q };
+
+        return link.clientPtyOverFdExt(allocator, ds.fd, .{
+            .cd = cd,
+            .cmd = cmd,
+            .shell = shell,
+            .env = env_pairs.items,
+            .resumable = resumable and cmd.len == 0,
+            .resume_id = resume_id,
+            .resume_latest = resume_latest,
+            .grace_sec = grace_sec,
+            .peer_label = peer_q,
+            .reconnect_ctx = &rctx,
+            .reconnect_fn = if (resumable and cmd.len == 0) ReconnectCtx.reopen else null,
+        });
     } else |_| {}
 
-    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+    var rt = if (preset_rt) |r| blk: {
+        preset_rt = null;
+        break :blk r;
+    } else try lua_runtime.LuaRuntime.init(allocator, &p, explicit_cfg);
     defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
@@ -186,13 +415,15 @@ pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
     defer mgr.deinit();
     const sess = try mgr.dial(target.endpoint, null, 5000);
 
-    if (cmd.len > 0 and !parsed.hasFlag("tty")) {
-        var res = try link.clientExec(allocator, &mgr, sess, cd, cmd, timeout_ms);
+    if (!want_tty and cmd.len > 0) {
+        var res = try link.clientExecExt(allocator, &mgr, sess, cd, cmd, .{
+            .shell = shell,
+            .env = env_pairs.items,
+        }, timeout_ms);
         defer res.deinit(allocator);
         compat.writeStdout(res.stdout);
         compat.writeStderr(res.stderr);
-        if (res.exit_code != 0) std.process.exit(res.exit_code);
-        return;
+        return res.exit_code;
     }
 
     // Interactive PTY session over QUIC stream 0x10.
@@ -200,21 +431,23 @@ pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const is_tty = posix.tcgetattr(posix.STDIN_FILENO) catch null;
     if (is_tty) |t| {
         orig_termios = t;
-        var raw = t;
-        raw.lflag.ICANON = false;
-        raw.lflag.ECHO = false;
-        raw.lflag.ISIG = false;
-        raw.iflag.ICRNL = false;
-        raw.iflag.IXON = false;
-        posix.tcsetattr(posix.STDIN_FILENO, .NOW, raw) catch {};
+        posix.tcsetattr(posix.STDIN_FILENO, .NOW, compat.makeRawTermios(t)) catch {};
     }
     defer if (is_tty != null) {
         posix.tcsetattr(posix.STDIN_FILENO, .NOW, orig_termios) catch {};
     };
 
-    var res = try link.clientPtyCommand(allocator, &mgr, sess, 24, 80, cd, cmd, true, timeout_ms);
+    const sz = link.queryTerminalSize();
+    var res = try link.clientPtyCommandExt(allocator, &mgr, sess, sz, cd, cmd, .{
+        .xpixel = sz.xpixel,
+        .ypixel = sz.ypixel,
+        .shell = shell,
+        .env = env_pairs.items,
+        .resumable = false,
+        .peer_label = peer_q,
+    }, true, timeout_ms);
     defer res.deinit(allocator);
-    if (res.exit_code != 0) std.process.exit(res.exit_code);
+    return res.exit_code;
 }
 
 pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -469,18 +702,46 @@ fn collectLocalFiles(allocator: std.mem.Allocator, base_dir: []const u8, rel_pre
     }
 }
 
+pub const RemoteSpec = struct {
+    peer: []const u8,
+    path: []const u8,
+};
+
+pub fn splitRemoteSpec(spec: []const u8) ?RemoteSpec {
+    if (spec.len == 0) return null;
+    if (spec[0] == '/' or std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../") or std.mem.startsWith(u8, spec, "~/")) {
+        return null;
+    }
+    if (std.mem.startsWith(u8, spec, "did:key:")) {
+        const colon = std.mem.indexOfScalarPos(u8, spec, 8, ':') orelse return null;
+        if (colon == 8 or colon + 1 >= spec.len) return null;
+        return .{ .peer = spec[0..colon], .path = spec[colon + 1 ..] };
+    }
+    const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return null;
+    if (colon == 0 or colon + 1 >= spec.len) return null;
+    return .{ .peer = spec[0..colon], .path = spec[colon + 1 ..] };
+}
+
+fn emitCpJsonSummary(allocator: std.mem.Allocator, bytes: u64, files: usize, elapsed_ms: u64) void {
+    compat.printStdout(allocator, "{{\"ok\":true,\"bytes\":{d},\"files\":{d},\"elapsed_ms\":{d}}}\n", .{ bytes, files, elapsed_ms });
+}
+
+fn remoteIsDir(allocator: std.mem.Allocator, sock: []const u8, peer: []const u8, path: []const u8) bool {
+    var ds = client.openDaemonStream(allocator, sock, peer, .ssh) catch return false;
+    defer ds.deinit(allocator);
+    const rst = link.clientCpStatOverFd(allocator, ds.fd, path) catch return false;
+    return rst.exists and rst.kind == .dir;
+}
+
 pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var parsed = try cli.parse(allocator, args, &.{ "config", "timeout" });
     defer parsed.deinit();
 
-    if (parsed.positionals.items.len < 2) {
-        ui.printErr(allocator, "usage: knot p cp [-r] <local> <peer:remote> | <peer:remote> <local>", .{});
-        ui.printHintStderr(allocator, "run `knot p cp -h` for examples", .{});
-        std.process.exit(2);
-    }
+    const stat_only = parsed.hasFlag("stat");
+    const json_out = parsed.hasFlag("json");
+    const to_stdout = parsed.hasFlag("stdout");
     const recursive = parsed.hasFlag("r") or parsed.hasFlag("recursive");
-    const src = parsed.positionals.items[0];
-    const dst = parsed.positionals.items[1];
+    const update_only = parsed.hasFlag("update") or parsed.hasFlag("u");
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 30_000;
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
@@ -490,9 +751,190 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const sock = try p.socketFile();
     defer allocator.free(sock);
 
-    if (std.mem.indexOfScalar(u8, dst, ':')) |colon| {
-        const peer_q = dst[0..colon];
-        const remote_path = dst[colon + 1 ..];
+    var operands: std.ArrayList([]const u8) = .empty;
+    defer operands.deinit(allocator);
+    for (parsed.positionals.items) |it| try operands.append(allocator, it);
+    for (parsed.passthrough.items) |it| try operands.append(allocator, it);
+
+    if (stat_only) {
+        if (operands.items.len < 1) {
+            ui.printErr(allocator, "usage: knot p cp --stat <peer:remote>", .{});
+            std.process.exit(2);
+        }
+        const spec = splitRemoteSpec(operands.items[0]) orelse {
+            ui.printErr(allocator, "--stat requires <peer:path>", .{});
+            std.process.exit(2);
+        };
+        var ds = try client.openDaemonStream(allocator, sock, spec.peer, .ssh);
+        defer ds.deinit(allocator);
+        const rst = try link.clientCpStatOverFd(allocator, ds.fd, spec.path);
+        const kind_s: []const u8 = switch (rst.kind) {
+            .none => "none",
+            .file => "file",
+            .dir => "dir",
+        };
+        compat.printStdout(allocator, "{{\"exists\":{s},\"kind\":\"{s}\",\"size\":{d},\"mtime\":{d}}}\n", .{
+            if (rst.exists) "true" else "false",
+            kind_s,
+            rst.size,
+            rst.mtime,
+        });
+        return;
+    }
+
+    if (to_stdout) {
+        if (operands.items.len < 1) {
+            ui.printErr(allocator, "usage: knot p cp --stdout <peer:remote>", .{});
+            std.process.exit(2);
+        }
+        const spec = splitRemoteSpec(operands.items[0]) orelse {
+            ui.printErr(allocator, "--stdout requires <peer:path>", .{});
+            std.process.exit(2);
+        };
+        var ds = try client.openDaemonStream(allocator, sock, spec.peer, .ssh);
+        defer ds.deinit(allocator);
+        _ = try link.clientCpPullOverFdExt(allocator, ds.fd, spec.path, "-", .{
+            .label = "pull",
+            .json_progress = json_out,
+            .file_label = spec.path,
+        });
+        return;
+    }
+
+    if (operands.items.len < 2) {
+        ui.printErr(allocator, "usage: knot p cp [-r] <local> <peer:remote> | <peer:remote> <local> | <peerA:src> <peerB:dst>", .{});
+        ui.printHintStderr(allocator, "run `knot p cp -h` for examples", .{});
+        std.process.exit(2);
+    }
+    const src = operands.items[0];
+    const dst = operands.items[1];
+    const src_remote = splitRemoteSpec(src);
+    const dst_remote = splitRemoteSpec(dst);
+
+    if (src_remote != null and dst_remote != null) {
+        const sr = src_remote.?;
+        const dr = dst_remote.?;
+        const start = compat.nowMs();
+        if (recursive and remoteIsDir(allocator, sock, sr.peer, sr.path)) {
+            var list_res = tryDaemonExec(allocator, sock, sr.peer, sr.path, "find . -type f -print0", timeout_ms) orelse return error.RemoteCpFailed;
+            defer list_res.deinit(allocator);
+            if (list_res.exit_code != 0) return error.RemoteCpFailed;
+            var total_bytes: u64 = 0;
+            var file_count: usize = 0;
+            var skipped_count: usize = 0;
+            var it = std.mem.splitScalar(u8, list_res.stdout, 0);
+            while (it.next()) |raw_rel| {
+                if (file_count + skipped_count >= 4096) return error.TooManyFiles;
+                const rel = if (std.mem.startsWith(u8, raw_rel, "./")) raw_rel[2..] else raw_rel;
+                if (!isSafeRelativePath(rel)) continue;
+                const spath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ sr.path, rel });
+                defer allocator.free(spath);
+                const dpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dr.path, rel });
+                defer allocator.free(dpath);
+                var size_hint: u64 = 0;
+                if (update_only) {
+                    var s_stat: ?link.CpStatResult = null;
+                    if (client.openDaemonStream(allocator, sock, sr.peer, .ssh)) |sds_val| {
+                        var sds = sds_val;
+                        defer sds.deinit(allocator);
+                        s_stat = link.clientCpStatOverFd(allocator, sds.fd, spath) catch null;
+                    } else |_| {}
+                    if (s_stat) |ss| {
+                        size_hint = ss.size;
+                        if (client.openDaemonStream(allocator, sock, dr.peer, .ssh)) |dds_val| {
+                            var dds = dds_val;
+                            defer dds.deinit(allocator);
+                            if (link.clientCpStatOverFd(allocator, dds.fd, dpath)) |ds_st| {
+                                if (ds_st.exists and ds_st.size == ss.size and ds_st.mtime >= ss.mtime) {
+                                    skipped_count += 1;
+                                    continue;
+                                }
+                            } else |_| {}
+                        } else |_| {}
+                    }
+                }
+                var s_stream = try client.openDaemonStream(allocator, sock, sr.peer, .ssh);
+                defer s_stream.deinit(allocator);
+                var d_stream = try client.openDaemonStream(allocator, sock, dr.peer, .ssh);
+                defer d_stream.deinit(allocator);
+                total_bytes += try link.clientCpRelayOverFd(allocator, s_stream.fd, spath, d_stream.fd, dpath, 0o644, .{
+                    .label = "relay",
+                    .json_progress = json_out,
+                    .file_label = rel,
+                    .total_hint = size_hint,
+                });
+                file_count += 1;
+            }
+            const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+            if (json_out) {
+                emitCpJsonSummary(allocator, total_bytes, file_count, elapsed);
+            } else if (skipped_count > 0) {
+                ui.printOk(allocator, "relayed {d} files ({d} unchanged skipped, {s}{s}{s}) {s}:{s} {s}→{s} {s}:{s}  {s}({d}ms){s}", .{
+                    file_count, skipped_count, st.ok(),   ui.formatBytes(&sz_buf, total_bytes), st.reset(),
+                    sr.peer,    sr.path,       st.info(), st.reset(),                           dr.peer,
+                    dr.path,    st.mute(),     elapsed,   st.reset(),
+                });
+            } else {
+                ui.printOk(allocator, "relayed {d} files ({s}{s}{s}) {s}:{s} {s}→{s} {s}:{s}  {s}({d}ms){s}", .{
+                    file_count, st.ok(), ui.formatBytes(&sz_buf, total_bytes), st.reset(),
+                    sr.peer,    sr.path, st.info(),                            st.reset(),
+                    dr.peer,    dr.path, st.mute(),                            elapsed,
+                    st.reset(),
+                });
+            }
+            return;
+        }
+        var size_hint: u64 = 0;
+        if (client.openDaemonStream(allocator, sock, sr.peer, .ssh)) |sds_val| {
+            var sds = sds_val;
+            defer sds.deinit(allocator);
+            if (link.clientCpStatOverFd(allocator, sds.fd, sr.path)) |ss| {
+                size_hint = ss.size;
+                if (update_only) {
+                    if (client.openDaemonStream(allocator, sock, dr.peer, .ssh)) |dds_val| {
+                        var dds = dds_val;
+                        defer dds.deinit(allocator);
+                        if (link.clientCpStatOverFd(allocator, dds.fd, dr.path)) |ds_st| {
+                            if (ds_st.exists and ds_st.size == ss.size and ds_st.mtime >= ss.mtime) {
+                                if (json_out) {
+                                    emitCpJsonSummary(allocator, 0, 0, 0);
+                                } else {
+                                    ui.printOk(allocator, "unchanged (skipped) {s}:{s}", .{ dr.peer, dr.path });
+                                }
+                                return;
+                            }
+                        } else |_| {}
+                    } else |_| {}
+                }
+            } else |_| {}
+        } else |_| {}
+        var s_stream = try client.openDaemonStream(allocator, sock, sr.peer, .ssh);
+        defer s_stream.deinit(allocator);
+        var d_stream = try client.openDaemonStream(allocator, sock, dr.peer, .ssh);
+        defer d_stream.deinit(allocator);
+        const bytes = try link.clientCpRelayOverFd(allocator, s_stream.fd, sr.path, d_stream.fd, dr.path, 0o644, .{
+            .label = "relay",
+            .json_progress = json_out,
+            .file_label = sr.path,
+            .total_hint = size_hint,
+        });
+        const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+        if (json_out) {
+            emitCpJsonSummary(allocator, bytes, 1, elapsed);
+        } else {
+            ui.printOk(allocator, "relayed {s}{s}{s} {s}:{s} {s}→{s} {s}:{s}  {s}({d}ms){s}", .{
+                st.ok(),    ui.formatBytes(&sz_buf, bytes), st.reset(),
+                sr.peer,    sr.path,                        st.info(),
+                st.reset(), dr.peer,                        dr.path,
+                st.mute(),  elapsed,                        st.reset(),
+            });
+        }
+        return;
+    }
+
+    if (dst_remote) |dr| {
+        const peer_q = dr.peer;
+        const remote_path = dr.path;
         const start = compat.nowMs();
         if (recursive and compat.dirExists(src)) {
             var rels: std.ArrayList([]u8) = .empty;
@@ -501,38 +943,95 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 rels.deinit(allocator);
             }
             try collectLocalFiles(allocator, src, "", &rels);
-            var total_bytes: usize = 0;
+            var total_bytes: u64 = 0;
+            var pushed_count: usize = 0;
+            var skipped_count: usize = 0;
             for (rels.items, 0..) |rel, fi| {
                 const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src, rel });
                 defer allocator.free(lpath);
                 const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
                 defer allocator.free(rpath);
+                if (update_only) {
+                    if (compat.lstatPath(lpath)) |lst| {
+                        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |sds_val| {
+                            var sds = sds_val;
+                            defer sds.deinit(allocator);
+                            if (link.clientCpStatOverFd(allocator, sds.fd, rpath)) |rst| {
+                                if (rst.exists and rst.size == lst.size and rst.mtime >= lst.mtime_sec) {
+                                    skipped_count += 1;
+                                    continue;
+                                }
+                            } else |_| {}
+                        } else |_| {}
+                    }
+                }
                 var lbuf: [64]u8 = undefined;
                 const lbl = std.fmt.bufPrint(&lbuf, "[{d}/{d}]", .{ fi + 1, rels.items.len }) catch "push";
                 var ds = try client.openDaemonStream(allocator, sock, peer_q, .ssh);
                 defer ds.deinit(allocator);
-                total_bytes += try link.clientCpPushOverFdLabeled(allocator, ds.fd, lpath, rpath, lbl);
+                total_bytes += try link.clientCpPushOverFdExt(allocator, ds.fd, lpath, rpath, .{
+                    .label = lbl,
+                    .json_progress = json_out,
+                    .file_label = rel,
+                });
+                pushed_count += 1;
             }
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
-            ui.printOk(allocator, "pushed {d} files ({s}{s}{s}) {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-                rels.items.len, st.ok(),     ui.formatBytes(&sz_buf, total_bytes), st.reset(),
-                st.info(),      st.reset(),  st.bold(),                            peer_q,
-                st.reset(),     remote_path, st.mute(),                            elapsed,
-                st.reset(),
-            });
+            if (json_out) {
+                emitCpJsonSummary(allocator, total_bytes, pushed_count, elapsed);
+            } else if (skipped_count > 0) {
+                ui.printOk(allocator, "pushed {d} files ({d} unchanged skipped, {s}{s}{s}) {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                    pushed_count, skipped_count, st.ok(),   ui.formatBytes(&sz_buf, total_bytes), st.reset(),
+                    st.info(),    st.reset(),    st.bold(), peer_q,                               st.reset(),
+                    remote_path,  st.mute(),     elapsed,   st.reset(),
+                });
+            } else {
+                ui.printOk(allocator, "pushed {d} files ({s}{s}{s}) {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                    pushed_count, st.ok(),     ui.formatBytes(&sz_buf, total_bytes), st.reset(),
+                    st.info(),    st.reset(),  st.bold(),                            peer_q,
+                    st.reset(),   remote_path, st.mute(),                            elapsed,
+                    st.reset(),
+                });
+            }
             return;
+        }
+        if (update_only and !std.mem.eql(u8, src, "-")) {
+            if (compat.lstatPath(src)) |lst| {
+                if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |sds_val| {
+                    var sds = sds_val;
+                    defer sds.deinit(allocator);
+                    if (link.clientCpStatOverFd(allocator, sds.fd, remote_path)) |rst| {
+                        if (rst.exists and rst.size == lst.size and rst.mtime >= lst.mtime_sec) {
+                            if (json_out) {
+                                emitCpJsonSummary(allocator, 0, 0, 0);
+                            } else {
+                                ui.printOk(allocator, "unchanged (skipped) {s}:{s}", .{ peer_q, remote_path });
+                            }
+                            return;
+                        }
+                    } else |_| {}
+                } else |_| {}
+            }
         }
         if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
-            const bytes = try link.clientCpPushOverFd(allocator, ds.fd, src, remote_path);
-            const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
-            ui.printOk(allocator, "pushed {s}{s}{s} {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-                st.ok(),   ui.formatBytes(&sz_buf, bytes), st.reset(),
-                st.info(), st.reset(),                     st.bold(),
-                peer_q,    st.reset(),                     remote_path,
-                st.mute(), elapsed,                        st.reset(),
+            const bytes = try link.clientCpPushOverFdExt(allocator, ds.fd, src, remote_path, .{
+                .label = "push",
+                .json_progress = json_out,
+                .file_label = src,
             });
+            const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+            if (json_out) {
+                emitCpJsonSummary(allocator, bytes, 1, elapsed);
+            } else {
+                ui.printOk(allocator, "pushed {s}{s}{s} {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                    st.ok(),   ui.formatBytes(&sz_buf, bytes), st.reset(),
+                    st.info(), st.reset(),                     st.bold(),
+                    peer_q,    st.reset(),                     remote_path,
+                    st.mute(), elapsed,                        st.reset(),
+                });
+            }
             return;
         } else |_| {}
 
@@ -554,54 +1053,91 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const sess = try mgr.dial(target.endpoint, null, 5000);
         const bytes = try link.clientCpPush(allocator, &mgr, sess, src, remote_path, timeout_ms);
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
-        ui.printOk(allocator, "pushed {s}{s}{s} {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-            st.ok(),     ui.formatBytes(&sz_buf, bytes), st.reset(),
-            st.info(),   st.reset(),                     st.bold(),
-            target.name, st.reset(),                     remote_path,
-            st.mute(),   elapsed,                        st.reset(),
-        });
-    } else if (std.mem.indexOfScalar(u8, src, ':')) |colon| {
-        const peer_q = src[0..colon];
-        const remote_path = src[colon + 1 ..];
+        if (json_out) {
+            emitCpJsonSummary(allocator, bytes, 1, elapsed);
+        } else {
+            ui.printOk(allocator, "pushed {s}{s}{s} {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                st.ok(),     ui.formatBytes(&sz_buf, bytes), st.reset(),
+                st.info(),   st.reset(),                     st.bold(),
+                target.name, st.reset(),                     remote_path,
+                st.mute(),   elapsed,                        st.reset(),
+            });
+        }
+    } else if (src_remote) |sr| {
+        const peer_q = sr.peer;
+        const remote_path = sr.path;
         const start = compat.nowMs();
-        if (recursive) {
-            if (tryDaemonExec(allocator, sock, peer_q, remote_path, "find . -type f | sed 's|^\\./||'", timeout_ms)) |list_val| {
-                var list_res = list_val;
-                defer list_res.deinit(allocator);
-                if (list_res.exit_code != 0) return error.RemoteCpFailed;
-                var total_bytes: usize = 0;
-                var file_count: usize = 0;
-                var it = std.mem.splitScalar(u8, list_res.stdout, '\n');
-                while (it.next()) |raw_rel| {
-                    if (file_count >= 4096) return error.TooManyFiles;
-                    const rel = std.mem.trim(u8, raw_rel, " \t\r");
-                    if (!isSafeRelativePath(rel)) continue;
-                    if (hasSymlinkSegment(allocator, dst, rel)) continue;
-                    const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
-                    defer allocator.free(rpath);
-                    const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, rel });
-                    defer allocator.free(lpath);
-                    var ds = try client.openDaemonStream(allocator, sock, peer_q, .ssh);
-                    defer ds.deinit(allocator);
-                    total_bytes += try link.clientCpPullOverFd(allocator, ds.fd, rpath, lpath);
-                    file_count += 1;
+        if (recursive and remoteIsDir(allocator, sock, peer_q, remote_path)) {
+            var list_res = tryDaemonExec(allocator, sock, peer_q, remote_path, "find . -type f -print0", timeout_ms) orelse return error.RemoteCpFailed;
+            defer list_res.deinit(allocator);
+            if (list_res.exit_code != 0) return error.RemoteCpFailed;
+            var total_bytes: u64 = 0;
+            var file_count: usize = 0;
+            var skipped_count: usize = 0;
+            var it = std.mem.splitScalar(u8, list_res.stdout, 0);
+            while (it.next()) |raw_rel| {
+                if (file_count + skipped_count >= 4096) return error.TooManyFiles;
+                const rel = if (std.mem.startsWith(u8, raw_rel, "./")) raw_rel[2..] else raw_rel;
+                if (!isSafeRelativePath(rel)) continue;
+                if (hasSymlinkSegment(allocator, dst, rel)) continue;
+                const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
+                defer allocator.free(rpath);
+                const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, rel });
+                defer allocator.free(lpath);
+                if (update_only) {
+                    if (compat.lstatPath(lpath)) |lst| {
+                        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |sds_val| {
+                            var sds = sds_val;
+                            defer sds.deinit(allocator);
+                            if (link.clientCpStatOverFd(allocator, sds.fd, rpath)) |rst| {
+                                if (rst.exists and rst.size == lst.size and lst.mtime_sec >= rst.mtime) {
+                                    skipped_count += 1;
+                                    continue;
+                                }
+                            } else |_| {}
+                        } else |_| {}
+                    }
                 }
-                const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+                var ds = try client.openDaemonStream(allocator, sock, peer_q, .ssh);
+                defer ds.deinit(allocator);
+                total_bytes += try link.clientCpPullOverFdExt(allocator, ds.fd, rpath, lpath, .{
+                    .label = "pull",
+                    .json_progress = json_out,
+                    .file_label = rel,
+                });
+                file_count += 1;
+            }
+            const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+            if (json_out) {
+                emitCpJsonSummary(allocator, total_bytes, file_count, elapsed);
+            } else if (skipped_count > 0) {
+                ui.printOk(allocator, "pulled {d} files ({d} unchanged skipped, {s}{s}{s}) {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                    file_count,  skipped_count, st.ok(),   ui.formatBytes(&sz_buf, total_bytes), st.reset(),
+                    st.ok(),     st.reset(),    st.bold(), peer_q,                               st.reset(),
+                    remote_path, st.mute(),     elapsed,   st.reset(),
+                });
+            } else {
                 ui.printOk(allocator, "pulled {d} files ({s}{s}{s}) {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
                     file_count, st.ok(),     ui.formatBytes(&sz_buf, total_bytes), st.reset(),
                     st.ok(),    st.reset(),  st.bold(),                            peer_q,
                     st.reset(), remote_path, st.mute(),                            elapsed,
                     st.reset(),
                 });
-                return;
             }
+            return;
         }
         if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
-            const bytes = try link.clientCpPullOverFd(allocator, ds.fd, remote_path, dst);
+            const bytes = try link.clientCpPullOverFdExt(allocator, ds.fd, remote_path, dst, .{
+                .label = "pull",
+                .json_progress = json_out,
+                .file_label = remote_path,
+            });
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
-            if (!std.mem.eql(u8, dst, "-")) {
+            if (json_out and !std.mem.eql(u8, dst, "-")) {
+                emitCpJsonSummary(allocator, bytes, 1, elapsed);
+            } else if (!std.mem.eql(u8, dst, "-")) {
                 ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
                     st.ok(),   ui.formatBytes(&sz_buf, bytes), st.reset(),
                     st.ok(),   st.reset(),                     st.bold(),
@@ -630,12 +1166,16 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const sess = try mgr.dial(target.endpoint, null, 5000);
         const bytes = try link.clientCpPull(allocator, &mgr, sess, remote_path, dst, timeout_ms);
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
-        ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-            st.ok(),     ui.formatBytes(&sz_buf, bytes), st.reset(),
-            st.ok(),     st.reset(),                     st.bold(),
-            target.name, st.reset(),                     remote_path,
-            st.mute(),   elapsed,                        st.reset(),
-        });
+        if (json_out) {
+            emitCpJsonSummary(allocator, bytes, 1, elapsed);
+        } else {
+            ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                st.ok(),     ui.formatBytes(&sz_buf, bytes), st.reset(),
+                st.ok(),     st.reset(),                     st.bold(),
+                target.name, st.reset(),                     remote_path,
+                st.mute(),   elapsed,                        st.reset(),
+            });
+        }
     } else {
         ui.printErr(allocator, "one of source or destination must be <peer:path>", .{});
         ui.printHintStderr(allocator, "example: knot p cp ./file.txt core:/tmp/file.txt", .{});
@@ -804,8 +1344,10 @@ pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void
         try owned.append(allocator, ram_c);
         const up_c = try ui.paint(allocator, st, st.mute(), up_s);
         try owned.append(allocator, up_c);
+        const safe_path = try sanitizeTerminalText(allocator, r.path, 32);
+        defer allocator.free(safe_path);
         const path_c = if (r.ok)
-            try std.fmt.allocPrint(allocator, "{s}● {s}{s}", .{ st.kindFg(ui.Style.pathKind(r.path)), r.path, st.reset() })
+            try std.fmt.allocPrint(allocator, "{s}● {s}{s}", .{ st.kindFg(ui.Style.pathKind(safe_path)), safe_path, st.reset() })
         else
             try ui.paint(allocator, st, st.bad(), "✗ offline");
         try owned.append(allocator, path_c);
@@ -826,6 +1368,9 @@ fn sanitizeTerminalText(allocator: std.mem.Allocator, raw: []const u8, max_len: 
 }
 
 fn hasSymlinkSegment(allocator: std.mem.Allocator, dst: []const u8, rel: []const u8) bool {
+    if (compat.lstatPath(dst)) |dst_st| {
+        if (dst_st.isLink()) return true;
+    }
     var cur: std.ArrayList(u8) = .empty;
     defer cur.deinit(allocator);
     cur.appendSlice(allocator, dst) catch return true;
@@ -850,4 +1395,22 @@ fn isSafeRelativePath(rel: []const u8) bool {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
     }
     return true;
+}
+
+test "splitRemoteSpec parses peer names, did:key targets, and rejects local paths" {
+    const a = splitRemoteSpec("nova:/home/u/file.png").?;
+    try std.testing.expectEqualStrings("nova", a.peer);
+    try std.testing.expectEqualStrings("/home/u/file.png", a.path);
+
+    const b = splitRemoteSpec("did:key:z6MkTestPeer123:/tmp/a:b.txt").?;
+    try std.testing.expectEqualStrings("did:key:z6MkTestPeer123", b.peer);
+    try std.testing.expectEqualStrings("/tmp/a:b.txt", b.path);
+
+    try std.testing.expect(splitRemoteSpec("/tmp/foo:bar") == null);
+    try std.testing.expect(splitRemoteSpec("./foo:bar") == null);
+    try std.testing.expect(splitRemoteSpec("../foo:bar") == null);
+    try std.testing.expect(splitRemoteSpec("~/foo:bar") == null);
+    try std.testing.expect(splitRemoteSpec("localfile.txt") == null);
+    try std.testing.expect(splitRemoteSpec("did:key:onlydid") == null);
+    try std.testing.expect(splitRemoteSpec("nova:") == null);
 }

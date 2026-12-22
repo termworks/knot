@@ -140,6 +140,38 @@ pub const ExposeSpec = struct {
     }
 };
 
+pub const HostEnvEntry = struct {
+    key: []u8,
+    val: []u8,
+
+    pub fn deinit(self: *HostEnvEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.key);
+        allocator.free(self.val);
+    }
+};
+
+pub const HostPreset = struct {
+    name: []u8,
+    cd: ?[]u8 = null,
+    shell: ?[]u8 = null,
+    env: std.ArrayList(HostEnvEntry) = .empty,
+    resume_enabled: ?bool = null,
+    forward: std.ArrayList([]u8) = .empty,
+    expose: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *HostPreset, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        if (self.cd) |v| allocator.free(v);
+        if (self.shell) |v| allocator.free(v);
+        for (self.env.items) |*e| e.deinit(allocator);
+        self.env.deinit(allocator);
+        for (self.forward.items) |s| allocator.free(s);
+        self.forward.deinit(allocator);
+        for (self.expose.items) |s| allocator.free(s);
+        self.expose.deinit(allocator);
+    }
+};
+
 pub const VpnConfig = struct {
     enable: bool = false,
     interface: []u8,
@@ -174,11 +206,13 @@ pub const Config = struct {
     fallback_http3: bool = true,
     auto_trust: bool = false,
     timeout_ms: u32 = 30_000,
+    ssh_detach_ttl_sec: u32 = 1800,
     vpn: VpnConfig,
     acls: std.ArrayList(AclRule) = .empty,
     tools: std.ArrayList(ToolSpec) = .empty,
     tunnels: std.ArrayList(TunnelSpec) = .empty,
     exposes: std.ArrayList(ExposeSpec) = .empty,
+    hosts: std.ArrayList(HostPreset) = .empty,
 
     pub fn deinit(self: *Config) void {
         const a = self.allocator;
@@ -199,6 +233,15 @@ pub const Config = struct {
         self.tunnels.deinit(a);
         for (self.exposes.items) |*e| e.deinit(a);
         self.exposes.deinit(a);
+        for (self.hosts.items) |*h| h.deinit(a);
+        self.hosts.deinit(a);
+    }
+
+    pub fn findHost(self: *const Config, name: []const u8) ?*const HostPreset {
+        for (self.hosts.items) |*h| {
+            if (std.mem.eql(u8, h.name, name)) return h;
+        }
+        return null;
     }
 
     pub fn findTool(self: *const Config, name: []const u8) ?*const ToolSpec {

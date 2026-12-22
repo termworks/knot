@@ -6,29 +6,53 @@ Because top-level commands are **strictly 4 single letters** (`n`, `m`, `w`, `p`
 
 ## Interactive Shell & Single-Peer Command (`knot <peer>`)
 
-- **Without `--`**: drops directly into an interactive PTY shell.
-- **With `-- <cmd...>`**: runs `<cmd...>` on `<peer>` with all flags after `--` passed through untouched.
+- **Without `--`**: drops directly into a **roaming, resumable interactive PTY shell** with full modern terminal & OSC passthrough.
+- **With `-- <cmd...>`**: live-streams stdout/stderr, binary stdin, and `SIGINT`/`SIGTERM` signals over QUIC with no buffering or 30s timeout.
 
 ```sh
-# Interactive PTY shell on nova
+# Roaming interactive PTY shell on nova
 knot nova
 
-# Start in a specific remote directory
-knot nova --cd /srv/app
+# Reattach to your most recent detached session on nova (or a specific 32-hex ID)
+knot nova --resume
+knot nova --resume=<session-id>
 
-# Run a single command non-interactively (`--` separates peer flags from remote command)
-knot nova -- uname -a
-knot nova --cd /var/log -- tail -n 50 syslog
+# Start a fresh session, disable resume, or customize the detach survival window
+knot nova --new
+knot nova --no-resume
+knot nova --grace 2h
 
-# Force PTY allocation when running a TUI command remotely
+# Start in a specific remote directory, custom shell, and forwarded env vars
+knot nova --cd /srv/app --shell oslo --env EDITOR=hx --env MY_FLAG=1
+
+# Session-bound local forwards (--forward) and reverse exposes (--expose)
+knot nova --forward 5432 --expose 3000
+
+# Live-streaming remote command with binary stdin and Ctrl+C signal forwarding
+tar cf - ./src | knot nova -- tar xf - -C /srv/src
+knot nova -- tail -f /var/log/app.log
+
+# Force PTY allocation (or disable PTY explicitly)
 knot nova --tty -- htop
+knot nova --no-tty -- uname -a
 ```
 
-Features:
+### Full Modern Terminal & Custom OSC Passthrough
 
-- Reuses the daemon's live NAT-punched (or relayed) QUIC connection over `knot.sock`—zero handshake latency on active peers.
-- Full raw-mode TTY passthrough with live **`SIGWINCH` terminal resize forwarding** (resizing your window or Hexe float immediately resizes remote vim/tmux/htop).
-- Preserves remote exit status codes cleanly.
+`knot` puts the local TTY into full POSIX `cfmakeraw` mode (`OPOST=0`, `IEXTEN=0`, `ISTRIP=0`, `CS8`) and streams bytes untouched over QUIC, so every modern terminal sequence passes through cleanly in both directions:
+
+- **Bidirectional custom OSCs**: OSC 52 clipboard, OSC 8 hyperlinks, OSC 7/133 shell integration, OSC 66 text sizing, OSC 9/99/777 notifications, Kitty graphics APC, Sixel DCS, and all `./term` custom protocols (`osc_menu`, `osc_toasts`, `osc_popover`, `osc_pills`, `osc_uikit`, `OSC 44700`).
+- **Pixel-accurate `TIOCGWINSZ` / `SIGWINCH`**: sends full `(rows, cols, xpixel, ypixel)` on open and on every resize so Kitty graphics, Sixel, and image previewers render at exact pixel dimensions.
+- **Automatic safe terminal environment forwarding**: propagates `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `LANG`, `LC_CTYPE`, `LC_ALL`, `NO_COLOR`, and `FORCE_COLOR`, plus any `--env KEY=VAL` or `knot.host.<peer>.env` entries (server enforces a strict blocklist rejecting `LD_*`, `PATH`, `IFS`, `BASH_ENV`, `KNOT_*`, etc.).
+- **Safe `TERM` fallback**: if the local `TERM` terminfo entry does not exist on the remote host, `knot` automatically falls back to `xterm-256color` while keeping `COLORTERM` and `TERM_PROGRAM` intact.
+
+### Mosh-Grade Roaming & Lossless Resume
+
+Unlike Mosh's VT100 screen-scraper (which breaks scrollback and strips custom OSCs), `knot` tracks exact monotonic byte offsets `(out_seq, rx_seq)` backed by a per-session 256 KiB circular replay buffer:
+
+- Interactive PTY shells never hit an idle timeout.
+- Client and server exchange 2-second keepalives (`0x17`). If your laptop sleeps, changes Wi-Fi, or switches between direct P2P and a `gate` relay, `knot` buffers typed keystrokes locally, reconnects automatically with backoff (`250ms..2s`), replays every missed byte from `last_rx_seq`, and restores your terminal seamlessly (press `Ctrl+C` twice within 1.5s while disconnected to abort cleanly).
+- Detached PTYs survive for `30m` by default (configurable via `knot.ssh.detach_ttl` or `--grace DUR`), are strictly bound to the authenticated peer's `did:key` (cross-peer attach is impossible), and are immediately killed and reaped on peer revocation or lease expiry.
 
 ## Parallel Fleet Execution (`knot -- <cmd...>`)
 
@@ -87,8 +111,9 @@ knot p cp ./app.bin nova:/tmp/app.bin
 # Pull a remote file
 knot p cp nova:/var/log/app.log ./app.log
 
-# Recursively push or pull a directory (with [i/N] file counter)
+# Recursively push or pull a directory (with [i/N] file counter; -u skips unchanged files)
 knot p cp -r ./dist nova:/srv/dist
+knot p cp -r --update ./dist nova:/srv/dist
 knot p cp -r nova:/srv/backups ./backups
 
 # Stream stdin directly to a remote file
@@ -98,6 +123,6 @@ pg_dump mydb | gzip | knot p cp - nova:/tmp/mydb.sql.gz
 knot p cp nova:/etc/os-release - | grep PRETTY_NAME
 ```
 
-Transfers larger than 64 KB automatically display a single-line ANSI block progress bar on stderr when stderr is a TTY, and clear the line cleanly upon completion.
+Transfers stream directly between disk and QUIC in 64 KiB chunks (~128 KiB constant RAM on both sides) supporting files up to 4 GiB. Transfers larger than 64 KB display a live ANSI block progress bar with throughput and ETA on stderr when stderr is a TTY.
 
-> **File Transfer Guardrails:** `knot p cp` caps single-file transfers at 32 MiB, masks file modes to `& 0o777` (no SUID/SGID), uses `O_NOFOLLOW` regular-file reads on downloads, rejects symlinks and `..` traversal in `-r` pulls, and blocks reads/writes targeting `knot`'s own state/config/data/runtime directories (`node.key`, `invites.json`, `roster.lock`, `init.lua`, `plugin/`, `knot.sock`) as well as `/proc`, `/sys`, and `/dev`.
+> **File Transfer Guardrails:** `knot p cp` enforces a 4 GiB upper cap, writes to an `O_CREAT|O_EXCL|O_NOFOLLOW` temp file with atomic `rename()` on completion, masks file modes to `& 0o777` (no SUID/SGID), uses `O_NOFOLLOW` regular-file reads on downloads, rejects symlinks and `..` traversal in `-r` pulls, and blocks reads/writes targeting `knot`'s own state/config/data/runtime directories (`node.key`, `invites.json`, `roster.lock`, `init.lua`, `plugin/`, `knot.sock`) as well as `/proc`, `/sys`, and `/dev`.

@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.6.3] - 2026-12-22
+
+### <!-- 0 -->⛰️  Features
+
+- Remote session OSC and hardened cp
+- Roaming PTY, OSC passthrough, rev-fwd
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Harden PTY, reverse-fwd, cp & lua
+
+### <!-- 3 -->📚 Documentation
+
+- Sync docs with v0.6.2 and hardening
+
+## [0.6.2] - 2026-12-20
+
 ## [0.6.2] - 2026-12-20
 
 ### <!-- 7 -->⚙️ Miscellaneous Tasks
