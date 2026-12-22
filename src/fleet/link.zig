@@ -2355,7 +2355,7 @@ pub fn clientPtyCommandExt(
     var stdin_eof = false;
     var emitted_knot_osc = false;
     const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
-    const allow_knot_osc = interactive_stdio and stdout_tty and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
+    const allow_knot_osc = interactive_stdio and stdout_tty and !noOsc44xxx() and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
     defer if (emitted_knot_osc) {
         if (formatKnotSessionOsc(allocator, false, "", "", "")) |seq| {
             defer allocator.free(seq);
@@ -2525,7 +2525,7 @@ pub fn clientPtyOverFdExt(
     var rx_seq: u64 = 0;
     var emitted_knot_osc = false;
     const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
-    const allow_knot_osc = stdout_tty and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
+    const allow_knot_osc = stdout_tty and !noOsc44xxx() and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
     defer if (emitted_knot_osc) {
         if (formatKnotSessionOsc(allocator, false, "", "", "")) |seq| {
             defer allocator.free(seq);
@@ -2805,7 +2805,23 @@ fn enterReconnectState(
     }
 }
 
-pub fn termExtOscHas(spec: []const u8, code: []const u8) bool {
+pub fn noOsc44xxxValue(val: ?[]const u8) bool {
+    const raw = val orelse return false;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(s, "0") or std.ascii.eqlIgnoreCase(s, "false") or
+        std.ascii.eqlIgnoreCase(s, "no") or std.ascii.eqlIgnoreCase(s, "off"))
+    {
+        return false;
+    }
+    return true;
+}
+
+fn noOsc44xxx() bool {
+    return noOsc44xxxValue(compat.getenv("NO_OSC44XXX"));
+}
+
+fn termExtOscHas(spec: []const u8, code: []const u8) bool {
     if (spec.len == 0 or code.len == 0) return false;
     var it = std.mem.splitScalar(u8, spec, ',');
     while (it.next()) |raw_entry| {
@@ -3596,6 +3612,13 @@ test "termExtOscHas and formatKnotSessionOsc sanitize control bytes" {
     try std.testing.expect(!termExtOscHas("44000:1,144401:1,44400:1", "44401"));
     try std.testing.expect(!termExtOscHas("44401:", "44401"));
     try std.testing.expect(!termExtOscHas("", "44401"));
+    try std.testing.expect(noOsc44xxxValue("1"));
+    try std.testing.expect(noOsc44xxxValue("true"));
+    try std.testing.expect(!noOsc44xxxValue(null));
+    try std.testing.expect(!noOsc44xxxValue(""));
+    try std.testing.expect(!noOsc44xxxValue("0"));
+    try std.testing.expect(!noOsc44xxxValue("false"));
+    try std.testing.expect(!noOsc44xxxValue("off"));
 
     const active = try formatKnotSessionOsc(allocator, true, "nova\x1b]52;evil", "did:key:z6MkTest", "/home/u\n/bad");
     defer allocator.free(active);
