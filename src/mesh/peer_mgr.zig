@@ -17,6 +17,8 @@ pub const PendingDial = struct {
     peer_addr: posix.sockaddr.storage,
     expected_did: ?[]u8 = null,
     expected_pq_pin: ?[identity_mod.PQ_PIN_LEN]u8 = null,
+    intro_voucher_did: ?[]u8 = null,
+    intro_mesh_id: ?[]u8 = null,
     is_join: bool = false,
     is_intro: bool = false,
     started_ms: i64,
@@ -27,6 +29,8 @@ pub const PendingDial = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(&self.kem_sk));
         allocator.free(self.client_hello_raw);
         if (self.expected_did) |d| allocator.free(d);
+        if (self.intro_voucher_did) |d| allocator.free(d);
+        if (self.intro_mesh_id) |m| allocator.free(m);
     }
 };
 
@@ -54,6 +58,7 @@ pub const PeerManager = struct {
     invites_mtime_sec: i64 = 0,
     invites_mtime_nsec: i64 = 0,
     invites_size: u64 = 0,
+    last_invites_reload_ms: i64 = 0,
 
     udp_fd: posix.socket_t,
     bound_port: u16,
@@ -62,11 +67,13 @@ pub const PeerManager = struct {
     sessions: std.AutoHashMap(u64, *qs.PeerSession),
     pending_dials: std.AutoHashMap(u64, *PendingDial),
     reassembler: wire.HandshakeReassembler,
+    frag_rl: wire.RateLimiter = wire.RateLimiter.init(32, 15),
     handshake_rl: wire.RateLimiter = wire.RateLimiter.init(12, 250),
     global_handshake_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(40, 25),
     global_frag_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(256, 4),
     join_rl: wire.RateLimiter = wire.RateLimiter.init(4, 1500),
     reject_rl: wire.RateLimiter = wire.RateLimiter.init(3, 1000),
+    global_reject_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(8, 200),
     replay_cache: wire.ReplayCache = .{},
     intro_replay_cache: wire.ReplayCache = .{},
     last_keepalive_ms: i64 = 0,
@@ -209,11 +216,16 @@ pub const PeerManager = struct {
     }
 
     pub fn evaluateInbound(self: *const PeerManager, src_did: []const u8, capability: []const u8) roster_mod.AccessDecision {
-        // Check ephemeral E2E IntroToken sessions first (never present in local roster).
+        // Check ephemeral E2E IntroToken sessions first (never present in local roster),
+        // and capture the authenticated peer's PQ public key for per-mesh PQ binding.
+        var session_pq_pub: ?[identity_mod.PQ_PUB_LEN]u8 = null;
         var it = self.sessions.valueIterator();
         while (it.next()) |sp| {
             const s = sp.*;
-            if (std.mem.eql(u8, s.peer_did, src_did) and s.intro_allow.items.len > 0) {
+            if (!s.confirmed) continue;
+            if (!std.mem.eql(u8, s.peer_did, src_did)) continue;
+            if (s.has_peer_pq_pub) session_pq_pub = s.peer_pq_pub;
+            if (s.intro_allow.items.len > 0) {
                 if (self.isRevokedInAnyMesh(src_did)) {
                     return .{ .allowed = false, .reason = "peer revoked" };
                 }
@@ -240,7 +252,7 @@ pub const PeerManager = struct {
                 return .{ .allowed = true, .reason = "allowed by dual-signed intro token" };
             }
         }
-        if (self.mesh_store) |ms| return ms.evaluateInboundAnyMesh(self.config, src_did, capability);
+        if (self.mesh_store) |ms| return ms.evaluateInboundAnyMeshForPq(self.config, src_did, session_pq_pub, capability);
         return self.roster.evaluateAccess(self.config, src_did, self.identity.did, capability);
     }
 
@@ -263,7 +275,7 @@ pub const PeerManager = struct {
     pub fn findSessionByDid(self: *PeerManager, did: []const u8) ?*qs.PeerSession {
         var it = self.sessions.valueIterator();
         while (it.next()) |s| {
-            if (std.mem.eql(u8, s.*.peer_did, did)) return s.*;
+            if (s.*.confirmed and std.mem.eql(u8, s.*.peer_did, did)) return s.*;
         }
         return null;
     }
@@ -282,7 +294,7 @@ pub const PeerManager = struct {
         var it = self.sessions.valueIterator();
         while (it.next()) |s| {
             const sess = s.*;
-            if (sess.transport.isRemoteClosed()) continue;
+            if (!sess.confirmed or sess.transport.isRemoteClosed()) continue;
             const is_rel = if (self.findPeerByDid(sess.peer_did)) |p| p.role == .relay else false;
             if (!is_rel) continue;
             if (best == null or (sess.rtt_ms > 0 and (best.?.rtt_ms == 0 or sess.rtt_ms < best.?.rtt_ms))) {
@@ -294,7 +306,7 @@ pub const PeerManager = struct {
             var it2 = self.sessions.valueIterator();
             while (it2.next()) |s| {
                 const sess = s.*;
-                if (sess.transport.isRemoteClosed()) continue;
+                if (!sess.confirmed or sess.transport.isRemoteClosed()) continue;
                 if (sess.transport.peer_address) |pa| {
                     const fmt = wire.formatStorage(self.allocator, pa) catch continue;
                     defer self.allocator.free(fmt);
@@ -336,6 +348,25 @@ pub const PeerManager = struct {
         };
         while (p.endpoints.items.len > MAX_PEER_ENDPOINTS) {
             if (p.endpoints.pop()) |old| allocator.free(old);
+        }
+    }
+
+    fn disconnectOtherSessionsForDid(self: *PeerManager, did: []const u8, keep: *qs.PeerSession) void {
+        var to_remove: std.ArrayList(u64) = .empty;
+        defer to_remove.deinit(self.allocator);
+
+        var it = self.sessions.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* != keep and std.mem.eql(u8, entry.value_ptr.*.peer_did, did)) {
+                to_remove.append(self.allocator, entry.key_ptr.*) catch {};
+            }
+        }
+        for (to_remove.items) |key| {
+            if (self.sessions.fetchRemove(key)) |kv| {
+                if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
+                kv.value.transport.sendClose() catch {};
+                kv.value.deinit();
+            }
         }
     }
 
@@ -548,6 +579,7 @@ pub const PeerManager = struct {
         self: *PeerManager,
         addr_spec: []const u8,
         expected_did: []const u8,
+        expected_pq_pin: ?[identity_mod.PQ_PIN_LEN]u8,
         intro_json: []const u8,
         timeout_ms: u32,
     ) !*qs.PeerSession {
@@ -578,6 +610,10 @@ pub const PeerManager = struct {
             intro_json,
         );
 
+        const bridge_mod = @import("bridge.zig");
+        var parsed_intro = bridge_mod.IntroToken.fromJson(self.allocator, intro_json) catch null;
+        defer if (parsed_intro) |*pi| pi.deinit(self.allocator);
+
         const pd = try self.allocator.create(PendingDial);
         pd.* = .{
             .client_cid = cid,
@@ -586,6 +622,9 @@ pub const PeerManager = struct {
             .client_hello_raw = ch_raw,
             .peer_addr = target_storage,
             .expected_did = try self.allocator.dupe(u8, expected_did),
+            .expected_pq_pin = expected_pq_pin,
+            .intro_voucher_did = if (parsed_intro) |*pi| try self.allocator.dupe(u8, pi.voucher_did) else null,
+            .intro_mesh_id = if (parsed_intro) |*pi| try self.allocator.dupe(u8, pi.mesh_id) else null,
             .is_intro = true,
             .started_ms = compat.monoMs(),
         };
@@ -738,7 +777,7 @@ pub const PeerManager = struct {
                     if (err == error.WouldBlock) break;
                     break;
                 };
-                if (pkt.len == 0) break;
+                if (pkt.len == 0) continue;
                 self.handleUdpPacket(buf[0..pkt.len], pkt.src);
             }
         }
@@ -761,7 +800,8 @@ pub const PeerManager = struct {
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
             const sess = entry.value_ptr.*;
-            if (sess.transport.isRemoteClosed() or sess.isNearPnExhaustion() or (now - sess.last_rx_ms) > SESSION_IDLE_TIMEOUT_MS) {
+            const idle_limit: i64 = if (sess.confirmed) SESSION_IDLE_TIMEOUT_MS else 5_000;
+            if (sess.transport.isRemoteClosed() or sess.isNearPnExhaustion() or (now - sess.last_rx_ms) > idle_limit) {
                 try closed_keys.append(self.allocator, entry.key_ptr.*);
                 continue;
             }
@@ -874,9 +914,15 @@ pub const PeerManager = struct {
         var closed_any = false;
         for (closed_keys.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
-                closed_any = true;
-                if (self.mesh_store) |ms| ms.dropAdvertisedFromPeer(kv.value.peer_did);
-                if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
+                const was_confirmed = kv.value.confirmed;
+                if (was_confirmed) {
+                    const still_has_live = self.findSessionByDid(kv.value.peer_did) != null;
+                    if (!still_has_live) {
+                        closed_any = true;
+                        if (self.mesh_store) |ms| ms.dropAdvertisedFromPeer(kv.value.peer_did);
+                    }
+                    if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
+                }
                 kv.value.deinit();
             }
         }
@@ -894,6 +940,7 @@ pub const PeerManager = struct {
     pub fn broadcastRoster(self: *PeerManager) void {
         var it = self.sessions.valueIterator();
         while (it.next()) |s| {
+            if (!s.*.confirmed) continue;
             self.sendRosterSync(s.*) catch {};
         }
     }
@@ -902,6 +949,7 @@ pub const PeerManager = struct {
         if (self.mesh_store == null) return;
         var it = self.sessions.valueIterator();
         while (it.next()) |s| {
+            if (!s.*.confirmed) continue;
             self.sendBridgeAds(s.*) catch {};
         }
     }
@@ -910,7 +958,9 @@ pub const PeerManager = struct {
         if (sess.isIntroSession()) return;
         const ms = self.mesh_store orelse return;
         for (ms.meshes.items) |m| {
-            if (!m.roster.isTrustedDid(sess.peer_did)) continue;
+            const peer = m.roster.findPeerByDid(sess.peer_did) orelse continue;
+            if (!peer.isActive(compat.nowSec())) continue;
+            if (sess.has_peer_pq_pub and !peer.matchesPqPub(sess.peer_pq_pub)) continue;
             const ads = try ms.buildBridgeAdsJsonForPeer(self.allocator, m, sess.peer_did);
             defer self.allocator.free(ads);
             var out: std.ArrayList(u8) = .empty;
@@ -935,7 +985,10 @@ pub const PeerManager = struct {
                         false)
                 else
                     false;
-                if (!is_joining_mesh and m.roster.findPeerByDid(sess.peer_did) == null) continue;
+                if (!is_joining_mesh) {
+                    const peer = m.roster.findPeerByDid(sess.peer_did) orelse continue;
+                    if (sess.has_peer_pq_pub and !peer.matchesPqPub(sess.peer_pq_pub)) continue;
+                }
                 const rjson = try m.roster.toJson(self.allocator);
                 defer self.allocator.free(rjson);
                 var msg: std.ArrayList(u8) = .empty;
@@ -981,6 +1034,7 @@ pub const PeerManager = struct {
             }
             break :blk try self.resolveTargetRoster(null);
         };
+        try self.ensureLocalAdminInRoster(target_roster);
         const target = target_roster.findPeer(query) orelse return error.PeerNotFound;
         const target_did = try self.allocator.dupe(u8, target.did);
         errdefer self.allocator.free(target_did);
@@ -1093,7 +1147,11 @@ pub const PeerManager = struct {
     fn handleUdpPacket(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
         const b0 = data[0];
         if (b0 == wire.PACKET_HANDSHAKE_FRAG) {
-            if (!self.global_frag_rl.allow(compat.monoMs())) return;
+            if (data.len < wire.HANDSHAKE_FRAG_HDR_LEN) return;
+            if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return;
+            const now_ms = compat.monoMs();
+            if (!self.frag_rl.allow(src, now_ms)) return;
+            if (!self.global_frag_rl.allow(now_ms)) return;
             if (self.reassembler.feed(data, src) catch null) |full| {
                 defer self.allocator.free(full);
                 if (full.len > 0) {
@@ -1121,6 +1179,20 @@ pub const PeerManager = struct {
             if (self.sessions.get(key)) |sess| {
                 sess.feedPacketSafe(data, src) catch return;
                 sess.last_rx_ms = compat.monoMs();
+                if (!sess.confirmed) {
+                    sess.confirmed = true;
+                    self.disconnectOtherSessionsForDid(sess.peer_did, sess);
+                    if (!self.isRelayedStorage(src)) {
+                        if (wire.formatStorage(self.allocator, src)) |src_ep| {
+                            defer self.allocator.free(src_ep);
+                            self.updatePeerEndpoint(sess.peer_did, src_ep);
+                        } else |_| {}
+                    }
+                    if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
+                    if (!sess.isIntroSession()) {
+                        self.sendRosterSync(sess) catch {};
+                    }
+                }
             }
             return;
         }
@@ -1152,13 +1224,21 @@ pub const PeerManager = struct {
 
     fn reloadAllMeshInvites(self: *PeerManager) void {
         const ms = self.mesh_store orelse return;
+        const now_ms = compat.monoMs();
+        if (self.last_invites_reload_ms != 0 and (now_ms - self.last_invites_reload_ms) < 1000) return;
+        self.last_invites_reload_ms = now_ms;
         for (ms.meshes.items) |m| {
             const ip = m.invites_path orelse continue;
+            const st = compat.statPath(ip) orelse continue;
+            if (st.mtime_sec == m.invites_mtime_sec and st.mtime_nsec == m.invites_mtime_nsec and st.size == m.invites_size) continue;
             const lock = compat.FileLock.acquire(self.allocator, ip);
             defer if (lock) |l| l.release();
             if (invite_mod.InviteStore.load(self.allocator, ip)) |fresh| {
                 m.invites.deinit();
                 m.invites = fresh;
+                m.invites_mtime_sec = st.mtime_sec;
+                m.invites_mtime_nsec = st.mtime_nsec;
+                m.invites_size = st.size;
             } else |_| {}
         }
     }
@@ -1181,12 +1261,12 @@ pub const PeerManager = struct {
 
     fn handleClientHello(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
         const now_ms = compat.monoMs();
-        if (!self.global_handshake_rl.allow(now_ms)) return;
-        if (!self.handshake_rl.allow(src, now_ms)) return;
-
-        // Pre-crypto filter: check timestamp freshness and known DID/invite ID before PQ verification.
+        // Pre-crypto filter: check syntax, timestamp freshness, self-reflection, and known DID/invite before rate limits & PQ verify.
         const meta = qs.ClientHello.peekMeta(data) catch return;
         if (meta.mode == .share) return;
+        if (std.mem.eql(u8, meta.did, self.identity.did)) return;
+
+        if (!self.handshake_rl.allow(src, now_ms)) return;
         if (meta.mode == .join) {
             if (!self.join_rl.allow(src, now_ms)) return;
             if (self.mesh_store != null) {
@@ -1212,7 +1292,14 @@ pub const PeerManager = struct {
                 return;
             }
         }
-        if (self.sessions.count() >= MAX_SESSIONS and self.findSessionByDid(meta.did) == null) return;
+        if (!self.global_handshake_rl.allow(now_ms)) return;
+        if (self.sessions.count() >= MAX_SESSIONS) return;
+        var unconfirmed_for_did: usize = 0;
+        var uit = self.sessions.valueIterator();
+        while (uit.next()) |s| {
+            if (!s.*.confirmed and std.mem.eql(u8, s.*.peer_did, meta.did)) unconfirmed_for_did += 1;
+        }
+        if (unconfirmed_for_did >= 2) return;
 
         var ch = qs.ClientHello.decodeAndVerify(self.allocator, data) catch return;
         defer ch.deinit(self.allocator);
@@ -1320,7 +1407,29 @@ pub const PeerManager = struct {
 
         // Insert into ReplayCache only after full cryptographic + trust/invite verification.
         if (!self.replay_cache.checkAndInsert(data, now_ms)) return;
-        if (status != .ok and !self.reject_rl.allow(src, now_ms)) return;
+        if (status != .ok) {
+            if (!self.reject_rl.allow(src, now_ms) or !self.global_reject_rl.allow(now_ms)) return;
+            const srv_cid = qs.randomCid();
+            var srv_nonce: [16]u8 = undefined;
+            compat.randomBytes(&srv_nonce);
+            var srv_msg_id_bytes: [4]u8 = undefined;
+            compat.randomBytes(&srv_msg_id_bytes);
+            const srv_msg_id = std.mem.readInt(u32, &srv_msg_id_bytes, .big);
+            const sh_raw = qs.ServerHello.encodeSigned(
+                self.allocator,
+                self.identity,
+                self.config.node_name,
+                status,
+                srv_cid,
+                ch.client_cid,
+                @splat(0),
+                srv_nonce,
+                ch.raw_bytes,
+            ) catch return;
+            defer self.allocator.free(sh_raw);
+            wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch {};
+            return;
+        }
 
         var enc = qs.encapsulateToClient(ch.client_kem_pub) catch return;
         defer std.crypto.secureZero(u8, &enc.shared_secret);
@@ -1345,7 +1454,6 @@ pub const PeerManager = struct {
         defer self.allocator.free(sh_raw);
 
         wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch return;
-        if (status != .ok) return;
 
         // If joined via invite, immediately sign a hybrid PQ tw-roster/3 trust attestation into the owning mesh only.
         if (redeemed_invite) |inv| {
@@ -1410,17 +1518,8 @@ pub const PeerManager = struct {
         var secrets = qs.deriveSecrets(enc.shared_secret, ch.raw_bytes, sh_raw);
         defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
 
-        // Replace any stale session for the same DID before registering the new one.
-        self.disconnectDid(ch.client_did);
-
         const resolved_name = if (self.findPeerByDid(ch.client_did)) |p| p.name else ch.client_name;
         const is_relayed = self.isRelayedStorage(src);
-        if (!is_relayed) {
-            if (wire.formatStorage(self.allocator, src)) |src_ep| {
-                defer self.allocator.free(src_ep);
-                self.updatePeerEndpoint(ch.client_did, src_ep);
-            } else |_| {}
-        }
         const sess = qs.PeerSession.init(
             self.allocator,
             self.udp_fd,
@@ -1432,6 +1531,19 @@ pub const PeerManager = struct {
             ch.client_did,
             resolved_name,
         ) catch return;
+        sess.peer_pq_pub = ch.client_pq_pub;
+        sess.has_peer_pq_pub = true;
+        // Wait for the client's first authenticated 1-RTT packet before replacing an existing session or migrating endpoints.
+        sess.confirmed = (redeemed_invite != null);
+        if (sess.confirmed) {
+            self.disconnectDid(ch.client_did);
+            if (!is_relayed) {
+                if (wire.formatStorage(self.allocator, src)) |src_ep| {
+                    defer self.allocator.free(src_ep);
+                    self.updatePeerEndpoint(ch.client_did, src_ep);
+                } else |_| {}
+            }
+        }
         if (is_relayed) sess.path = .relay;
         if (verified_intro) |*vi| {
             for (vi.allow.items) |c| {
@@ -1464,14 +1576,15 @@ pub const PeerManager = struct {
         if (redeemed_invite != null) {
             if (self.on_peer_joined) |cb| cb(self.hook_ctx, sess);
         }
-        if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
-
-        // Push current signed roster immediately over encrypted Stream 0 to regular mesh sessions (never intro sessions).
-        if (!sess.isIntroSession()) {
-            if (redeemed_invite != null) {
-                self.broadcastRoster();
-            } else {
-                self.sendRosterSync(sess) catch {};
+        if (sess.confirmed) {
+            if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
+            // Push current signed roster immediately over encrypted Stream 0 to confirmed regular sessions (never unconfirmed or intro).
+            if (!sess.isIntroSession()) {
+                if (redeemed_invite != null) {
+                    self.broadcastRoster();
+                } else {
+                    self.sendRosterSync(sess) catch {};
+                }
             }
         }
     }
@@ -1527,8 +1640,15 @@ pub const PeerManager = struct {
             sh.server_did,
             sh.server_name,
         ) catch return;
+        sess.peer_pq_pub = sh.server_pq_pub;
+        sess.has_peer_pq_pub = true;
+        sess.confirmed = true;
         if (self.isRelayedStorage(src)) sess.path = .relay;
-        if (pd.is_intro) sess.is_intro_client = true;
+        if (pd.is_intro) {
+            sess.is_intro_client = true;
+            if (pd.intro_voucher_did) |vd| sess.intro_voucher_did = self.allocator.dupe(u8, vd) catch null;
+            if (pd.intro_mesh_id) |mid| sess.intro_mesh_id = self.allocator.dupe(u8, mid) catch null;
+        }
 
         self.sessions.put(key, sess) catch {
             sess.deinit();
@@ -1569,6 +1689,18 @@ pub const PeerManager = struct {
         if (t_val != .string) return false;
 
         if (std.mem.eql(u8, t_val.string, "ping")) {
+            const now_ms = compat.monoMs();
+            if (sess.last_ping_rx_ms == 0) {
+                sess.last_ping_rx_ms = now_ms;
+            } else if (now_ms > sess.last_ping_rx_ms) {
+                const refill: i64 = @divFloor(now_ms - sess.last_ping_rx_ms, 500);
+                if (refill > 0) {
+                    sess.ping_rx_tokens = @intCast(@min(@as(i64, sess.ping_rx_tokens) + refill, 4));
+                    sess.last_ping_rx_ms += refill * 500;
+                }
+            }
+            if (sess.ping_rx_tokens == 0) return false;
+            sess.ping_rx_tokens -= 1;
             if (parsed.value.object.get("ts")) |ts| {
                 if (ts == .integer) {
                     var buf: [96]u8 = undefined;
@@ -1615,6 +1747,8 @@ pub const PeerManager = struct {
             const m = ms.findMeshById(mid_v.string) orelse return false;
             if (!m.roster.isTrustedDid(sess.peer_did)) return false;
             const verified_peer = m.roster.findPeerByDid(sess.peer_did) orelse return false;
+            if (!verified_peer.isActive(compat.nowSec())) return false;
+            if (sess.has_peer_pq_pub and !verified_peer.matchesPqPub(sess.peer_pq_pub)) return false;
             const peers_v = parsed.value.object.get("peers") orelse return false;
             if (peers_v != .array) return false;
             const changed = try ms.applyBridgeAdsJson(sess.peer_did, verified_peer.name, m.id, peers_v.array.items);
@@ -1650,8 +1784,6 @@ pub const PeerManager = struct {
             if (sess.roster_rx_tokens == 0) return false;
             sess.roster_rx_tokens -= 1;
             const r_val = parsed.value.object.get("roster") orelse return false;
-            const r_str = std.json.Stringify.valueAlloc(self.allocator, r_val, .{}) catch return false;
-            defer self.allocator.free(r_str);
 
             if (self.mesh_store) |ms| {
                 const mid_v = parsed.value.object.get("mesh_id") orelse return false;
@@ -1664,9 +1796,13 @@ pub const PeerManager = struct {
                     std.mem.eql(u8, target_mesh.id, self.active_join_mesh_id.?) and
                     self.active_join_inviter_did != null and
                     std.mem.eql(u8, sess.peer_did, self.active_join_inviter_did.?);
-                if (!is_active_join and !target_mesh.roster.isTrustedDid(sess.peer_did)) return false;
+                if (!is_active_join) {
+                    const sender = target_mesh.roster.findPeerByDid(sess.peer_did) orelse return false;
+                    if (!sender.isActive(compat.nowSec())) return false;
+                    if (sess.has_peer_pq_pub and !sender.matchesPqPub(sess.peer_pq_pub)) return false;
+                }
 
-                var res = try target_mesh.roster.mergeJsonScoped(r_str, is_active_join, if (is_active_join) sess.peer_did else null);
+                var res = try target_mesh.roster.mergeJsonValueScoped(r_val, is_active_join, if (is_active_join) sess.peer_did else null);
                 defer {
                     for (res.revoked_dids.items) |d| self.allocator.free(d);
                     res.revoked_dids.deinit(self.allocator);
@@ -1684,7 +1820,7 @@ pub const PeerManager = struct {
 
             // During initial join (empty roster) accept attestations issued by our authenticated inviter.
             const bootstrap = self.roster.attestations.items.len == 0;
-            var res = try self.roster.mergeJsonScoped(r_str, bootstrap, if (bootstrap) sess.peer_did else null);
+            var res = try self.roster.mergeJsonValueScoped(r_val, bootstrap, if (bootstrap) sess.peer_did else null);
             defer {
                 for (res.revoked_dids.items) |d| self.allocator.free(d);
                 res.revoked_dids.deinit(self.allocator);
@@ -1895,4 +2031,125 @@ fn makeTestConfig(allocator: std.mem.Allocator, name: []const u8, role: config_m
             .dns_domain = try allocator.dupe(u8, "knot"),
         },
     };
+}
+
+test "hardening: self-reflection ClientHello rejected and unconfirmed ClientHello does not kill live session" {
+    const allocator = std.testing.allocator;
+
+    var id_a = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xD1));
+    defer id_a.deinit();
+    var id_b = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xD2));
+    defer id_b.deinit();
+
+    var cfg_a = try makeTestConfig(allocator, "node-a", .admin);
+    defer cfg_a.deinit();
+    var cfg_b = try makeTestConfig(allocator, "node-b", .admin);
+    defer cfg_b.deinit();
+
+    var roster_a = try roster_mod.Roster.init(allocator, id_a.did);
+    defer roster_a.deinit();
+    var att1 = try roster_a.issue(&id_a, .{
+        .action = .trust,
+        .subject_did = id_a.did,
+        .subject_pq_pub = id_a.pq_pub_bytes,
+        .subject_name = "node-a",
+        .role = .admin,
+    });
+    att1.deinit(allocator);
+    var att2 = try roster_a.issue(&id_a, .{
+        .action = .trust,
+        .subject_did = id_b.did,
+        .subject_pq_pub = id_b.pq_pub_bytes,
+        .subject_name = "node-b",
+        .role = .admin,
+    });
+    att2.deinit(allocator);
+
+    var roster_b = try roster_mod.Roster.init(allocator, id_b.did);
+    defer roster_b.deinit();
+    const rj = try roster_a.toJson(allocator);
+    defer allocator.free(rj);
+    var mr = try roster_b.mergeJson(rj, true);
+    for (mr.revoked_dids.items) |d| allocator.free(d);
+    mr.revoked_dids.deinit(allocator);
+
+    var inv_a = invite_mod.InviteStore.init(allocator);
+    defer inv_a.deinit();
+    var inv_b = invite_mod.InviteStore.init(allocator);
+    defer inv_b.deinit();
+
+    var mgr_a = try PeerManager.init(allocator, &id_a, &cfg_a, &roster_a, &inv_a, "127.0.0.1:0");
+    defer mgr_a.deinit();
+    var mgr_b = try PeerManager.init(allocator, &id_b, &cfg_b, &roster_b, &inv_b, "127.0.0.1:0");
+    defer mgr_b.deinit();
+
+    // 1. Self-reflection ClientHello (signed by id_a sent to mgr_a) must be ignored.
+    const self_kp = try qs.generateKemKeyPair();
+    var self_nonce: [16]u8 = undefined;
+    compat.randomBytes(&self_nonce);
+    const self_ch = try qs.ClientHello.encodeSigned(
+        allocator,
+        &id_a,
+        "node-a",
+        .connect,
+        qs.randomCid(),
+        self_kp.public_key.toBytes(),
+        self_nonce,
+        "",
+        @splat(0),
+    );
+    defer allocator.free(self_ch);
+    const spoof_src = wire.sockaddrToStorage(try wire.parseIpv4Sockaddr("127.0.0.1", 55555));
+    mgr_a.handleClientHello(self_ch, spoof_src);
+    try std.testing.expectEqual(@as(usize, 0), mgr_a.sessions.count());
+
+    // 2. Establish a confirmed live session from B -> A, then inject an unconfirmed ClientHello from B at a spoofed port.
+    var stop_a = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        mgr: *PeerManager,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) ctx.mgr.tick(5) catch {};
+        }
+    };
+    var lctx = LoopCtx{ .mgr = &mgr_a, .stop = &stop_a };
+    var th: ?std.Thread = try std.Thread.spawn(.{}, LoopCtx.run, .{&lctx});
+    defer if (th) |t| {
+        stop_a.store(true, .release);
+        t.join();
+    };
+
+    const addr_a = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_a.bound_port});
+    defer allocator.free(addr_a);
+    _ = try mgr_b.dial(addr_a, null, 2000);
+
+    stop_a.store(true, .release);
+    th.?.join();
+    th = null;
+
+    const live_sess = mgr_a.findSessionByDid(id_b.did).?;
+    try std.testing.expect(live_sess.confirmed);
+    const orig_cid = live_sess.local_cid;
+
+    const fake_kp = try qs.generateKemKeyPair();
+    var fake_nonce: [16]u8 = undefined;
+    compat.randomBytes(&fake_nonce);
+    const fake_ch = try qs.ClientHello.encodeSigned(
+        allocator,
+        &id_b,
+        "node-b",
+        .connect,
+        qs.randomCid(),
+        fake_kp.public_key.toBytes(),
+        fake_nonce,
+        "",
+        @splat(0),
+    );
+    defer allocator.free(fake_ch);
+    mgr_a.handleClientHello(fake_ch, spoof_src);
+
+    // Live confirmed session must remain intact and preferred by findSessionByDid.
+    const still_live = mgr_a.findSessionByDid(id_b.did).?;
+    try std.testing.expectEqualSlices(u8, &orig_cid, &still_live.local_cid);
+    try std.testing.expect(still_live.confirmed);
 }

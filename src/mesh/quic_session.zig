@@ -114,6 +114,58 @@ pub const ClientHello = struct {
         invite_id: []const u8,
     };
 
+    pub const PeekShareMeta = struct {
+        did: []const u8,
+        client_kem_pub: []const u8,
+        client_pq_pub: []const u8,
+        client_nonce: [16]u8,
+        invite_id: []const u8,
+        invite_proof: [32]u8,
+    };
+
+    pub fn peekShareMeta(data: []const u8) !PeekShareMeta {
+        if (data.len < 4 + 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16 + 8 + 6 + 32 + HYBRID_SIG_LEN) return error.InvalidHandshake;
+        if (data.len > 32 * 1024) return error.InvalidHandshake;
+        if (data[0] != wire.PACKET_CLIENT_HELLO) return error.InvalidHandshake;
+        if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
+
+        const body = data[0 .. data.len - HYBRID_SIG_LEN];
+        var pos: usize = 4;
+        const mode = std.enums.fromInt(HandshakeMode, body[pos]) orelse return error.InvalidHandshake;
+        if (mode != .share) return error.InvalidHandshake;
+        pos += 1 + 8;
+        const kem_pub = body[pos .. pos + KEM_PUB_LEN];
+        pos += KEM_PUB_LEN;
+        const pq_pub = body[pos .. pos + PQ_PUB_LEN];
+        pos += PQ_PUB_LEN;
+        const client_nonce: [16]u8 = body[pos..][0..16].*;
+        pos += 16;
+        const client_ts = std.mem.readInt(i64, body[pos..][0..8], .big);
+        pos += 8;
+
+        const now_sec = compat.nowSec();
+        const diff = std.math.sub(i64, now_sec, client_ts) catch return error.StaleHandshake;
+        if (diff > MAX_CLOCK_SKEW_SEC or diff < -MAX_CLOCK_SKEW_SEC) return error.StaleHandshake;
+
+        const did_slice = try readLenBytes(body, &pos);
+        const name_slice = try readLenBytes(body, &pos);
+        const invite_slice = try readLenBytes(body, &pos);
+        if (pos + 32 != body.len) return error.InvalidHandshake;
+        const invite_proof: [32]u8 = body[pos..][0..32].*;
+        if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
+        if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
+        if (invite_slice.len > 64) return error.InvalidHandshake;
+
+        return .{
+            .did = did_slice,
+            .client_kem_pub = kem_pub,
+            .client_pq_pub = pq_pub,
+            .client_nonce = client_nonce,
+            .invite_id = invite_slice,
+            .invite_proof = invite_proof,
+        };
+    }
+
     pub const MAX_CLOCK_SKEW_SEC: i64 = 60;
 
     pub fn peekMeta(data: []const u8) !PeekMeta {
@@ -418,12 +470,17 @@ pub const PeerSession = struct {
     remote_cid: [wire.CONN_ID_LEN]u8,
     peer_did: []u8,
     peer_name: []u8,
+    peer_pq_pub: [PQ_PUB_LEN]u8 = @splat(0),
+    has_peer_pq_pub: bool = false,
+    confirmed: bool = true,
     path: wire.PathKind = .direct,
     is_server: bool,
     connected_at_ms: i64,
     last_rx_ms: i64,
     last_ping_sent_ms: i64 = 0,
     last_pong_ms: i64 = 0,
+    last_ping_rx_ms: i64 = 0,
+    ping_rx_tokens: u8 = 4,
     last_roster_rx_ms: i64 = 0,
     roster_rx_tokens: u8 = 6,
     last_bridge_ads_rx_ms: i64 = 0,
@@ -517,8 +574,27 @@ pub const PeerSession = struct {
         self.allocator.destroy(self);
     }
 
+    pub fn writeFrameNonblock(self: *PeerSession, stream_id: u64, payload: []const u8) !void {
+        if (payload.len > 16 * 1024 * 1024) return error.FrameTooLarge;
+        const need = 4 + payload.len;
+        if (self.transport.unacked_frames.items.len >= MAX_UNACKED_FRAMES) return error.WouldBlock;
+        const stream = self.transport.connection.getStream(stream_id) orelse return error.StreamNotFound;
+        const total_produced = stream.send_offset + stream.send_buffer.items.len;
+        const available: usize = if (stream.send_max > total_produced)
+            @intCast(stream.send_max - total_produced)
+        else
+            0;
+        if (available < need) return error.WouldBlock;
+        var len_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_buf, @intCast(payload.len), .big);
+        try stream.send_buffer.ensureUnusedCapacity(stream.allocator, need);
+        try stream.write(&len_buf);
+        if (payload.len > 0) try stream.write(payload);
+        try self.transport.flush();
+    }
+
     pub fn sendCtrlJson(self: *PeerSession, payload: []const u8) !void {
-        try wire.writeFrameQuic(&self.transport, 0, payload);
+        try self.writeFrameNonblock(0, payload);
     }
 
     pub fn isNearPnExhaustion(self: *const PeerSession) bool {
@@ -611,20 +687,36 @@ pub const PeerSession = struct {
         }
     }
 
-    fn validateDecryptedFrames(self: *PeerSession, payload: []const u8) !void {
+    pub fn validateDecryptedFrames(self: *PeerSession, payload: []const u8) !void {
+        const MAX_FRAMES_PER_PACKET: usize = 64;
+        const INITIAL_STREAM_RECV_MAX: u64 = 2 * 1024 * 1024;
+        var frame_count: usize = 0;
+        var new_sids: [MAX_FRAMES_PER_PACKET]u64 = undefined;
+        var new_sids_len: usize = 0;
+        var ooo_sids: [MAX_FRAMES_PER_PACKET]u64 = undefined;
+        var ooo_offs: [MAX_FRAMES_PER_PACKET]u64 = undefined;
+        var ooo_len: usize = 0;
+
         var offset: usize = 0;
         while (offset < payload.len) {
+            if (frame_count >= MAX_FRAMES_PER_PACKET) return error.InvalidFrame;
+            frame_count += 1;
             const ftype = libfast.quic_frame.FrameType.decode(payload[offset..]) catch return error.InvalidFrame;
             switch (ftype) {
                 .ping => offset += 1,
-                .connection_close => return,
+                .connection_close => {
+                    if (offset + 1 != payload.len) return error.InvalidFrame;
+                    return;
+                },
                 .ack => {
+                    if (payload[offset] != 0x02) return error.InvalidAckFrame;
                     const la = decodeQuicVarInt(payload[offset + 1 ..]) catch return error.InvalidAckFrame;
                     if (la.value > std.math.maxInt(u32)) return error.InvalidAckFrame;
                     var idx = offset + 1 + la.bytes;
                     const delay = decodeQuicVarInt(payload[idx..]) catch return error.InvalidAckFrame;
                     idx += delay.bytes;
                     const rc = decodeQuicVarInt(payload[idx..]) catch return error.InvalidAckFrame;
+                    if (rc.value != 0) return error.InvalidAckFrame;
                     idx += rc.bytes;
                     offset = idx;
                 },
@@ -669,15 +761,50 @@ pub const PeerSession = struct {
                         if (lv.value > payload.len - idx) return error.InvalidFrame;
                         data_len = @intCast(lv.value);
                     }
+                    const end_off = std.math.add(u64, stream_off, @intCast(data_len)) catch return error.StreamWindowExceeded;
                     if (self.transport.connection.getStream(sid_v.value)) |stream| {
-                        const end_off = std.math.add(u64, stream_off, @intCast(data_len)) catch return error.StreamWindowExceeded;
                         if (end_off > stream.recv_max) return error.StreamWindowExceeded;
                         if (stream_off > stream.recv_offset) {
                             if (stream.recv_chunks.contains(stream_off)) return error.DuplicateStreamChunk;
-                            if (stream.recv_chunks.count() >= MAX_STREAM_OOO_CHUNKS) return error.TooManyOutOfOrderChunks;
+                            var pkt_ooo_for_sid: usize = 0;
+                            for (0..ooo_len) |oi| {
+                                if (ooo_sids[oi] == sid_v.value) {
+                                    if (ooo_offs[oi] == stream_off) return error.DuplicateStreamChunk;
+                                    pkt_ooo_for_sid += 1;
+                                }
+                            }
+                            if (stream.recv_chunks.count() + pkt_ooo_for_sid >= MAX_STREAM_OOO_CHUNKS) return error.TooManyOutOfOrderChunks;
+                            ooo_sids[ooo_len] = sid_v.value;
+                            ooo_offs[ooo_len] = stream_off;
+                            ooo_len += 1;
                         }
                     } else {
-                        if (self.transport.connection.streams.count() >= MAX_CONN_STREAMS) return error.TooManyStreams;
+                        if (end_off > INITIAL_STREAM_RECV_MAX) return error.StreamWindowExceeded;
+                        var seen_new = false;
+                        for (new_sids[0..new_sids_len]) |ns| {
+                            if (ns == sid_v.value) {
+                                seen_new = true;
+                                break;
+                            }
+                        }
+                        if (!seen_new) {
+                            if (self.transport.connection.streams.count() + new_sids_len >= MAX_CONN_STREAMS) return error.TooManyStreams;
+                            new_sids[new_sids_len] = sid_v.value;
+                            new_sids_len += 1;
+                        }
+                        if (stream_off > 0) {
+                            var pkt_ooo_for_sid: usize = 0;
+                            for (0..ooo_len) |oi| {
+                                if (ooo_sids[oi] == sid_v.value) {
+                                    if (ooo_offs[oi] == stream_off) return error.DuplicateStreamChunk;
+                                    pkt_ooo_for_sid += 1;
+                                }
+                            }
+                            if (pkt_ooo_for_sid >= MAX_STREAM_OOO_CHUNKS) return error.TooManyOutOfOrderChunks;
+                            ooo_sids[ooo_len] = sid_v.value;
+                            ooo_offs[ooo_len] = stream_off;
+                            ooo_len += 1;
+                        }
                     }
                     offset = idx + data_len;
                 },
@@ -895,4 +1022,26 @@ test "PeerSession.feedPacketSafe blocks 1-RTT replay and oversized ACK largest_a
     @memcpy(pkt2[hdr2_len..], enc2);
 
     try std.testing.expectError(error.InvalidAckFrame, srv.feedPacketSafe(pkt2, src));
+
+    // Trailing frames smuggled after CONNECTION_CLOSE (0x1c) must be rejected.
+    const smuggled_close = [_]u8{ 0x1c, 0x01 };
+    try std.testing.expectError(error.InvalidFrame, srv.validateDecryptedFrames(&smuggled_close));
+    const clean_close = [_]u8{0x1c};
+    try srv.validateDecryptedFrames(&clean_close);
+
+    // Non-zero ACK range count and ECN ACK (0x03) must be rejected.
+    const ecn_ack = [_]u8{ 0x03, 0x01, 0x00, 0x00 };
+    try std.testing.expectError(error.InvalidFrame, srv.validateDecryptedFrames(&ecn_ack));
+    const nonzero_rc_ack = [_]u8{ 0x02, 0x01, 0x00, 0x01 };
+    try std.testing.expectError(error.InvalidAckFrame, srv.validateDecryptedFrames(&nonzero_rc_ack));
+
+    // Intra-packet duplicate out-of-order stream chunks must be rejected.
+    // Two STREAM frames (0x0e = off+len) on sid=4, off=10, len=1 ("a").
+    const dup_ooo = [_]u8{ 0x0e, 0x04, 0x0a, 0x01, 'a', 0x0e, 0x04, 0x0a, 0x01, 'b' };
+    try std.testing.expectError(error.DuplicateStreamChunk, srv.validateDecryptedFrames(&dup_ooo));
+
+    // Brand-new stream exceeding INITIAL_STREAM_RECV_MAX (2 MiB) must be rejected.
+    // STREAM (0x0e) sid=8, off=0x40200001 (4-byte varint > 2MiB), len=1.
+    const huge_off = [_]u8{ 0x0e, 0x08, 0x80, 0x20, 0x00, 0x01, 0x01, 'x' };
+    try std.testing.expectError(error.StreamWindowExceeded, srv.validateDecryptedFrames(&huge_off));
 }

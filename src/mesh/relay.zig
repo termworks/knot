@@ -151,17 +151,13 @@ pub const RelayService = struct {
 
     /// Handle incoming STUN (0x00..0x3F) and blind rendezvous (0xD2) UDP packets.
     pub fn handleRawUdpWithMgr(self: *RelayService, mgr: *peer_mgr.PeerManager, fd: posix.socket_t, data: []const u8, src: posix.sockaddr.storage) void {
+        if (mgr.config.node_role != .relay) return;
         if (data.len >= 20 and (data[0] & 0xC0) == 0) {
             self.handleRawUdp(fd, data, src);
             return;
         }
-        if (mgr.config.node_role != .relay) return;
         if (data.len <= wire.RENDEZVOUS_HDR_LEN) return;
         if (data[0] != wire.PACKET_RENDEZVOUS or data[1] != wire.RENDEZVOUS_REQ) return;
-
-        const now = compat.monoMs();
-        if (!self.global_rendezvous_rl.allow(now)) return;
-        if (!self.rendezvous_rl.allow(src, now)) return;
 
         const token_hash: [32]u8 = data[2..34].*;
         const inner = data[wire.RENDEZVOUS_HDR_LEN..];
@@ -173,10 +169,20 @@ pub const RelayService = struct {
             ((b0 & 0xC0) == 0x40 and inner.len >= 1 + wire.CONN_ID_LEN + 1 + 16);
         if (!is_valid_inner) return;
 
+        const now = compat.monoMs();
+        if (!self.rendezvous_rl.allow(src, now)) return;
+
         const src_key = wire.SrcKey.fromStorage(src);
         var bridge: ?*RendezvousBridge = null;
+        var same_token_count: usize = 0;
+        var same_ip_count: usize = 0;
         for (self.rendezvous_bridges.items) |rb| {
-            if (!rb.done and std.mem.eql(u8, &rb.token_hash, &token_hash) and wire.SrcKey.fromStorage(rb.joiner_src).eql(src_key)) {
+            if (rb.done) continue;
+            const eq_tok = std.mem.eql(u8, &rb.token_hash, &token_hash);
+            const eq_ip = wire.SrcKey.fromStorage(rb.joiner_src).sameIp(src_key);
+            if (eq_tok) same_token_count += 1;
+            if (eq_ip) same_ip_count += 1;
+            if (eq_tok and wire.SrcKey.fromStorage(rb.joiner_src).eql(src_key)) {
                 bridge = rb;
                 break;
             }
@@ -184,6 +190,11 @@ pub const RelayService = struct {
 
         if (bridge == null) {
             if (self.rendezvous_bridges.items.len >= MAX_RENDEZVOUS_BRIDGES) return;
+            if (same_token_count >= 2 or same_ip_count >= 2) return;
+            // Opening packet for a new rendezvous bridge must be a valid ClientHello or handshake fragment carrying HANDSHAKE_MAGIC.
+            if (inner.len < 4 or !std.mem.eql(u8, inner[1..4], &wire.HANDSHAKE_MAGIC)) return;
+            if (b0 != wire.PACKET_CLIENT_HELLO and b0 != wire.PACKET_HANDSHAKE_FRAG) return;
+
             const now_sec = compat.nowSec();
             var inviter_did: ?[]const u8 = null;
             for (self.pending_invites.items) |slot| {
@@ -193,12 +204,13 @@ pub const RelayService = struct {
                 }
             }
             const idid = inviter_did orelse return;
+            if (!self.global_rendezvous_rl.allow(now)) return;
             if (!mgr.isTrustedDid(idid)) return;
             const inviter_sess = mgr.findSessionByDid(idid) orelse return;
             if (inviter_sess.transport.isRemoteClosed()) return;
 
             const inv_sid = inviter_sess.transport.openStream() catch return;
-            inviter_sess.transport.sendOnStream(inv_sid, &[_]u8{@backingInt(wire.StreamKind.relay)}) catch {
+            inviter_sess.sendOnStreamNonblock(inv_sid, &[_]u8{@backingInt(wire.StreamKind.relay)}) catch {
                 inviter_sess.transport.closeStream(inv_sid) catch {};
                 return;
             };
@@ -213,7 +225,7 @@ pub const RelayService = struct {
                 inviter_sess.transport.closeStream(inv_sid) catch {};
                 return;
             };
-            wire.writeFrameQuic(&inviter_sess.transport, inv_sid, hdr) catch {
+            inviter_sess.writeFrameNonblock(inv_sid, hdr) catch {
                 inviter_sess.transport.closeStream(inv_sid) catch {};
                 return;
             };
@@ -238,6 +250,8 @@ pub const RelayService = struct {
                 return;
             };
             bridge = rb;
+        } else {
+            if (!self.global_rendezvous_rl.allow(now)) return;
         }
 
         const rb = bridge.?;
@@ -256,8 +270,8 @@ pub const RelayService = struct {
     pub fn handleRawUdp(self: *RelayService, fd: posix.socket_t, data: []const u8, src: posix.sockaddr.storage) void {
         if (data.len < 20 or (data[0] & 0xC0) != 0) return;
         const now = compat.monoMs();
-        if (!self.global_stun_rl.allow(now)) return;
         if (!self.stun_rl.allow(src, now)) return;
+        if (!self.global_stun_rl.allow(now)) return;
         const view = libdice.parse_stun_message(data) catch return;
         if (!libdice.stun_is_binding_request(view)) return;
 
@@ -328,13 +342,15 @@ pub const RelayService = struct {
                 rbi += 1;
             }
         }
-        var pi: usize = 0;
-        while (pi < self.pending_invites.items.len) {
-            if (std.mem.eql(u8, self.pending_invites.items[pi].inviter_did, dead.peer_did)) {
-                self.allocator.free(self.pending_invites.items[pi].inviter_did);
-                _ = self.pending_invites.orderedRemove(pi);
-            } else {
-                pi += 1;
+        if (dead.confirmed) {
+            var pi: usize = 0;
+            while (pi < self.pending_invites.items.len) {
+                if (std.mem.eql(u8, self.pending_invites.items[pi].inviter_did, dead.peer_did)) {
+                    self.allocator.free(self.pending_invites.items[pi].inviter_did);
+                    _ = self.pending_invites.orderedRemove(pi);
+                } else {
+                    pi += 1;
+                }
             }
         }
     }
@@ -508,7 +524,7 @@ pub const RelayService = struct {
                     self.handleControlFrame(mgr, s, frame) catch |err| {
                         const emsg = std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
                         defer if (emsg.len > 12) self.allocator.free(emsg);
-                        wire.writeFrameQuic(&s.session.transport, s.stream_id, emsg) catch {};
+                        s.session.writeFrameNonblock(s.stream_id, emsg) catch {};
                         s.done = true;
                     };
                     if (s.bridging) {
@@ -558,14 +574,14 @@ pub const RelayService = struct {
                     const fmt = try wire.formatStorage(self.allocator, pa);
                     defer self.allocator.free(fmt);
                     try self.upsertRecord(s.session.peer_did, s.session.peer_name, fmt, ice_desc);
-                    try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
+                    try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true}");
                     return;
                 }
                 break :blk "";
             };
             if (ep.len > 0 and !wire.isSafeLabel(ep, 128)) return error.InvalidRelayFrame;
             try self.upsertRecord(s.session.peer_did, s.session.peer_name, ep, ice_desc);
-            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
+            try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true}");
             return;
         }
 
@@ -580,11 +596,11 @@ pub const RelayService = struct {
                     try out.appendSlice(self.allocator, ",\"endpoint\":");
                     try wire.jsonEscapeAppend(self.allocator, &out, r.endpoint);
                     try out.appendSlice(self.allocator, ",\"ice\":\"\"}");
-                    try wire.writeFrameQuic(&s.session.transport, s.stream_id, out.items);
+                    try s.session.writeFrameNonblock(s.stream_id, out.items);
                     return;
                 }
             }
-            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":false,\"error\":\"not_found\"}");
+            try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":false,\"error\":\"not_found\"}");
             return;
         }
 
@@ -608,7 +624,7 @@ pub const RelayService = struct {
                     try push_msg.appendSlice(self.allocator, ",\"payload\":");
                     try wire.jsonEscapeAppend(self.allocator, &push_msg, payload);
                     try push_msg.append(self.allocator, '}');
-                    wire.writeFrameQuic(&other.session.transport, other.stream_id, push_msg.items) catch break;
+                    other.session.writeFrameNonblock(other.stream_id, push_msg.items) catch break;
                     pushed = true;
                     break;
                 }
@@ -629,7 +645,7 @@ pub const RelayService = struct {
                     });
                 }
             }
-            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
+            try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true}");
             return;
         }
 
@@ -651,11 +667,11 @@ pub const RelayService = struct {
                     try out.appendSlice(self.allocator, ",\"payload\":");
                     try wire.jsonEscapeAppend(self.allocator, &out, taken.payload);
                     try out.append(self.allocator, '}');
-                    try wire.writeFrameQuic(&s.session.transport, s.stream_id, out.items);
+                    try s.session.writeFrameNonblock(s.stream_id, out.items);
                     return;
                 }
             }
-            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true,\"empty\":true}");
+            try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true,\"empty\":true}");
             return;
         }
 
@@ -673,7 +689,7 @@ pub const RelayService = struct {
                 if (std.mem.eql(u8, &slot.token_hash, &th)) {
                     if (!std.mem.eql(u8, slot.inviter_did, s.session.peer_did)) return error.AccessDenied;
                     slot.expires_at = exp;
-                    try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
+                    try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true}");
                     return;
                 }
             }
@@ -689,7 +705,7 @@ pub const RelayService = struct {
                 .inviter_did = try self.allocator.dupe(u8, s.session.peer_did),
                 .expires_at = exp,
             });
-            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
+            try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true}");
             return;
         }
 
@@ -708,7 +724,7 @@ pub const RelayService = struct {
                     idx += 1;
                 }
             }
-            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true}");
+            try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true}");
             return;
         }
 
@@ -727,13 +743,14 @@ pub const RelayService = struct {
 
             // Open a paired 0x50 relay stream to the target peer and splice full-duplex bytes.
             const b_sid = try target_sess.transport.openStream();
-            try target_sess.transport.sendOnStream(b_sid, &[_]u8{@backingInt(wire.StreamKind.relay)});
+            errdefer target_sess.transport.closeStream(b_sid) catch {};
+            try target_sess.sendOnStreamNonblock(b_sid, &[_]u8{@backingInt(wire.StreamKind.relay)});
             var hdr: std.ArrayList(u8) = .empty;
             defer hdr.deinit(self.allocator);
             try hdr.appendSlice(self.allocator, "{\"op\":\"incoming_bridge\",\"from\":");
             try wire.jsonEscapeAppend(self.allocator, &hdr, s.session.peer_did);
             try hdr.append(self.allocator, '}');
-            try wire.writeFrameQuic(&target_sess.transport, b_sid, hdr.items);
+            try target_sess.writeFrameNonblock(b_sid, hdr.items);
 
             const b_stream = try ActiveRelayStream.init(self.allocator, target_sess, b_sid);
             b_stream.partner_sess = s.session;
@@ -744,7 +761,7 @@ pub const RelayService = struct {
             s.partner_sess = target_sess;
             s.partner_sid = b_sid;
             s.bridging = true;
-            try wire.writeFrameQuic(&s.session.transport, s.stream_id, "{\"ok\":true,\"bridged\":true}");
+            try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true,\"bridged\":true}");
             return;
         }
     }
@@ -854,8 +871,10 @@ pub const RelayClient = struct {
     }
 
     pub fn dropSession(self: *RelayClient, dead: *qs.PeerSession) void {
-        if (self.relay_did) |rd| {
-            if (std.mem.eql(u8, rd, dead.peer_did)) self.resetStream();
+        if (dead.confirmed) {
+            if (self.relay_did) |rd| {
+                if (std.mem.eql(u8, rd, dead.peer_did)) self.resetStream();
+            }
         }
         var i: usize = 0;
         while (i < self.tunnels.items.len) {
@@ -1043,6 +1062,11 @@ pub const RelayClient = struct {
         var tmp: [16384]u8 = undefined;
         var udp_buf: [2048]u8 = undefined;
         var frame_buf: [2050]u8 = undefined;
+        var to_disconnect: std.ArrayList(struct { did: []u8, port: u16 }) = .empty;
+        defer {
+            for (to_disconnect.items) |td| self.allocator.free(td.did);
+            to_disconnect.deinit(self.allocator);
+        }
 
         var i: usize = 0;
         while (i < self.tunnels.items.len) {
@@ -1053,6 +1077,7 @@ pub const RelayClient = struct {
                 continue;
             }
             if ((t.state == .awaiting_ack or t.state == .awaiting_incoming_hdr) and now - t.started_ms > 5000) {
+                t.relay_sess.transport.closeStream(t.stream_id) catch {};
                 t.state = .done;
                 t.deinit();
                 _ = self.tunnels.orderedRemove(i);
@@ -1126,27 +1151,34 @@ pub const RelayClient = struct {
                             const is_e2e = if (p.value.object.get("e2e_intro")) |ev| (ev == .bool and ev.bool) else false;
                             if (is_e2e) {
                                 if (getStr(p.value.object, "from")) |from_did| {
-                                    // Accept E2E intro tunnel only from an active admin in a mesh with non-empty host_cap.
-                                    var admin_ok = false;
-                                    if (mgr.mesh_store) |ms| {
-                                        const now_sec = compat.nowSec();
-                                        for (ms.meshes.items) |m| {
-                                            if (m.host_cap.items.len == 0) continue;
-                                            if (m.roster.findPeerByDid(t.relay_sess.peer_did)) |vp| {
-                                                if (vp.isActive(now_sec) and vp.role == .admin) {
-                                                    admin_ok = true;
-                                                    break;
+                                    if (wire.isSafeLabel(from_did, 128) and
+                                        !std.mem.eql(u8, from_did, mgr.identity.did) and
+                                        !std.mem.eql(u8, from_did, t.relay_sess.peer_did))
+                                    {
+                                        // Accept E2E intro tunnel only from an active PQ-verified admin in a mesh with non-empty host_cap.
+                                        var admin_ok = false;
+                                        if (mgr.mesh_store) |ms| {
+                                            const now_sec = compat.nowSec();
+                                            for (ms.meshes.items) |m| {
+                                                if (m.host_cap.items.len == 0) continue;
+                                                if (m.roster.findPeerByDid(t.relay_sess.peer_did)) |vp| {
+                                                    if (vp.isActive(now_sec) and vp.role == .admin and
+                                                        (!t.relay_sess.has_peer_pq_pub or vp.matchesPqPub(t.relay_sess.peer_pq_pub)))
+                                                    {
+                                                        admin_ok = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    if (admin_ok) {
-                                        self.allocator.free(t.peer_did);
-                                        t.peer_did = self.allocator.dupe(u8, from_did) catch "";
-                                        t.is_e2e_intro = true;
-                                        t.state = .bridging;
-                                        t.last_active_ms = now;
-                                        accepted = true;
+                                        if (admin_ok) {
+                                            self.allocator.free(t.peer_did);
+                                            t.peer_did = self.allocator.dupe(u8, from_did) catch "";
+                                            t.is_e2e_intro = true;
+                                            t.state = .bridging;
+                                            t.last_active_ms = now;
+                                            accepted = true;
+                                        }
                                     }
                                 }
                             } else if (is_rdv) {
@@ -1264,23 +1296,30 @@ pub const RelayClient = struct {
             if (stream_eof) t.state = .done;
             if (t.state == .done) {
                 if (t.peer_did.len > 0) {
-                    if (mgr.findSessionByDid(t.peer_did)) |existing| {
-                        if (existing.path == .relay) {
-                            if (existing.transport.peer_address) |pa| {
-                                if (pa.family == posix.AF.INET) {
-                                    const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pa));
-                                    if (std.mem.bigToNative(u16, sin.port) == t.local_port) {
-                                        mgr.disconnectDid(t.peer_did);
-                                    }
-                                }
+                    if (self.allocator.dupe(u8, t.peer_did)) |did_dup| {
+                        to_disconnect.append(self.allocator, .{ .did = did_dup, .port = t.local_port }) catch self.allocator.free(did_dup);
+                    } else |_| {}
+                }
+                _ = self.tunnels.orderedRemove(i);
+                t.deinit();
+            } else {
+                i += 1;
+            }
+        }
+
+        // Disconnect any relay session bound to a closed tunnel AFTER mutating self.tunnels to prevent re-entrant UAF/OOB.
+        for (to_disconnect.items) |td| {
+            if (mgr.findSessionByDid(td.did)) |existing| {
+                if (existing.path == .relay) {
+                    if (existing.transport.peer_address) |pa| {
+                        if (pa.family == posix.AF.INET) {
+                            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pa));
+                            if (std.mem.bigToNative(u16, sin.port) == td.port) {
+                                mgr.disconnectDid(td.did);
                             }
                         }
                     }
                 }
-                t.deinit();
-                _ = self.tunnels.orderedRemove(i);
-            } else {
-                i += 1;
             }
         }
     }

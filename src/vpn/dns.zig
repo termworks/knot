@@ -1,6 +1,7 @@
 const std = @import("std");
 const posix = std.posix;
 const compat = @import("../core/compat.zig");
+const identity_mod = @import("../mesh/identity.zig");
 const roster_mod = @import("../mesh/roster.zig");
 const mesh_store_mod = @import("../mesh/mesh_store.zig");
 const wire = @import("../mesh/wire.zig");
@@ -94,33 +95,35 @@ fn collectDnsMatchesFromRoster(
     by_tag: bool,
     ov_net: [4]u8,
     ov_prefix: u8,
+    enforce_derived_ip: bool,
+    reserved_ips: []const [4]u8,
     matched_ips: *std.ArrayList([4]u8),
 ) !void {
     for (roster.peers.items) |peer| {
         if (!peer.isActive(now_sec)) continue;
-        if (!by_tag) {
-            if (std.ascii.eqlIgnoreCase(peer.name, label)) {
-                if (wire.parseIpv4Literal(peer.overlay_ipv4)) |ip4| {
-                    if (routes_mod.isValidOverlayPeerIp(ip4, ov_net, ov_prefix)) {
-                        try appendUniqueIp(allocator, matched_ips, ip4);
-                    }
-                }
-            }
-        } else {
-            var tag_hit = false;
+        const is_match = if (!by_tag)
+            std.ascii.eqlIgnoreCase(peer.name, label)
+        else blk: {
             for (peer.tags.items) |t| {
-                if (std.ascii.eqlIgnoreCase(t, label)) {
-                    tag_hit = true;
-                    break;
-                }
+                if (std.ascii.eqlIgnoreCase(t, label)) break :blk true;
             }
-            if (tag_hit) {
-                if (wire.parseIpv4Literal(peer.overlay_ipv4)) |ip4| {
-                    if (routes_mod.isValidOverlayPeerIp(ip4, ov_net, ov_prefix)) {
-                        try appendUniqueIp(allocator, matched_ips, ip4);
+            break :blk false;
+        };
+        if (!is_match) continue;
+        if (wire.parseIpv4Literal(peer.overlay_ipv4)) |ip4| {
+            if (!routes_mod.isValidOverlayPeerIp(ip4, ov_net, ov_prefix)) continue;
+            if (enforce_derived_ip) {
+                if (!identity_mod.didMatchesOverlayIpv4(allocator, peer.did, ip4, ov_net, ov_prefix)) continue;
+                var collides = false;
+                for (reserved_ips) |rip| {
+                    if (std.mem.eql(u8, &ip4, &rip)) {
+                        collides = true;
+                        break;
                     }
                 }
+                if (collides) continue;
             }
+            try appendUniqueIp(allocator, matched_ips, ip4);
         }
     }
 }
@@ -184,6 +187,22 @@ fn buildDnsResponseEx(
         const label = qname[0 .. qname.len - suffix.len];
         const now_sec = compat.nowSec();
         if (ms) |store| {
+            // Collect self IP + all active owned-mesh peer IPs so joined meshes cannot spoof owned hosts via 16-bit IPv4 collision.
+            var reserved_ips: std.ArrayList([4]u8) = .empty;
+            defer reserved_ips.deinit(allocator);
+            if (@import("libself").DidKey.parse(allocator, store.self_did)) |parsed_did| {
+                const sip = identity_mod.deriveOverlayIpv4WithBase(parsed_did.public_key, 0, ov_net[0], ov_net[1], ov_net[2], ov_prefix);
+                try appendUniqueIp(allocator, &reserved_ips, sip);
+            } else |_| {}
+            for (store.meshes.items) |om| {
+                if (!om.owned) continue;
+                for (om.roster.peers.items) |op| {
+                    if (!op.isActive(now_sec)) continue;
+                    if (wire.parseIpv4Literal(op.overlay_ipv4)) |oip| {
+                        try appendUniqueIp(allocator, &reserved_ips, oip);
+                    }
+                }
+            }
             // Qualified `<peer>.<mesh>.<domain>`: strictly bound to the named mesh (never falls through).
             if (std.mem.indexOfScalar(u8, label, '.')) |dot| {
                 const peer_lbl = label[0..dot];
@@ -191,9 +210,9 @@ fn buildDnsResponseEx(
                 if (std.mem.indexOfScalar(u8, mesh_lbl, '.') == null) {
                     if (store.findMesh(mesh_lbl)) |m| {
                         if (m.hostCapAllows("vpn")) {
-                            try collectDnsMatchesFromRoster(allocator, &m.roster, peer_lbl, now_sec, false, ov_net, ov_prefix, &matched_ips);
+                            try collectDnsMatchesFromRoster(allocator, &m.roster, peer_lbl, now_sec, false, ov_net, ov_prefix, !m.owned, reserved_ips.items, &matched_ips);
                             if (matched_ips.items.len == 0) {
-                                try collectDnsMatchesFromRoster(allocator, &m.roster, peer_lbl, now_sec, true, ov_net, ov_prefix, &matched_ips);
+                                try collectDnsMatchesFromRoster(allocator, &m.roster, peer_lbl, now_sec, true, ov_net, ov_prefix, !m.owned, reserved_ips.items, &matched_ips);
                             }
                         }
                     }
@@ -203,18 +222,18 @@ fn buildDnsResponseEx(
                 const personal_id = mesh_store_mod.computeMeshId(store.self_did, &store.self_pq_pub_bytes);
                 if (store.findMeshById(&personal_id)) |pm| {
                     if (pm.hostCapAllows("vpn")) {
-                        try collectDnsMatchesFromRoster(allocator, &pm.roster, label, now_sec, false, ov_net, ov_prefix, &matched_ips);
+                        try collectDnsMatchesFromRoster(allocator, &pm.roster, label, now_sec, false, ov_net, ov_prefix, false, reserved_ips.items, &matched_ips);
                         if (matched_ips.items.len == 0) {
-                            try collectDnsMatchesFromRoster(allocator, &pm.roster, label, now_sec, true, ov_net, ov_prefix, &matched_ips);
+                            try collectDnsMatchesFromRoster(allocator, &pm.roster, label, now_sec, true, ov_net, ov_prefix, false, reserved_ips.items, &matched_ips);
                         }
                     }
                 }
                 if (matched_ips.items.len == 0 and !std.mem.eql(u8, store.default_mesh_id, &personal_id)) {
                     if (store.findMeshById(store.default_mesh_id)) |dm| {
                         if (dm.hostCapAllows("vpn")) {
-                            try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, false, ov_net, ov_prefix, &matched_ips);
+                            try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, false, ov_net, ov_prefix, !dm.owned, reserved_ips.items, &matched_ips);
                             if (matched_ips.items.len == 0) {
-                                try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, true, ov_net, ov_prefix, &matched_ips);
+                                try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, true, ov_net, ov_prefix, !dm.owned, reserved_ips.items, &matched_ips);
                             }
                         }
                     }
@@ -223,7 +242,7 @@ fn buildDnsResponseEx(
                     for (store.meshes.items) |m| {
                         if (!m.owned or !m.hostCapAllows("vpn")) continue;
                         if (std.mem.eql(u8, m.id, &personal_id) or std.mem.eql(u8, m.id, store.default_mesh_id)) continue;
-                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, false, ov_net, ov_prefix, &matched_ips);
+                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, false, ov_net, ov_prefix, false, reserved_ips.items, &matched_ips);
                         if (matched_ips.items.len > 0) break;
                     }
                 }
@@ -231,7 +250,7 @@ fn buildDnsResponseEx(
                     for (store.meshes.items) |m| {
                         if (!m.owned or !m.hostCapAllows("vpn")) continue;
                         if (std.mem.eql(u8, m.id, &personal_id) or std.mem.eql(u8, m.id, store.default_mesh_id)) continue;
-                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, true, ov_net, ov_prefix, &matched_ips);
+                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, true, ov_net, ov_prefix, false, reserved_ips.items, &matched_ips);
                         if (matched_ips.items.len > 0) break;
                     }
                 }
@@ -242,7 +261,7 @@ fn buildDnsResponseEx(
                         if (m.owned or !m.hostCapAllows("vpn")) continue;
                         if (std.mem.eql(u8, m.id, store.default_mesh_id)) continue;
                         const before = matched_ips.items.len;
-                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, false, ov_net, ov_prefix, &matched_ips);
+                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, false, ov_net, ov_prefix, true, reserved_ips.items, &matched_ips);
                         if (matched_ips.items.len > before) joined_mesh_hits += 1;
                     }
                     if (joined_mesh_hits > 1) {
@@ -255,7 +274,7 @@ fn buildDnsResponseEx(
                         if (m.owned or !m.hostCapAllows("vpn")) continue;
                         if (std.mem.eql(u8, m.id, store.default_mesh_id)) continue;
                         const before = matched_ips.items.len;
-                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, true, ov_net, ov_prefix, &matched_ips);
+                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, true, ov_net, ov_prefix, true, reserved_ips.items, &matched_ips);
                         if (matched_ips.items.len > before) joined_tag_hits += 1;
                     }
                     if (joined_tag_hits > 1) {
@@ -264,9 +283,9 @@ fn buildDnsResponseEx(
                 }
             }
         } else if (single_roster) |roster| {
-            try collectDnsMatchesFromRoster(allocator, roster, label, now_sec, false, ov_net, ov_prefix, &matched_ips);
+            try collectDnsMatchesFromRoster(allocator, roster, label, now_sec, false, ov_net, ov_prefix, false, &.{}, &matched_ips);
             if (matched_ips.items.len == 0) {
-                try collectDnsMatchesFromRoster(allocator, roster, label, now_sec, true, ov_net, ov_prefix, &matched_ips);
+                try collectDnsMatchesFromRoster(allocator, roster, label, now_sec, true, ov_net, ov_prefix, false, &.{}, &matched_ips);
             }
         }
     }
@@ -331,7 +350,6 @@ fn buildTestQuery(qname: []const u8, qtype: u16, out: []u8) usize {
 
 test "Slice 4: MagicDNS resolves <peer>.knot, <tag>.knot, and NXDOMAIN for revoked peers" {
     const allocator = std.testing.allocator;
-    const identity_mod = @import("../mesh/identity.zig");
 
     var id_a = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x91));
     defer id_a.deinit();
@@ -386,7 +404,6 @@ test "Slice 4: MagicDNS resolves <peer>.knot, <tag>.knot, and NXDOMAIN for revok
 
 test "MagicDNS multi-mesh hardening blocks arbitrary IPv4, host_cap bypass, qualified fallthrough, and ambiguity" {
     const allocator = std.testing.allocator;
-    const identity_mod = @import("../mesh/identity.zig");
 
     var id_self = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x61));
     defer id_self.deinit();
@@ -429,7 +446,7 @@ test "MagicDNS multi-mesh hardening blocks arbitrary IPv4, host_cap bypass, qual
         .subject_did = id_m1b.did,
         .subject_pq_pub = id_m1b.pq_pub_bytes,
         .subject_name = "db",
-        .overlay_ipv4 = "100.100.2.20",
+        .overlay_ipv4 = id_m1b.overlayIpv4Str(),
     });
     j1b.deinit(allocator);
     var id_m1c = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x66));
@@ -439,7 +456,7 @@ test "MagicDNS multi-mesh hardening blocks arbitrary IPv4, host_cap bypass, qual
         .subject_did = id_m1c.did,
         .subject_pq_pub = id_m1c.pq_pub_bytes,
         .subject_name = "ghost.self",
-        .overlay_ipv4 = "100.100.2.21",
+        .overlay_ipv4 = id_m1c.overlayIpv4Str(),
     });
     j1c.deinit(allocator);
     var id_m1d = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x67));
@@ -449,9 +466,19 @@ test "MagicDNS multi-mesh hardening blocks arbitrary IPv4, host_cap bypass, qual
         .subject_did = id_m1d.did,
         .subject_pq_pub = id_m1d.pq_pub_bytes,
         .subject_name = "shared",
-        .overlay_ipv4 = "100.100.2.22",
+        .overlay_ipv4 = id_m1d.overlayIpv4Str(),
     });
     j1d.deinit(allocator);
+    var id_m1_spoof = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x68));
+    defer id_m1_spoof.deinit();
+    var j1e = try j1.roster.issue(&id_m1, .{
+        .action = .trust,
+        .subject_did = id_m1_spoof.did,
+        .subject_pq_pub = id_m1_spoof.pq_pub_bytes,
+        .subject_name = "spoof-ip",
+        .overlay_ipv4 = "100.100.1.10",
+    });
+    j1e.deinit(allocator);
 
     // Joined mesh 2 also defines "shared" (causing cross-mesh ambiguity) and mesh 3 has host_cap = [] (no vpn).
     const mid2 = mesh_store_mod.computeMeshId(id_m2.did, &id_m2.pq_pub_bytes);
@@ -462,7 +489,7 @@ test "MagicDNS multi-mesh hardening blocks arbitrary IPv4, host_cap bypass, qual
         .subject_pq_pub = id_m2.pq_pub_bytes,
         .subject_name = "shared",
         .role = .admin,
-        .overlay_ipv4 = "100.100.3.30",
+        .overlay_ipv4 = id_m2.overlayIpv4Str(),
     });
     j2a.deinit(allocator);
 
@@ -473,6 +500,11 @@ test "MagicDNS multi-mesh hardening blocks arbitrary IPv4, host_cap bypass, qual
     const q1 = buildTestQuery("loopback-evil.knot", QTYPE_A, &qbuf);
     const r1 = try buildDnsResponseMeshStore(allocator, qbuf[0..q1], "knot", &ms, &rbuf);
     try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, r1[6..8], .big));
+
+    // 1b. Non-DID-derived overlay IP in a joined mesh (spoofing owned peer IP) is rejected -> NXDOMAIN.
+    const q1b = buildTestQuery("spoof-ip.m1.knot", QTYPE_A, &qbuf);
+    const r1b = try buildDnsResponseMeshStore(allocator, qbuf[0..q1b], "knot", &ms, &rbuf);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, r1b[6..8], .big));
 
     // 2. Personal mesh tag "db" resolves to 100.100.1.10, NOT hijacked by joined peer named "db".
     const q2 = buildTestQuery("db.knot", QTYPE_A, &qbuf);
@@ -492,10 +524,23 @@ test "MagicDNS multi-mesh hardening blocks arbitrary IPv4, host_cap bypass, qual
     const q5 = buildTestQuery("shared.m2.knot", QTYPE_A, &qbuf);
     const r5 = try buildDnsResponseMeshStore(allocator, qbuf[0..q5], "knot", &ms, &rbuf);
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, r5[6..8], .big));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 100, 100, 3, 30 }, r5[r5.len - 4 ..]);
+    try std.testing.expectEqualSlices(u8, &id_m2.overlay_ipv4, r5[r5.len - 4 ..]);
 
     // 5. Removing "vpn" from m2's host_cap blocks shared.m2.knot immediately.
     try ms.setHostCap(j2.id, &.{"cp"});
     const r6 = try buildDnsResponseMeshStore(allocator, qbuf[0..q5], "knot", &ms, &rbuf);
     try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, r6[6..8], .big));
+
+    // 6. Joined mesh peer whose DID-derived overlay IP collides with an active owned-mesh peer IP is rejected.
+    var pm_own = try pm.roster.issue(&id_self, .{
+        .action = .trust,
+        .subject_did = id_own.did,
+        .subject_pq_pub = id_own.pq_pub_bytes,
+        .subject_name = "srv",
+        .overlay_ipv4 = id_m1b.overlayIpv4Str(),
+    });
+    pm_own.deinit(allocator);
+    const q6 = buildTestQuery("db.m1.knot", QTYPE_A, &qbuf);
+    const r7 = try buildDnsResponseMeshStore(allocator, qbuf[0..q6], "knot", &ms, &rbuf);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, r7[6..8], .big));
 }

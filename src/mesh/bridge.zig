@@ -1,4 +1,5 @@
 const std = @import("std");
+const libself = @import("libself");
 const compat = @import("../core/compat.zig");
 const config_mod = @import("../core/lua/config.zig");
 const identity_mod = @import("identity.zig");
@@ -26,6 +27,7 @@ pub const IntroToken = struct {
     src_did: []u8,
     src_pq_pub: [identity_mod.PQ_PUB_LEN]u8,
     dst_did: []u8,
+    dst_pq_pin: [identity_mod.PQ_PIN_LEN]u8 = @splat(0),
     allow: std.ArrayList([]u8) = .empty,
     expires_at: i64,
     ed_sig: [64]u8,
@@ -60,6 +62,7 @@ pub const IntroToken = struct {
             .src_did = try allocator.dupe(u8, self.src_did),
             .src_pq_pub = self.src_pq_pub,
             .dst_did = try allocator.dupe(u8, self.dst_did),
+            .dst_pq_pin = self.dst_pq_pin,
             .expires_at = self.expires_at,
             .ed_sig = self.ed_sig,
             .pq_sig = self.pq_sig,
@@ -85,6 +88,8 @@ pub const IntroToken = struct {
         const vp_b64 = std.base64.standard.Encoder.encode(&vp_buf, &self.voucher_pq_pub);
         var sp_buf: [std.base64.standard.Encoder.calcSize(identity_mod.PQ_PUB_LEN)]u8 = undefined;
         const sp_b64 = std.base64.standard.Encoder.encode(&sp_buf, &self.src_pq_pub);
+        var dp_buf: [std.base64.url_safe_no_pad.Encoder.calcSize(identity_mod.PQ_PIN_LEN)]u8 = undefined;
+        const dp_b64 = std.base64.url_safe_no_pad.Encoder.encode(&dp_buf, &self.dst_pq_pin);
         const id_hex = self.idHex();
 
         var out: std.ArrayList(u8) = .empty;
@@ -105,6 +110,8 @@ pub const IntroToken = struct {
         try out.append(allocator, '\n');
         try out.appendSlice(allocator, self.dst_did);
         try out.append(allocator, '\n');
+        try out.appendSlice(allocator, dp_b64);
+        try out.append(allocator, '\n');
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}\n{d}", .{ self.expires_at, self.allow.items.len }));
         for (self.allow.items) |c| {
             try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "\n{d}:", .{c.len}));
@@ -120,6 +127,7 @@ pub const IntroToken = struct {
         src_did: []const u8,
         src_pq_pub: [identity_mod.PQ_PUB_LEN]u8,
         dst_did: []const u8,
+        dst_pq_pin: [identity_mod.PQ_PIN_LEN]u8,
         allow: []const []const u8,
         ttl_sec: i64,
     ) !IntroToken {
@@ -135,6 +143,7 @@ pub const IntroToken = struct {
             .src_did = try allocator.dupe(u8, src_did),
             .src_pq_pub = src_pq_pub,
             .dst_did = try allocator.dupe(u8, dst_did),
+            .dst_pq_pin = dst_pq_pin,
             .expires_at = compat.nowSec() + @min(@max(ttl_sec, 5), 300),
             .ed_sig = undefined,
             .pq_sig = undefined,
@@ -174,6 +183,7 @@ pub const IntroToken = struct {
         var nbuf: [32]u8 = undefined;
         var vp_buf: [std.base64.standard.Encoder.calcSize(identity_mod.PQ_PUB_LEN)]u8 = undefined;
         var sp_buf: [std.base64.standard.Encoder.calcSize(identity_mod.PQ_PUB_LEN)]u8 = undefined;
+        var dp_buf: [std.base64.url_safe_no_pad.Encoder.calcSize(identity_mod.PQ_PIN_LEN)]u8 = undefined;
         var ed_buf: [std.base64.standard.Encoder.calcSize(64)]u8 = undefined;
         var pq_buf: [std.base64.standard.Encoder.calcSize(identity_mod.PQ_SIG_LEN)]u8 = undefined;
         const id_hex = self.idHex();
@@ -192,6 +202,8 @@ pub const IntroToken = struct {
         try wire.jsonEscapeAppend(allocator, &out, std.base64.standard.Encoder.encode(&sp_buf, &self.src_pq_pub));
         try out.appendSlice(allocator, ",\"dst_did\":");
         try wire.jsonEscapeAppend(allocator, &out, self.dst_did);
+        try out.appendSlice(allocator, ",\"dst_pq_pin\":");
+        try wire.jsonEscapeAppend(allocator, &out, std.base64.url_safe_no_pad.Encoder.encode(&dp_buf, &self.dst_pq_pin));
         try out.appendSlice(allocator, ",\"allow\":[");
         for (self.allow.items, 0..) |c, ci| {
             if (ci > 0) try out.append(allocator, ',');
@@ -229,10 +241,15 @@ pub const IntroToken = struct {
         const sdid = getStr(o, "src_did") orelse return error.InvalidIntroToken;
         const spq_s = getStr(o, "src_pq_pub") orelse return error.InvalidIntroToken;
         const ddid = getStr(o, "dst_did") orelse return error.InvalidIntroToken;
+        const dpin_s = getStr(o, "dst_pq_pin") orelse return error.InvalidIntroToken;
         const ed_s = getStr(o, "ed_sig") orelse return error.InvalidIntroToken;
         const pq_s = getStr(o, "pq_sig") orelse return error.InvalidIntroToken;
         const exp_v = o.get("expires_at") orelse return error.InvalidIntroToken;
         if (exp_v != .integer) return error.InvalidIntroToken;
+
+        var dpin: [identity_mod.PQ_PIN_LEN]u8 = undefined;
+        if ((std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(dpin_s) catch return error.InvalidIntroToken) != dpin.len) return error.InvalidIntroToken;
+        std.base64.url_safe_no_pad.Decoder.decode(&dpin, dpin_s) catch return error.InvalidIntroToken;
 
         var vpq: [identity_mod.PQ_PUB_LEN]u8 = undefined;
         if ((std.base64.standard.Decoder.calcSizeForSlice(vpq_s) catch return error.InvalidIntroToken) != vpq.len) return error.InvalidIntroToken;
@@ -259,6 +276,7 @@ pub const IntroToken = struct {
             .src_did = try allocator.dupe(u8, sdid),
             .src_pq_pub = spq,
             .dst_did = try allocator.dupe(u8, ddid),
+            .dst_pq_pin = dpin,
             .expires_at = exp_v.integer,
             .ed_sig = ed,
             .pq_sig = pq,
@@ -592,7 +610,7 @@ pub const BridgeDispatcher = struct {
             self.handleHopRequest(mgr, s, frame) catch |err| {
                 const emsg = std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
                 defer if (emsg.len > 12) self.allocator.free(emsg);
-                wire.writeFrameQuic(&s.up_sess.transport, s.up_sid, emsg) catch {};
+                s.up_sess.writeFrameNonblock(s.up_sid, emsg) catch {};
                 s.closeBoth();
             };
             return;
@@ -629,6 +647,9 @@ pub const BridgeDispatcher = struct {
         try next_visited.append(self.allocator, mgr.identity.did);
 
         const match = ms.matchBridgeForHop(mesh_id, s.up_sess.peer_did, target, cap) orelse return error.AccessDenied;
+        const up_mesh = ms.findMesh(mesh_id) orelse return error.MeshNotFound;
+        const up_src_peer = up_mesh.roster.findPeerByDid(s.up_sess.peer_did) orelse return error.AccessDenied;
+        if (s.up_sess.has_peer_pq_pub and !up_src_peer.matchesPqPub(s.up_sess.peer_pq_pub)) return error.AccessDenied;
 
         self.allocator.free(s.upstream_mesh_id);
         s.upstream_mesh_id = try self.allocator.dupe(u8, mesh_id);
@@ -642,9 +663,12 @@ pub const BridgeDispatcher = struct {
             const dst_peer = match.direct_peer orelse return error.TargetNotDirect;
             const down_sess = mgr.findSessionByDid(dst_peer.did) orelse return error.TargetOffline;
             if (down_sess.transport.isRemoteClosed()) return error.TargetOffline;
-            const um = ms.findMesh(mesh_id) orelse return error.MeshNotFound;
-            const src_peer = um.roster.findPeerByDid(s.up_sess.peer_did) orelse return error.AccessDenied;
-            const src_pq = src_peer.pq_pub orelse return error.MissingPeerKey;
+            if (down_sess.has_peer_pq_pub and !dst_peer.matchesPqPub(down_sess.peer_pq_pub)) return error.AccessDenied;
+            const src_pq = up_src_peer.pq_pub orelse return error.MissingPeerKey;
+
+            const dst_pq = dst_peer.pq_pub orelse return error.MissingPeerKey;
+            const parsed_dst_did = libself.DidKey.parse(self.allocator, dst_peer.did) catch return error.InvalidIntroToken;
+            const dst_pq_pin = identity_mod.computePqPin(parsed_dst_did.public_key, &dst_pq);
 
             var intro = try IntroToken.sign(
                 self.allocator,
@@ -653,6 +677,7 @@ pub const BridgeDispatcher = struct {
                 s.up_sess.peer_did,
                 src_pq,
                 dst_peer.did,
+                dst_pq_pin,
                 match.rule.allow.items,
                 INTRO_TTL_SEC,
             );
@@ -663,13 +688,13 @@ pub const BridgeDispatcher = struct {
             // Open paired blind 0x50 tunnel stream to destination peer.
             const dsid = try down_sess.transport.openStream();
             errdefer down_sess.transport.closeStream(dsid) catch {};
-            try down_sess.transport.sendOnStream(dsid, &[_]u8{@backingInt(wire.StreamKind.relay)});
+            try down_sess.sendOnStreamNonblock(dsid, &[_]u8{@backingInt(wire.StreamKind.relay)});
             var dhdr: std.ArrayList(u8) = .empty;
             defer dhdr.deinit(self.allocator);
             try dhdr.appendSlice(self.allocator, "{\"op\":\"incoming_bridge\",\"e2e_intro\":true,\"from\":");
             try wire.jsonEscapeAppend(self.allocator, &dhdr, s.up_sess.peer_did);
             try dhdr.append(self.allocator, '}');
-            try wire.writeFrameQuic(&down_sess.transport, dsid, dhdr.items);
+            try down_sess.writeFrameNonblock(dsid, dhdr.items);
 
             // Reply with signed IntroToken, then switch stream into blind packet splicing.
             var resp: std.ArrayList(u8) = .empty;
@@ -679,7 +704,7 @@ pub const BridgeDispatcher = struct {
             try resp.appendSlice(self.allocator, ",\"intro\":");
             try resp.appendSlice(self.allocator, intro_json);
             try resp.append(self.allocator, '}');
-            try wire.writeFrameQuic(&s.up_sess.transport, s.up_sid, resp.items);
+            try s.up_sess.writeFrameNonblock(s.up_sid, resp.items);
 
             s.down_sess = down_sess;
             s.down_sid = dsid;
@@ -699,13 +724,14 @@ pub const BridgeDispatcher = struct {
             // Direct downstream peer in target_mesh (must already be connected; never re-enter mgr.tick).
             const down_sess = mgr.findSessionByDid(dp.did) orelse return error.TargetOffline;
             if (down_sess.transport.isRemoteClosed()) return error.TargetOffline;
+            if (down_sess.has_peer_pq_pub and !dp.matchesPqPub(down_sess.peer_pq_pub)) return error.AccessDenied;
             const dsid = try down_sess.transport.openStream();
             errdefer down_sess.transport.closeStream(dsid) catch {};
-            try down_sess.transport.sendOnStream(dsid, &[_]u8{@backingInt(kind)});
+            try down_sess.sendOnStreamNonblock(dsid, &[_]u8{@backingInt(kind)});
 
             s.down_sess = down_sess;
             s.down_sid = dsid;
-            try wire.writeFrameQuic(&s.up_sess.transport, s.up_sid, "{\"ok\":true,\"hops\":1}");
+            try s.up_sess.writeFrameNonblock(s.up_sid, "{\"ok\":true,\"hops\":1}");
             s.state = .pinning_first_frame;
             return;
         }
@@ -717,7 +743,7 @@ pub const BridgeDispatcher = struct {
             if (down_sess.transport.isRemoteClosed()) return error.TargetOffline;
             const dsid = try down_sess.transport.openStream();
             errdefer down_sess.transport.closeStream(dsid) catch {};
-            try down_sess.transport.sendOnStream(dsid, &[_]u8{@backingInt(wire.StreamKind.bridge)});
+            try down_sess.sendOnStreamNonblock(dsid, &[_]u8{@backingInt(wire.StreamKind.bridge)});
 
             const fwd_req = try encodeHopRequestJson(self.allocator, .{
                 .op = "hop",
@@ -729,7 +755,7 @@ pub const BridgeDispatcher = struct {
                 .visited = next_visited.items,
             });
             defer self.allocator.free(fwd_req);
-            try wire.writeFrameQuic(&down_sess.transport, dsid, fwd_req);
+            try down_sess.writeFrameNonblock(dsid, fwd_req);
 
             s.down_sess = down_sess;
             s.down_sid = dsid;
@@ -781,7 +807,7 @@ pub const BridgeDispatcher = struct {
             }
             const ok = if (parsed.value.object.get("ok")) |v| (v == .bool and v.bool) else false;
             if (!ok) {
-                wire.writeFrameQuic(&s.up_sess.transport, s.up_sid, ack) catch {};
+                s.up_sess.writeFrameNonblock(s.up_sid, ack) catch {};
                 s.closeBoth();
                 return;
             }
@@ -791,7 +817,7 @@ pub const BridgeDispatcher = struct {
             };
             var abuf: [64]u8 = undefined;
             const up_ack = std.fmt.bufPrint(&abuf, "{{\"ok\":true,\"hops\":{d}}}", .{down_hops + 1}) catch "{\"ok\":true,\"hops\":2}";
-            wire.writeFrameQuic(&s.up_sess.transport, s.up_sid, up_ack) catch {
+            s.up_sess.writeFrameNonblock(s.up_sid, up_ack) catch {
                 s.closeBoth();
                 return;
             };
@@ -1086,7 +1112,16 @@ pub fn openE2eIntroStream(
                 if (!ok) return error.AccessDenied;
                 const tdid = getStr(parsed.value.object, "target_did") orelse return error.InvalidHopAck;
                 const intro_v = parsed.value.object.get("intro") orelse return error.InvalidHopAck;
-                const intro = try IntroToken.fromJsonValue(allocator, intro_v);
+                var intro = try IntroToken.fromJsonValue(allocator, intro_v);
+                errdefer intro.deinit(allocator);
+                if (!std.mem.eql(u8, intro.voucher_did, live.peer_did) or
+                    !std.mem.eql(u8, intro.src_did, mgr.identity.did) or
+                    !std.mem.eql(u8, intro.dst_did, tdid) or
+                    (live.has_peer_pq_pub and !std.mem.eql(u8, &intro.voucher_pq_pub, &live.peer_pq_pub)) or
+                    !intro.verify(allocator))
+                {
+                    return error.InvalidIntroToken;
+                }
                 return .{
                     .sid = sid,
                     .target_did = try allocator.dupe(u8, tdid),
@@ -1133,7 +1168,7 @@ test "bridge: first-frame capability pinning blocks escalation and IntroToken re
     var id_dst = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xE3));
     defer id_dst.deinit();
 
-    var tok = try IntroToken.sign(allocator, &id_v, "0123456789abcdef", id_src.did, id_src.pq_pub_bytes, id_dst.did, &.{ "exec", "cp" }, 60);
+    var tok = try IntroToken.sign(allocator, &id_v, "0123456789abcdef", id_src.did, id_src.pq_pub_bytes, id_dst.did, id_dst.pq_pin, &.{ "exec", "cp" }, 60);
     defer tok.deinit(allocator);
     try std.testing.expect(tok.verify(allocator));
 
@@ -1162,7 +1197,12 @@ test "bridge: first-frame capability pinning blocks escalation and IntroToken re
     parsed3.id[0] ^= 0xff;
     try std.testing.expect(!parsed3.verify(allocator));
 
+    var parsed4 = try IntroToken.fromJson(allocator, json);
+    defer parsed4.deinit(allocator);
+    parsed4.dst_pq_pin[0] ^= 0xff;
+    try std.testing.expect(!parsed4.verify(allocator));
+
     // Delimiter-injected capability in JSON is rejected on parse.
-    const bad_cap_json = "{\"v\":2,\"id\":\"00112233445566778899aabbccddeeff\",\"mesh_id\":\"0123456789abcdef\",\"voucher_did\":\"did:key:a\",\"voucher_pq_pub\":\"AA==\",\"src_did\":\"did:key:b\",\"src_pq_pub\":\"AA==\",\"dst_did\":\"did:key:c\",\"allow\":[\"pipe:foo,*\"],\"expires_at\":9999999999,\"ed_sig\":\"AA==\",\"pq_sig\":\"AA==\"}";
+    const bad_cap_json = "{\"v\":2,\"id\":\"00112233445566778899aabbccddeeff\",\"mesh_id\":\"0123456789abcdef\",\"voucher_did\":\"did:key:a\",\"voucher_pq_pub\":\"AA==\",\"src_did\":\"did:key:b\",\"src_pq_pub\":\"AA==\",\"dst_did\":\"did:key:c\",\"dst_pq_pin\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"allow\":[\"pipe:foo,*\"],\"expires_at\":9999999999,\"ed_sig\":\"AA==\",\"pq_sig\":\"AA==\"}";
     try std.testing.expectError(error.InvalidIntroToken, IntroToken.fromJson(allocator, bad_cap_json));
 }

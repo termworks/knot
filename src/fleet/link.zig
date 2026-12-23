@@ -672,6 +672,8 @@ fn validateShellStrings(cd: []const u8, cmd: []const u8) !void {
 fn stripKnotSecretEnv() void {
     _ = unsetenv("KNOT_INVITE_URI");
     _ = unsetenv("KNOT_SHARE_URI");
+    _ = unsetenv("KNOT_KEY_PASS");
+    _ = unsetenv("KNOT_KEY_NEW_PASS");
 }
 
 fn applySafeChildEnv(env_pairs: []const OwnedEnvPair) void {
@@ -740,9 +742,27 @@ pub fn spawnExecSafeExt(
 
     if (pid == 0) {
         _ = linux.setpgid(0, 0);
-        if (in_pipe[0] != 0) _ = linux.dup2(in_pipe[0], 0);
-        if (out_pipe[1] != 1) _ = linux.dup2(out_pipe[1], 1);
-        if (err_pipe[1] != 2) _ = linux.dup2(err_pipe[1], 2);
+        var in_r = in_pipe[0];
+        var out_w = out_pipe[1];
+        var err_w = err_pipe[1];
+        if (in_r <= 2) {
+            const moved = linux.fcntl(in_r, linux.F.DUPFD_CLOEXEC, @as(usize, 3));
+            if (linux.errno(moved) != .SUCCESS) linux.exit_group(126);
+            in_r = @intCast(moved);
+        }
+        if (out_w <= 2) {
+            const moved = linux.fcntl(out_w, linux.F.DUPFD_CLOEXEC, @as(usize, 3));
+            if (linux.errno(moved) != .SUCCESS) linux.exit_group(126);
+            out_w = @intCast(moved);
+        }
+        if (err_w <= 2) {
+            const moved = linux.fcntl(err_w, linux.F.DUPFD_CLOEXEC, @as(usize, 3));
+            if (linux.errno(moved) != .SUCCESS) linux.exit_group(126);
+            err_w = @intCast(moved);
+        }
+        if (linux.errno(linux.dup2(in_r, 0)) != .SUCCESS) linux.exit_group(126);
+        if (linux.errno(linux.dup2(out_w, 1)) != .SUCCESS) linux.exit_group(126);
+        if (linux.errno(linux.dup2(err_w, 2)) != .SUCCESS) linux.exit_group(126);
         _ = linux.fcntl(0, posix.F.SETFD, @as(usize, 0));
         _ = linux.fcntl(1, posix.F.SETFD, @as(usize, 0));
         _ = linux.fcntl(2, posix.F.SETFD, @as(usize, 0));
@@ -1234,7 +1254,7 @@ const ShellMode = enum {
 fn openAtomicTempFile(allocator: std.mem.Allocator, dest_path: []const u8, mode: u32) !struct { fd: posix.fd_t, tmp_path: []u8 } {
     const safe_mode = mode & 0o777;
     if (compat.lstatPath(dest_path)) |existing| {
-        if (existing.isLink() or existing.isSock() or existing.isDir()) return error.AccessDenied;
+        if (!existing.isReg()) return error.AccessDenied;
     }
     if (std.fs.path.dirname(dest_path)) |parent| {
         try compat.mkdirp(parent);
@@ -1278,6 +1298,8 @@ pub const ActiveShellStream = struct {
     created_ms: i64,
     last_active_ms: i64,
     rx_buf: std.ArrayList(u8) = .empty,
+    pending_in: std.ArrayList(u8) = .empty,
+    stdin_eof_pending: bool = false,
 
     child_pid: posix.pid_t = 0,
     stdin_fd: posix.fd_t = -1,
@@ -1338,6 +1360,7 @@ pub const ActiveShellStream = struct {
             self.child_pid = -1;
         }
         self.rx_buf.deinit(self.allocator);
+        self.pending_in.deinit(self.allocator);
         if (self.stdin_fd >= 0) compat.closeFd(self.stdin_fd);
         if (self.stdout_fd >= 0) compat.closeFd(self.stdout_fd);
         if (self.stderr_fd >= 0) compat.closeFd(self.stderr_fd);
@@ -1352,6 +1375,37 @@ pub const ActiveShellStream = struct {
         }
         if (self.cp_path) |p| self.allocator.free(p);
         self.allocator.destroy(self);
+    }
+
+    fn flushPendingIn(self: *ActiveShellStream) void {
+        if (self.stdin_fd < 0) {
+            self.pending_in.clearRetainingCapacity();
+            return;
+        }
+        if (self.pending_in.items.len > 0) {
+            const rc = linux.write(self.stdin_fd, self.pending_in.items.ptr, self.pending_in.items.len);
+            const e = linux.errno(rc);
+            if (e == .SUCCESS and rc > 0) {
+                const written: usize = @intCast(rc);
+                if (written >= self.pending_in.items.len) {
+                    self.pending_in.clearRetainingCapacity();
+                } else {
+                    const rem = self.pending_in.items.len - written;
+                    std.mem.copyForwards(u8, self.pending_in.items[0..rem], self.pending_in.items[written..]);
+                    self.pending_in.items.len = rem;
+                }
+            } else if (e != .AGAIN and e != .INTR) {
+                self.pending_in.clearRetainingCapacity();
+                compat.closeFd(self.stdin_fd);
+                self.stdin_fd = -1;
+                return;
+            }
+        }
+        if (self.stdin_eof_pending and self.pending_in.items.len == 0 and self.stdin_fd >= 0) {
+            compat.closeFd(self.stdin_fd);
+            self.stdin_fd = -1;
+            self.stdin_eof_pending = false;
+        }
     }
 
     pub fn tick(self: *ActiveShellStream, mgr: *peer_mgr.PeerManager) bool {
@@ -1380,10 +1434,13 @@ pub const ActiveShellStream = struct {
             }
         }
 
+        if (self.mode == .exec_running) self.flushPendingIn();
+
         var tmp: [16384]u8 = undefined;
         var stream_eof = false;
         var rounds: usize = 0;
         while (rounds < 32) : (rounds += 1) {
+            if (self.mode == .exec_running and self.pending_in.items.len > 0) break;
             const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
                 if (err == error.StreamClosed) stream_eof = true;
                 break;
@@ -1398,7 +1455,9 @@ pub const ActiveShellStream = struct {
             self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
         }
 
-        while (true) {
+        var popped: usize = 0;
+        while (popped < 32) : (popped += 1) {
+            if (self.mode == .exec_running and self.pending_in.items.len > 0) break;
             const maybe_frame = tryPopStreamFrame(self.allocator, &self.rx_buf) catch {
                 self.session.transport.closeStream(self.stream_id) catch {};
                 self.mode = .done;
@@ -1426,8 +1485,12 @@ pub const ActiveShellStream = struct {
             if (self.mode == .awaiting_req or self.mode == .cp_put) {
                 self.mode = .done;
             } else if (self.mode == .exec_running and self.stdin_fd >= 0) {
-                compat.closeFd(self.stdin_fd);
-                self.stdin_fd = -1;
+                if (self.pending_in.items.len == 0) {
+                    compat.closeFd(self.stdin_fd);
+                    self.stdin_fd = -1;
+                } else {
+                    self.stdin_eof_pending = true;
+                }
             } else if (self.mode == .pty_running) {
                 // Client disconnected: detach resumable session cleanly or end non-resumable stream.
                 self.mode = .done;
@@ -1517,12 +1580,11 @@ pub const ActiveShellStream = struct {
                 .req_cp_put => {
                     if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
                     const req = try attached.decodeCpPutReq(frame.payload);
-                    if (isForbiddenCpPathForConfig(self.allocator, req.path, mgr.config.loaded_files.items)) return error.AccessDenied;
-                    const exp = try compat.expandTilde(self.allocator, req.path);
-                    errdefer self.allocator.free(exp);
+                    const canon = resolveSafeCpPathForConfig(self.allocator, req.path, mgr.config.loaded_files.items) catch return error.AccessDenied;
+                    errdefer self.allocator.free(canon);
                     const safe_mode = (if (req.mode == 0) @as(u32, 0o644) else req.mode) & 0o777;
-                    const opened = try openAtomicTempFile(self.allocator, exp, safe_mode);
-                    self.cp_path = exp;
+                    const opened = try openAtomicTempFile(self.allocator, canon, safe_mode);
+                    self.cp_path = canon;
                     self.cp_tmp_path = opened.tmp_path;
                     self.cp_fd = opened.fd;
                     self.cp_mode = safe_mode;
@@ -1532,14 +1594,13 @@ pub const ActiveShellStream = struct {
                 },
                 .req_cp_get => {
                     if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
-                    if (isForbiddenCpPathForConfig(self.allocator, frame.payload, mgr.config.loaded_files.items)) return error.AccessDenied;
-                    const exp = try compat.expandTilde(self.allocator, frame.payload);
-                    defer self.allocator.free(exp);
+                    const canon = resolveSafeCpPathForConfig(self.allocator, frame.payload, mgr.config.loaded_files.items) catch return error.AccessDenied;
+                    defer self.allocator.free(canon);
                     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-                    if (exp.len == 0 or exp.len >= pbuf.len) return error.NameTooLong;
-                    @memcpy(pbuf[0..exp.len], exp);
-                    pbuf[exp.len] = 0;
-                    const rc = linux.open(pbuf[0..exp.len :0], .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+                    if (canon.len == 0 or canon.len >= pbuf.len) return error.NameTooLong;
+                    @memcpy(pbuf[0..canon.len], canon);
+                    pbuf[canon.len] = 0;
+                    const rc = linux.open(pbuf[0..canon.len :0], .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
                     switch (linux.errno(rc)) {
                         .SUCCESS => {},
                         .NOENT => return error.FileNotFound,
@@ -1583,13 +1644,37 @@ pub const ActiveShellStream = struct {
             .exec_running => switch (frame.msg_type) {
                 .data => {
                     if (self.stdin_fd >= 0 and frame.payload.len > 0) {
-                        forward.writeNonblockWithRetry(self.stdin_fd, frame.payload) catch {};
+                        if (self.pending_in.items.len > 0) {
+                            if (self.pending_in.items.len + frame.payload.len <= MAX_SHELL_RX_BUF) {
+                                self.pending_in.appendSlice(self.allocator, frame.payload) catch {};
+                            }
+                        } else {
+                            const wrc = linux.write(self.stdin_fd, frame.payload.ptr, frame.payload.len);
+                            const we = linux.errno(wrc);
+                            if (we == .AGAIN or we == .INTR) {
+                                if (frame.payload.len <= MAX_SHELL_RX_BUF) {
+                                    self.pending_in.appendSlice(self.allocator, frame.payload) catch {};
+                                }
+                            } else if (we == .SUCCESS and wrc > 0) {
+                                const written: usize = @intCast(wrc);
+                                if (written < frame.payload.len and (frame.payload.len - written) <= MAX_SHELL_RX_BUF) {
+                                    self.pending_in.appendSlice(self.allocator, frame.payload[written..]) catch {};
+                                }
+                            } else {
+                                compat.closeFd(self.stdin_fd);
+                                self.stdin_fd = -1;
+                            }
+                        }
                     }
                 },
                 .eof => {
                     if (self.stdin_fd >= 0) {
-                        compat.closeFd(self.stdin_fd);
-                        self.stdin_fd = -1;
+                        if (self.pending_in.items.len == 0) {
+                            compat.closeFd(self.stdin_fd);
+                            self.stdin_fd = -1;
+                        } else {
+                            self.stdin_eof_pending = true;
+                        }
                     }
                 },
                 .signal => {
@@ -1652,7 +1737,7 @@ pub const ActiveShellStream = struct {
                 .eof => {
                     const dest = self.cp_path orelse return error.InvalidPath;
                     const tmp_p = self.cp_tmp_path orelse return error.InvalidPath;
-                    if (isForbiddenCpPath(self.allocator, dest)) return error.AccessDenied;
+                    if (isForbiddenCpPathForConfig(self.allocator, dest, mgr.config.loaded_files.items)) return error.AccessDenied;
                     if (self.cp_fd >= 0) {
                         if (linux.errno(linux.fchmod(self.cp_fd, self.cp_mode & 0o777)) != .SUCCESS) return error.ChmodFailed;
                         _ = linux.fsync(self.cp_fd);
@@ -1968,6 +2053,24 @@ pub fn isProtectedKnotPath(allocator: std.mem.Allocator, path: []const u8) bool 
     if (std.fmt.bufPrint(&tmp_rt_buf, "/run/user/{d}/knot", .{compat.getUid()})) |usr_rt| {
         if (pathMatchesDirOrReal(allocator, path, usr_rt)) return true;
     } else |_| {}
+    if (compat.getUid() == 0) {
+        if (std.mem.startsWith(u8, path, "/tmp/knot-")) return true;
+        if (std.mem.startsWith(u8, path, "/run/user/")) {
+            const rest = path["/run/user/".len..];
+            if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+                if (pathMatchesDir(rest[slash..], "/knot")) return true;
+            }
+        }
+        if (std.mem.startsWith(u8, path, "/home/")) {
+            const rest = path["/home/".len..];
+            if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+                const sub = rest[slash..];
+                if (pathMatchesDir(sub, "/.local/state/knot") or pathMatchesDir(sub, "/.config/knot") or pathMatchesDir(sub, "/.local/share/knot")) {
+                    return true;
+                }
+            }
+        }
+    }
 
     const env_dirs = [_][:0]const u8{ "KNOT_STATE_DIR", "KNOT_CONFIG_DIR", "KNOT_DATA_DIR", "KNOT_RUNTIME_DIR" };
     for (env_dirs) |k| {
@@ -2060,21 +2163,103 @@ pub fn isForbiddenCpPath(allocator: std.mem.Allocator, raw_path: []const u8) boo
     return isForbiddenCpPathForConfig(allocator, raw_path, &.{});
 }
 
-pub fn isForbiddenCpPathForConfig(allocator: std.mem.Allocator, raw_path: []const u8, extra_protected: []const []u8) bool {
-    if (raw_path.len == 0 or std.mem.indexOfScalar(u8, raw_path, 0) != null) return true;
-    const expanded = compat.expandTilde(allocator, raw_path) catch return true;
+fn isSensitiveSystemOrCredPath(allocator: std.mem.Allocator, path: []const u8) bool {
+    const sys_paths = [_][]const u8{
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/passwd",
+        "/etc/sudoers",
+        "/etc/sudoers.d",
+        "/etc/pam.d",
+        "/etc/systemd",
+        "/etc/profile",
+        "/etc/profile.d",
+        "/etc/bash.bashrc",
+        "/etc/environment",
+        "/etc/cron.d",
+        "/etc/cron.hourly",
+        "/etc/cron.daily",
+        "/etc/cron.weekly",
+        "/etc/cron.monthly",
+        "/etc/crontab",
+        "/var/spool/cron",
+        "/etc/ld.so.preload",
+        "/etc/ssh",
+        "/root/.ssh",
+        "/root/.gnupg",
+        "/root/.bashrc",
+        "/root/.profile",
+        "/root/.config",
+    };
+    for (sys_paths) |sp| {
+        if (pathMatchesDirOrReal(allocator, path, sp)) return true;
+    }
+    const user_subs = [_][]const u8{
+        "/.ssh",
+        "/.gnupg",
+        "/.aws",
+        "/.kube",
+        "/.docker",
+        "/.netrc",
+        "/.npmrc",
+        "/.git-credentials",
+        "/.gitconfig",
+        "/.bashrc",
+        "/.bash_profile",
+        "/.profile",
+        "/.zshrc",
+        "/.zshenv",
+        "/.zprofile",
+        "/.local/bin",
+        "/.config/systemd",
+        "/.config/autostart",
+        "/.config/fish",
+        "/.config/gh",
+    };
+    const home = std.mem.trimEnd(u8, compat.getHome(), "/");
+    if (home.len > 0 and !std.mem.eql(u8, home, "/nonexistent")) {
+        for (user_subs) |sub| {
+            const d = std.fmt.allocPrint(allocator, "{s}{s}", .{ home, sub }) catch return true;
+            defer allocator.free(d);
+            if (pathMatchesDirOrReal(allocator, path, d)) return true;
+        }
+    }
+    if (compat.getUid() == 0 and std.mem.startsWith(u8, path, "/home/")) {
+        const rest = path["/home/".len..];
+        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+            const sub = rest[slash..];
+            for (user_subs) |usub| {
+                if (pathMatchesDir(sub, usub)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn resolveSafeCpPathForConfig(allocator: std.mem.Allocator, raw_path: []const u8, extra_protected: []const []u8) ![]u8 {
+    if (raw_path.len == 0 or std.mem.indexOfScalar(u8, raw_path, 0) != null) return error.AccessDenied;
+    const expanded = compat.expandTilde(allocator, raw_path) catch return error.AccessDenied;
     defer allocator.free(expanded);
-    if (expanded.len == 0 or expanded[0] != '/') return true;
+    if (expanded.len == 0 or expanded[0] != '/') return error.AccessDenied;
     if (compat.lstatPath(expanded)) |lst| {
-        if (lst.isLink() or lst.isSock()) return true;
+        if (lst.isLink() or lst.isSock() or lst.isFifo()) return error.AccessDenied;
     }
-    const canon = canonicalizePathWithAncestor(allocator, expanded) catch return true;
-    defer allocator.free(canon);
-    if (isProtectedKnotPath(allocator, expanded)) return true;
-    if (isProtectedKnotPath(allocator, canon)) return true;
+    const canon = canonicalizePathWithAncestor(allocator, expanded) catch return error.AccessDenied;
+    errdefer allocator.free(canon);
+    if (compat.lstatPath(canon)) |lst| {
+        if (lst.isLink() or lst.isSock() or lst.isFifo()) return error.AccessDenied;
+    }
+    if (isProtectedKnotPath(allocator, expanded) or isProtectedKnotPath(allocator, canon)) return error.AccessDenied;
+    if (isSensitiveSystemOrCredPath(allocator, expanded) or isSensitiveSystemOrCredPath(allocator, canon)) return error.AccessDenied;
     for (extra_protected) |cfg_file| {
-        if (pathMatchesDirOrReal(allocator, expanded, cfg_file) or pathMatchesDirOrReal(allocator, canon, cfg_file)) return true;
+        if (pathMatchesDirOrReal(allocator, expanded, cfg_file) or pathMatchesDirOrReal(allocator, canon, cfg_file)) return error.AccessDenied;
     }
+    return canon;
+}
+
+pub fn isForbiddenCpPathForConfig(allocator: std.mem.Allocator, raw_path: []const u8, extra_protected: []const []u8) bool {
+    const canon = resolveSafeCpPathForConfig(allocator, raw_path, extra_protected) catch return true;
+    allocator.free(canon);
     return false;
 }
 
@@ -3739,4 +3924,30 @@ test "clientCpRelayOverFd streams chunks peer-to-peer in memory" {
     try std.testing.expect(got_put);
     try std.testing.expect(got_eof);
     try std.testing.expectEqualStrings("hello knot-dnd!", payload.items);
+}
+
+test "hardening: cp blocks FIFOs without deadlocking and protects credentials/shell rc/configs" {
+    const allocator = std.testing.allocator;
+    const fifo_path = "/tmp/knot-test-hardening.fifo";
+    compat.deleteFile(fifo_path);
+    defer compat.deleteFile(fifo_path);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknod(fifo_path, linux.S.IFIFO | 0o600, 0)));
+
+    // Both readRegularFileNoFollow and isForbiddenCpPathForConfig must reject FIFOs immediately without blocking.
+    try std.testing.expectError(error.NotRegularFile, compat.readRegularFileNoFollow(allocator, fifo_path, 4096));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, fifo_path, &.{}));
+
+    // Sensitive system, credential, shell startup, and custom config paths are forbidden.
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "/etc/shadow", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "/etc/passwd", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "/etc/sudoers.d/evil", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "~/.ssh/authorized_keys", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "~/.bashrc", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "~/.aws/credentials", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "~/.gitconfig", &.{}));
+    const custom_cfg = try allocator.dupe(u8, "/tmp/knot-custom-init.lua");
+    defer allocator.free(custom_cfg);
+    const extras = [_][]u8{custom_cfg};
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "/tmp/knot-custom-init.lua", &extras));
+    try std.testing.expect(!isForbiddenCpPathForConfig(allocator, "/tmp/knot-normal-transfer.txt", &extras));
 }

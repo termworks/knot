@@ -348,8 +348,8 @@ pub const IceManager = struct {
 
     fn handleBindingRequest(self: *IceManager, udp_fd: posix.socket_t, view: libdice.StunMessageView, src: posix.sockaddr.storage) void {
         const now_ms = compat.monoMs();
-        if (!self.global_stun_rl.allow(now_ms)) return;
         if (!self.stun_rl.allow(src, now_ms)) return;
+        if (!self.global_stun_rl.allow(now_ms)) return;
         const mapped = storageToStunAddr(src) orelse return;
         const ice_info = libdice.stun_ice_parse_connectivity_check_request(view, null) catch null;
 
@@ -391,6 +391,18 @@ pub const IceManager = struct {
     }
 
     fn triggerReverseCheck(self: *IceManager, udp_fd: posix.socket_t, remote_ufrag: []const u8, src: posix.sockaddr.storage) void {
+        if (src.family != posix.AF.INET) return;
+        const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&src));
+        const ip4: [4]u8 = @bitCast(sin.addr);
+        const port = std.mem.bigToNative(u16, sin.port);
+        if (port == 0) return;
+        const allow_loopback = self.allow_loopback_ice or (if (self.srflx_ip) |ip| ip[0] == 127 else false);
+        if (ip4[0] == 127) {
+            if (!allow_loopback) return;
+        } else if (wire.isDisallowedIceIpv4(ip4)) {
+            return;
+        }
+
         const now = compat.monoMs();
         for (self.punches.items) |p| {
             if (!std.mem.eql(u8, p.remote_ufrag, remote_ufrag)) continue;

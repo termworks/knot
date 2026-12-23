@@ -79,12 +79,23 @@ pub fn realpathAlloc(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
     return allocator.dupe(u8, std.mem.span(res)) catch null;
 }
 
+pub fn setNonDumpable() void {
+    // PR_SET_DUMPABLE (4) = 0 prevents same-UID ptrace/process_vm_readv and core dumps.
+    _ = linux.prctl(4, 0, 0, 0, 0);
+}
+
 pub fn dropAmbientCaps() void {
     // PR_CAP_AMBIENT (47), PR_CAP_AMBIENT_CLEAR_ALL (4).
     _ = linux.prctl(47, 4, 0, 0, 0);
 }
 
 pub fn dropAllCaps() void {
+    // Drop entire bounding set BEFORE clearing effective/permitted (PR_CAPBSET_DROP requires CAP_SETPCAP).
+    var cap: usize = 0;
+    while (cap < 64) : (cap += 1) {
+        const rc = linux.prctl(24, cap, 0, 0, 0); // PR_CAPBSET_DROP
+        if (linux.errno(rc) == .INVAL) break;
+    }
     dropAmbientCaps();
     const CapHeader = extern struct { version: u32, pid: i32 };
     const CapData = extern struct { effective: u32, permitted: u32, inheritable: u32 };
@@ -94,15 +105,18 @@ pub fn dropAllCaps() void {
         .{ .effective = 0, .permitted = 0, .inheritable = 0 },
     };
     _ = linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data));
-    // PR_CAPBSET_DROP (24) for CAP_NET_ADMIN (12).
-    _ = linux.prctl(24, 12, 0, 0, 0);
 }
 
 pub fn closeFdsFrom(start_fd: i32) void {
     const rc = linux.syscall3(.close_range, @intCast(start_fd), std.math.maxInt(u32), 0);
     if (linux.errno(rc) == .SUCCESS) return;
+    var lim: linux.rlimit = .{ .cur = 1024, .max = 1024 };
+    const max_fd: i32 = if (linux.errno(linux.getrlimit(linux.rlimit_resource.NOFILE, &lim)) == .SUCCESS)
+        @intCast(@min(lim.cur, @as(u64, 65536)))
+    else
+        1024;
     var fd_i: i32 = start_fd;
-    while (fd_i < 1024) : (fd_i += 1) closeFd(fd_i);
+    while (fd_i < max_fd) : (fd_i += 1) closeFd(fd_i);
 }
 
 pub fn getHostname(buf: []u8) []const u8 {
@@ -174,6 +188,10 @@ pub const PathStat = struct {
         return (self.mode & linux.S.IFMT) == linux.S.IFLNK;
     }
 
+    pub fn isFifo(self: PathStat) bool {
+        return (self.mode & linux.S.IFMT) == linux.S.IFIFO;
+    }
+
     pub fn perm(self: PathStat) u32 {
         return self.mode & 0o7777;
     }
@@ -181,7 +199,7 @@ pub const PathStat = struct {
 
 fn statxInternal(path: []const u8, flags: u32) ?PathStat {
     var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len == 0 or path.len >= stack_buf.len) return null;
+    if (path.len == 0 or path.len >= stack_buf.len or std.mem.indexOfScalar(u8, path, 0) != null) return null;
     @memcpy(stack_buf[0..path.len], path);
     stack_buf[path.len] = 0;
     const path_z: [*:0]const u8 = stack_buf[0..path.len :0];
@@ -220,11 +238,12 @@ pub fn fstatFd(fd: posix.fd_t) ?PathStat {
 
 pub fn readRegularFileNoFollow(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
     var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len == 0 or path.len >= stack_buf.len) return error.NameTooLong;
+    if (path.len == 0 or path.len >= stack_buf.len or std.mem.indexOfScalar(u8, path, 0) != null) return error.NameTooLong;
     @memcpy(stack_buf[0..path.len], path);
     stack_buf[path.len] = 0;
     const path_z: [*:0]const u8 = stack_buf[0..path.len :0];
-    const rc = linux.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    // O_NONBLOCK prevents blocking indefinitely if path is a FIFO.
+    const rc = linux.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
         .NOENT => return error.FileNotFound,
@@ -243,6 +262,7 @@ pub fn readRegularFileNoFollow(allocator: std.mem.Allocator, path: []const u8, m
 
 pub const FileLock = struct {
     const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
     const LOCK_UN: i32 = 8;
 
     fd: posix.fd_t,
@@ -251,22 +271,25 @@ pub const FileLock = struct {
         const lock_path = std.fmt.allocPrint(allocator, "{s}.lock", .{path}) catch return null;
         defer allocator.free(lock_path);
         var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (lock_path.len == 0 or lock_path.len >= stack_buf.len) return null;
+        if (lock_path.len == 0 or lock_path.len >= stack_buf.len or std.mem.indexOfScalar(u8, lock_path, 0) != null) return null;
         @memcpy(stack_buf[0..lock_path.len], lock_path);
         stack_buf[lock_path.len] = 0;
         const path_z: [*:0]const u8 = stack_buf[0..lock_path.len :0];
         const rc = linux.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
         if (linux.errno(rc) != .SUCCESS) return null;
         const fd: posix.fd_t = @intCast(rc);
+        const deadline = monoMs() + 500;
         while (true) {
-            const frc = linux.flock(fd, LOCK_EX);
+            const frc = linux.flock(fd, LOCK_EX | LOCK_NB);
             const e = linux.errno(frc);
+            if (e == .SUCCESS) break;
             if (e == .INTR) continue;
-            if (e != .SUCCESS) {
-                closeFd(fd);
-                return null;
+            if (e == .AGAIN and monoMs() < deadline) {
+                sleepMs(5);
+                continue;
             }
-            break;
+            closeFd(fd);
+            return null;
         }
         return .{ .fd = fd };
     }

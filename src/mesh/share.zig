@@ -458,7 +458,10 @@ const ShareNcStream = struct {
         if (!self.local_eof) {
             var rounds: usize = 0;
             while (rounds < 4) : (rounds += 1) {
-                const rc = linux.read(self.in_fd, &tmp, tmp.len);
+                const avail = self.session.streamWritableBytes(self.stream_id);
+                if (avail == 0) break;
+                const cap = @min(tmp.len, avail);
+                const rc = linux.read(self.in_fd, &tmp, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
@@ -466,7 +469,7 @@ const ShareNcStream = struct {
                     self.session.transport.closeStream(self.stream_id) catch {};
                     break;
                 }
-                self.session.transport.sendOnStream(self.stream_id, tmp[0..rc]) catch return false;
+                self.session.sendOnStreamNonblock(self.stream_id, tmp[0..rc]) catch return false;
             }
         }
         if (!self.quic_eof) {
@@ -581,7 +584,8 @@ const ShareShellStream = struct {
             self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
         }
 
-        while (true) {
+        var popped: usize = 0;
+        while (popped < 32) : (popped += 1) {
             const maybe_frame = attached.tryPopFrame(self.allocator, &self.rx_buf) catch {
                 self.session.transport.closeStream(self.stream_id) catch {};
                 self.mode = .done;
@@ -591,7 +595,7 @@ const ShareShellStream = struct {
             var frame = fv;
             defer frame.deinit(self.allocator);
             self.handleFrame(frame) catch |err| {
-                attached.sendFrame(&self.session.transport, self.stream_id, .err, @errorName(err)) catch {};
+                self.sendAttachedNonblock(.err, @errorName(err)) catch {};
                 self.session.transport.closeStream(self.stream_id) catch {};
                 self.mode = .done;
                 return false;
@@ -642,7 +646,12 @@ const ShareShellStream = struct {
             .exec_running => switch (frame.msg_type) {
                 .data => {
                     if (self.stdin_fd >= 0 and frame.payload.len > 0) {
-                        forward.writeNonblockWithRetry(self.stdin_fd, frame.payload) catch {};
+                        const wrc = linux.write(self.stdin_fd, frame.payload.ptr, frame.payload.len);
+                        const we = linux.errno(wrc);
+                        if (we != .SUCCESS and we != .AGAIN and we != .INTR) {
+                            compat.closeFd(self.stdin_fd);
+                            self.stdin_fd = -1;
+                        }
                     }
                 },
                 .eof => {
@@ -675,12 +684,34 @@ const ShareShellStream = struct {
         }
     }
 
+    fn sendAttachedNonblock(self: *ShareShellStream, msg_type: attached.MsgType, payload: []const u8) !void {
+        const need = 5 + payload.len;
+        if (self.session.transport.unacked_frames.items.len >= qs.PeerSession.MAX_UNACKED_FRAMES) return error.WouldBlock;
+        const stream = self.session.transport.connection.getStream(self.stream_id) orelse return error.StreamNotFound;
+        const total_produced = stream.send_offset + stream.send_buffer.items.len;
+        const available: usize = if (stream.send_max > total_produced)
+            @intCast(stream.send_max - total_produced)
+        else
+            0;
+        if (available < need) return error.WouldBlock;
+        var hdr: [5]u8 = undefined;
+        hdr[0] = @backingInt(msg_type);
+        std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
+        try stream.send_buffer.ensureUnusedCapacity(stream.allocator, need);
+        try stream.write(&hdr);
+        if (payload.len > 0) try stream.write(payload);
+        try self.session.transport.flush();
+    }
+
     fn pumpExec(self: *ShareShellStream) void {
         var buf: [8192]u8 = undefined;
         if (self.stdout_fd >= 0) {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
-                const rc = linux.read(self.stdout_fd, &buf, buf.len);
+                const avail = self.session.streamWritableBytes(self.stream_id);
+                if (avail < 32) break;
+                const cap = @min(buf.len, avail - 16);
+                const rc = linux.read(self.stdout_fd, &buf, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
@@ -689,13 +720,16 @@ const ShareShellStream = struct {
                     break;
                 }
                 self.last_active_ms = compat.monoMs();
-                attached.sendFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+                self.sendAttachedNonblock(.data, buf[0..rc]) catch {};
             }
         }
         if (self.stderr_fd >= 0) {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
-                const rc = linux.read(self.stderr_fd, &buf, buf.len);
+                const avail = self.session.streamWritableBytes(self.stream_id);
+                if (avail < 32) break;
+                const cap = @min(buf.len, avail - 16);
+                const rc = linux.read(self.stderr_fd, &buf, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
@@ -704,7 +738,7 @@ const ShareShellStream = struct {
                     break;
                 }
                 self.last_active_ms = compat.monoMs();
-                attached.sendFrame(&self.session.transport, self.stream_id, .stderr, buf[0..rc]) catch {};
+                self.sendAttachedNonblock(.stderr, buf[0..rc]) catch {};
             }
         }
         var status: i32 = 0;
@@ -714,9 +748,12 @@ const ShareShellStream = struct {
             if (self.stdout_fd >= 0) {
                 var drain: usize = 0;
                 while (drain < 64) : (drain += 1) {
-                    const rc = linux.read(self.stdout_fd, &buf, buf.len);
+                    const avail = self.session.streamWritableBytes(self.stream_id);
+                    if (avail < 32) break;
+                    const cap = @min(buf.len, avail - 16);
+                    const rc = linux.read(self.stdout_fd, &buf, cap);
                     if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    attached.sendFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+                    self.sendAttachedNonblock(.data, buf[0..rc]) catch break;
                 }
                 compat.closeFd(self.stdout_fd);
                 self.stdout_fd = -1;
@@ -724,9 +761,12 @@ const ShareShellStream = struct {
             if (self.stderr_fd >= 0) {
                 var drain: usize = 0;
                 while (drain < 64) : (drain += 1) {
-                    const rc = linux.read(self.stderr_fd, &buf, buf.len);
+                    const avail = self.session.streamWritableBytes(self.stream_id);
+                    if (avail < 32) break;
+                    const cap = @min(buf.len, avail - 16);
+                    const rc = linux.read(self.stderr_fd, &buf, cap);
                     if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    attached.sendFrame(&self.session.transport, self.stream_id, .stderr, buf[0..rc]) catch {};
+                    self.sendAttachedNonblock(.stderr, buf[0..rc]) catch break;
                 }
                 compat.closeFd(self.stderr_fd);
                 self.stderr_fd = -1;
@@ -734,8 +774,8 @@ const ShareShellStream = struct {
             const ustatus: u32 = @bitCast(status);
             const code: u8 = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
             const exit_b = [_]u8{code};
-            attached.sendFrame(&self.session.transport, self.stream_id, .eof, "") catch {};
-            attached.sendFrame(&self.session.transport, self.stream_id, .exit, &exit_b) catch {};
+            self.sendAttachedNonblock(.eof, "") catch {};
+            self.sendAttachedNonblock(.exit, &exit_b) catch {};
             self.session.transport.closeStream(self.stream_id) catch {};
             self.mode = .done;
         }
@@ -746,12 +786,15 @@ const ShareShellStream = struct {
         if (self.pty) |*p| {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
-                const rc = linux.read(p.master_fd, &buf, buf.len);
+                const avail = self.session.streamWritableBytes(self.stream_id);
+                if (avail < 32) break;
+                const cap = @min(buf.len, avail - 16);
+                const rc = linux.read(p.master_fd, &buf, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) break;
                 self.last_active_ms = compat.monoMs();
-                attached.sendFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+                self.sendAttachedNonblock(.data, buf[0..rc]) catch {};
             }
         }
         var status: i32 = 0;
@@ -761,16 +804,19 @@ const ShareShellStream = struct {
             if (self.pty) |*p| {
                 var drain: usize = 0;
                 while (drain < 64) : (drain += 1) {
-                    const rc = linux.read(p.master_fd, &buf, buf.len);
+                    const avail = self.session.streamWritableBytes(self.stream_id);
+                    if (avail < 32) break;
+                    const cap = @min(buf.len, avail - 16);
+                    const rc = linux.read(p.master_fd, &buf, cap);
                     if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    attached.sendFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+                    self.sendAttachedNonblock(.data, buf[0..rc]) catch break;
                 }
             }
             const ustatus: u32 = @bitCast(status);
             const code: u8 = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
             const exit_b = [_]u8{code};
-            attached.sendFrame(&self.session.transport, self.stream_id, .eof, "") catch {};
-            attached.sendFrame(&self.session.transport, self.stream_id, .exit, &exit_b) catch {};
+            self.sendAttachedNonblock(.eof, "") catch {};
+            self.sendAttachedNonblock(.exit, &exit_b) catch {};
             self.session.transport.closeStream(self.stream_id) catch {};
             self.mode = .done;
         }
@@ -803,10 +849,12 @@ pub const ShareServer = struct {
     sessions_accepted: usize = 0,
     sessions: std.AutoHashMap(u64, *qs.PeerSession),
     reassembler: wire.HandshakeReassembler,
+    frag_rl: wire.RateLimiter = wire.RateLimiter.init(32, 15),
     handshake_rl: wire.RateLimiter = wire.RateLimiter.init(8, 500),
     global_handshake_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(30, 60),
-    global_frag_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(200, 400),
+    global_frag_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(200, 4),
     reject_rl: wire.RateLimiter = wire.RateLimiter.init(3, 1000),
+    global_reject_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(8, 200),
     replay_cache: wire.ReplayCache = .{},
     pipes: std.ArrayList(SharePipeStream) = .empty,
     shells: std.ArrayList(*ShareShellStream) = .empty,
@@ -908,7 +956,7 @@ pub const ShareServer = struct {
             var count: usize = 0;
             while (count < 128) : (count += 1) {
                 const pkt = wire.recvfromStorage(self.udp_fd, &buf, true) catch break;
-                if (pkt.len == 0) break;
+                if (pkt.len == 0) continue;
                 self.handleUdpPacket(buf[0..pkt.len], pkt.src);
             }
         }
@@ -1027,7 +1075,11 @@ pub const ShareServer = struct {
     fn handleUdpPacket(self: *ShareServer, data: []const u8, src: posix.sockaddr.storage) void {
         const b0 = data[0];
         if (b0 == wire.PACKET_HANDSHAKE_FRAG) {
-            if (!self.global_frag_rl.allow(compat.monoMs())) return;
+            if (data.len < wire.HANDSHAKE_FRAG_HDR_LEN) return;
+            if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return;
+            const now_ms = compat.monoMs();
+            if (!self.frag_rl.allow(src, now_ms)) return;
+            if (!self.global_frag_rl.allow(now_ms)) return;
             if (self.reassembler.feed(data, src) catch null) |full| {
                 defer self.allocator.free(full);
                 if (full.len > 0 and full[0] == wire.PACKET_CLIENT_HELLO) {
@@ -1051,28 +1103,25 @@ pub const ShareServer = struct {
 
     fn handleClientHello(self: *ShareServer, data: []const u8, src: posix.sockaddr.storage) void {
         const now_ms = compat.monoMs();
-        if (!self.global_handshake_rl.allow(now_ms)) return;
+        // Pre-crypto filter: check mode, share ID, and 256-bit HMAC share proof before global rate limit and ML-DSA-65 verify.
+        const smeta = qs.ClientHello.peekShareMeta(data) catch return;
+        if (!std.mem.eql(u8, smeta.invite_id, self.token.id)) return;
         if (!self.handshake_rl.allow(src, now_ms)) return;
-
-        // Pre-crypto filter: drop wrong mode or unknown share ID before ML-DSA-65 verify.
-        const meta = qs.ClientHello.peekMeta(data) catch return;
-        if (meta.mode != .share) return;
-        if (!std.mem.eql(u8, meta.invite_id, self.token.id)) return;
+        const expected = computeShareProof(
+            self.token.secret,
+            self.token.id,
+            smeta.did,
+            smeta.client_kem_pub,
+            smeta.client_pq_pub,
+            smeta.client_nonce,
+        );
+        if (!std.crypto.timing_safe.eql([32]u8, expected, smeta.invite_proof)) return;
+        if (!self.global_handshake_rl.allow(now_ms)) return;
         if (self.sessions.count() >= MAX_SHARE_SESSIONS) return;
 
         var ch = qs.ClientHello.decodeAndVerify(self.allocator, data) catch return;
         defer ch.deinit(self.allocator);
 
-        // Verify 256-bit share secret proof before caching replay or responding.
-        const expected = computeShareProof(
-            self.token.secret,
-            self.token.id,
-            ch.client_did,
-            &ch.client_kem_pub,
-            &ch.client_pq_pub,
-            ch.client_nonce,
-        );
-        if (!std.crypto.timing_safe.eql([32]u8, expected, ch.invite_proof)) return;
         if (!self.replay_cache.checkAndInsert(data, now_ms)) return;
 
         var status: qs.HandshakeStatus = .ok;
@@ -1081,7 +1130,29 @@ pub const ShareServer = struct {
         } else if (self.token.once and self.consumed) {
             status = .rejected_invite;
         }
-        if (status != .ok and !self.reject_rl.allow(src, now_ms)) return;
+        if (status != .ok) {
+            if (!self.reject_rl.allow(src, now_ms) or !self.global_reject_rl.allow(now_ms)) return;
+            const srv_cid = qs.randomCid();
+            var srv_nonce: [16]u8 = undefined;
+            compat.randomBytes(&srv_nonce);
+            var srv_msg_id_bytes: [4]u8 = undefined;
+            compat.randomBytes(&srv_msg_id_bytes);
+            const srv_msg_id = std.mem.readInt(u32, &srv_msg_id_bytes, .big);
+            const sh_raw = qs.ServerHello.encodeSigned(
+                self.allocator,
+                &self.identity,
+                "share-host",
+                status,
+                srv_cid,
+                ch.client_cid,
+                @splat(0),
+                srv_nonce,
+                ch.raw_bytes,
+            ) catch return;
+            defer self.allocator.free(sh_raw);
+            wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch {};
+            return;
+        }
 
         var enc = qs.encapsulateToClient(ch.client_kem_pub) catch return;
         defer std.crypto.secureZero(u8, &enc.shared_secret);
@@ -1106,7 +1177,6 @@ pub const ShareServer = struct {
         defer self.allocator.free(sh_raw);
 
         wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch return;
-        if (status != .ok) return;
 
         if (self.token.once) self.consumed = true;
         self.sessions_accepted += 1;
@@ -1138,6 +1208,18 @@ pub const ShareServer = struct {
         if (parsed.value != .object) return;
         const t = getStr(parsed.value.object, "type") orelse return;
         if (std.mem.eql(u8, t, "ping")) {
+            const now_ms = compat.monoMs();
+            if (sess.last_ping_rx_ms == 0) {
+                sess.last_ping_rx_ms = now_ms;
+            } else if (now_ms > sess.last_ping_rx_ms) {
+                const refill: i64 = @divFloor(now_ms - sess.last_ping_rx_ms, 500);
+                if (refill > 0) {
+                    sess.ping_rx_tokens = @intCast(@min(@as(i64, sess.ping_rx_tokens) + refill, 4));
+                    sess.last_ping_rx_ms += refill * 500;
+                }
+            }
+            if (sess.ping_rx_tokens == 0) return;
+            sess.ping_rx_tokens -= 1;
             if (parsed.value.object.get("ts")) |ts| if (ts == .integer) {
                 var buf: [96]u8 = undefined;
                 const pong = std.fmt.bufPrint(&buf, "{{\"type\":\"pong\",\"ts\":{d}}}", .{ts.integer}) catch return;
