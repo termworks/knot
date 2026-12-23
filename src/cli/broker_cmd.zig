@@ -53,7 +53,9 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
     // Prefer daemon-bridged QUIC stream (reuses NAT-punched P2P socket!).
     const sock = try p.socketFile();
     defer allocator.free(sock);
-    if (client.openDaemonStream(allocator, sock, peer_q, .pipe)) |ds_val| {
+    var cap_buf: [160]u8 = undefined;
+    const pipe_cap = try std.fmt.bufPrint(&cap_buf, "pipe:{s}", .{tool_name});
+    if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .pipe, pipe_cap)) |ds_val| {
         var ds = ds_val;
         defer ds.deinit(allocator);
         if (use_stdio) {

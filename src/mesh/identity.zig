@@ -1,4 +1,6 @@
 const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
 const libself = @import("libself");
 const compat = @import("../core/compat.zig");
 const paths_mod = @import("../core/paths.zig");
@@ -7,6 +9,11 @@ pub const MLDSA = std.crypto.sign.mldsa.MLDSA65;
 pub const Sha3 = std.crypto.hash.sha3.Sha3_256;
 pub const HmacSha3 = std.crypto.auth.hmac.Hmac(Sha3);
 pub const HkdfSha3 = std.crypto.kdf.hkdf.Hkdf(HmacSha3);
+pub const Argon2 = std.crypto.pwhash.argon2;
+pub const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
+
+pub const KEY_V2_VERSION: []const u8 = "knot-key/2";
+pub const DEFAULT_KEY_KDF_PARAMS: Argon2.Params = .{ .t = 3, .m = 65536, .p = 1 };
 
 pub const PQ_PUB_LEN: usize = MLDSA.PublicKey.encoded_length;
 pub const PQ_SIG_LEN: usize = MLDSA.Signature.encoded_length;
@@ -38,6 +45,10 @@ pub const NodeIdentity = struct {
     overlay_ipv6_len: usize,
 
     pub fn loadOrCreate(allocator: std.mem.Allocator, paths: *const paths_mod.Paths) !NodeIdentity {
+        return loadOrCreateWithKeyFd(allocator, paths, null);
+    }
+
+    pub fn loadOrCreateWithKeyFd(allocator: std.mem.Allocator, paths: *const paths_mod.Paths, key_fd: ?i32) !NodeIdentity {
         try paths.ensureStateDirs();
         const key_path = try paths.nodeKeyFile();
         defer allocator.free(key_path);
@@ -45,26 +56,10 @@ pub const NodeIdentity = struct {
         var seed: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &seed);
         if (compat.fileExists(key_path)) {
-            const raw = try compat.readFileAlloc(allocator, key_path, 4096);
-            defer {
-                std.crypto.secureZero(u8, raw);
-                allocator.free(raw);
-            }
-            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-            const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(trimmed);
-            if (dec_len != 32) return error.CorruptNodeKey;
-            try std.base64.standard.Decoder.decode(&seed, trimmed);
+            seed = try readSeedFromFile(allocator, key_path, key_fd);
         } else {
             compat.randomBytes(&seed);
-            var b64_buf: [64]u8 = undefined;
-            defer std.crypto.secureZero(u8, &b64_buf);
-            const b64 = std.base64.standard.Encoder.encode(&b64_buf, &seed);
-            const file_data = try std.fmt.allocPrint(allocator, "{s}\n", .{b64});
-            defer {
-                std.crypto.secureZero(u8, file_data);
-                allocator.free(file_data);
-            }
-            try compat.writeFileAtomic(allocator, key_path, file_data, 0o600);
+            try writePlaintextSeed(allocator, key_path, seed);
         }
 
         return fromSeed(allocator, seed);
@@ -289,9 +284,246 @@ pub fn deriveOverlayIpv4(pubkey: [32]u8, salt: u8) [4]u8 {
     return deriveOverlayIpv4WithBase(pubkey, salt, 100, 100, 0, 16);
 }
 
+pub fn isEncryptedKeyBytes(raw: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return trimmed.len > 0 and trimmed[0] == '{' and std.mem.indexOf(u8, trimmed, KEY_V2_VERSION) != null;
+}
+
+pub fn isEncryptedKeyFile(allocator: std.mem.Allocator, key_path: []const u8) bool {
+    const raw = compat.readFileAlloc(allocator, key_path, 4096) catch return false;
+    defer {
+        std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    return isEncryptedKeyBytes(raw);
+}
+
+fn writePlaintextSeed(allocator: std.mem.Allocator, key_path: []const u8, seed: [32]u8) !void {
+    var b64_buf: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &b64_buf);
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, &seed);
+    const file_data = try std.fmt.allocPrint(allocator, "{s}\n", .{b64});
+    defer {
+        std.crypto.secureZero(u8, file_data);
+        allocator.free(file_data);
+    }
+    try compat.writeFileAtomic(allocator, key_path, file_data, 0o600);
+}
+
+pub fn encryptSeedToJson(allocator: std.mem.Allocator, seed: [32]u8, passphrase: []const u8, params: Argon2.Params) ![]u8 {
+    if (passphrase.len == 0) return error.EmptyPassphrase;
+    var salt: [16]u8 = undefined;
+    var nonce: [12]u8 = undefined;
+    compat.randomBytes(&salt);
+    compat.randomBytes(&nonce);
+
+    var kek: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &kek);
+    try Argon2.kdf(allocator, &kek, passphrase, &salt, params, .argon2id, compat.io());
+
+    var ct: [32]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    Aes256Gcm.encrypt(&ct, &tag, &seed, KEY_V2_VERSION, nonce, kek);
+
+    var salt_b64: [32]u8 = undefined;
+    var nonce_b64: [24]u8 = undefined;
+    var ct_b64: [64]u8 = undefined;
+    var tag_b64: [32]u8 = undefined;
+    const s_enc = std.base64.standard.Encoder.encode(&salt_b64, &salt);
+    const n_enc = std.base64.standard.Encoder.encode(&nonce_b64, &nonce);
+    const c_enc = std.base64.standard.Encoder.encode(&ct_b64, &ct);
+    const t_enc = std.base64.standard.Encoder.encode(&tag_b64, &tag);
+
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"version\":\"{s}\",\"kdf\":\"argon2id\",\"m\":{d},\"t\":{d},\"p\":{d},\"salt\":\"{s}\",\"nonce\":\"{s}\",\"ct\":\"{s}\",\"tag\":\"{s}\"}}\n",
+        .{ KEY_V2_VERSION, params.m, params.t, params.p, s_enc, n_enc, c_enc, t_enc },
+    );
+}
+
+pub fn decryptSeedFromJson(allocator: std.mem.Allocator, raw: []const u8, passphrase: []const u8) ![32]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.CorruptNodeKey;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.CorruptNodeKey;
+    const obj = parsed.value.object;
+
+    const ver = if (obj.get("version")) |v| (if (v == .string) v.string else return error.CorruptNodeKey) else return error.CorruptNodeKey;
+    if (!std.mem.eql(u8, ver, KEY_V2_VERSION)) return error.CorruptNodeKey;
+    const kdf_name = if (obj.get("kdf")) |v| (if (v == .string) v.string else return error.CorruptNodeKey) else return error.CorruptNodeKey;
+    if (!std.mem.eql(u8, kdf_name, "argon2id")) return error.CorruptNodeKey;
+
+    const m_i = if (obj.get("m")) |v| (if (v == .integer) v.integer else return error.CorruptNodeKey) else return error.CorruptNodeKey;
+    const t_i = if (obj.get("t")) |v| (if (v == .integer) v.integer else return error.CorruptNodeKey) else return error.CorruptNodeKey;
+    const p_i = if (obj.get("p")) |v| (if (v == .integer) v.integer else return error.CorruptNodeKey) else return error.CorruptNodeKey;
+    if (m_i < 8 or m_i > 1024 * 1024 or t_i < 1 or t_i > 32 or p_i < 1 or p_i > 16) return error.CorruptNodeKey;
+
+    const salt_s = if (obj.get("salt")) |v| (if (v == .string) v.string else return error.CorruptNodeKey) else return error.CorruptNodeKey;
+    const nonce_s = if (obj.get("nonce")) |v| (if (v == .string) v.string else return error.CorruptNodeKey) else return error.CorruptNodeKey;
+    const ct_s = if (obj.get("ct")) |v| (if (v == .string) v.string else return error.CorruptNodeKey) else return error.CorruptNodeKey;
+    const tag_s = if (obj.get("tag")) |v| (if (v == .string) v.string else return error.CorruptNodeKey) else return error.CorruptNodeKey;
+
+    var salt: [16]u8 = undefined;
+    var nonce: [12]u8 = undefined;
+    var ct: [32]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    if ((std.base64.standard.Decoder.calcSizeForSlice(salt_s) catch return error.CorruptNodeKey) != 16) return error.CorruptNodeKey;
+    if ((std.base64.standard.Decoder.calcSizeForSlice(nonce_s) catch return error.CorruptNodeKey) != 12) return error.CorruptNodeKey;
+    if ((std.base64.standard.Decoder.calcSizeForSlice(ct_s) catch return error.CorruptNodeKey) != 32) return error.CorruptNodeKey;
+    if ((std.base64.standard.Decoder.calcSizeForSlice(tag_s) catch return error.CorruptNodeKey) != 16) return error.CorruptNodeKey;
+    std.base64.standard.Decoder.decode(&salt, salt_s) catch return error.CorruptNodeKey;
+    std.base64.standard.Decoder.decode(&nonce, nonce_s) catch return error.CorruptNodeKey;
+    std.base64.standard.Decoder.decode(&ct, ct_s) catch return error.CorruptNodeKey;
+    std.base64.standard.Decoder.decode(&tag, tag_s) catch return error.CorruptNodeKey;
+
+    var kek: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &kek);
+    try Argon2.kdf(allocator, &kek, passphrase, &salt, .{
+        .m = @intCast(m_i),
+        .t = @intCast(t_i),
+        .p = @intCast(p_i),
+    }, .argon2id, compat.io());
+
+    var seed: [32]u8 = undefined;
+    Aes256Gcm.decrypt(&seed, &ct, tag, KEY_V2_VERSION, nonce, kek) catch return error.WrongPassphrase;
+    return seed;
+}
+
+pub fn promptPassphraseTty(allocator: std.mem.Allocator, prompt_label: []const u8) ![]u8 {
+    const orig = posix.tcgetattr(posix.STDIN_FILENO) catch return error.KeyPassphraseRequired;
+    var hidden = orig;
+    hidden.lflag.ECHO = false;
+    posix.tcsetattr(posix.STDIN_FILENO, .FLUSH, hidden) catch return error.KeyPassphraseRequired;
+    defer {
+        posix.tcsetattr(posix.STDIN_FILENO, .FLUSH, orig) catch {};
+        _ = linux.write(posix.STDERR_FILENO, "\n", 1);
+    }
+    _ = linux.write(posix.STDERR_FILENO, prompt_label.ptr, prompt_label.len);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer {
+        std.crypto.secureZero(u8, out.items);
+        out.deinit(allocator);
+    }
+    var ch: [1]u8 = undefined;
+    while (out.items.len < 1024) {
+        const rc = linux.read(posix.STDIN_FILENO, &ch, 1);
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) break;
+        if (ch[0] == '\n') break;
+        if (ch[0] == '\r') continue;
+        try out.append(allocator, ch[0]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn resolvePassphrase(allocator: std.mem.Allocator, key_fd: ?i32, prompt_label: []const u8) ![]u8 {
+    if (key_fd) |fd| {
+        const raw = try compat.readAllFd(allocator, fd, 1024);
+        defer {
+            std.crypto.secureZero(u8, raw);
+            allocator.free(raw);
+        }
+        const trimmed = std.mem.trimEnd(u8, raw, "\r\n");
+        if (trimmed.len == 0) return error.EmptyPassphrase;
+        return allocator.dupe(u8, trimmed);
+    }
+    if (compat.getenv("KNOT_KEY_PASS")) |ev| {
+        const trimmed = std.mem.trimEnd(u8, ev, "\r\n");
+        if (trimmed.len > 0) return allocator.dupe(u8, trimmed);
+    }
+    return promptPassphraseTty(allocator, prompt_label);
+}
+
+pub fn readSeedFromFile(allocator: std.mem.Allocator, key_path: []const u8, key_fd: ?i32) ![32]u8 {
+    const raw = try compat.readFileAlloc(allocator, key_path, 4096);
+    defer {
+        std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    if (isEncryptedKeyBytes(raw)) {
+        const pass = try resolvePassphrase(allocator, key_fd, "knot node key passphrase: ");
+        defer {
+            std.crypto.secureZero(u8, pass);
+            allocator.free(pass);
+        }
+        return decryptSeedFromJson(allocator, raw, pass);
+    }
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(trimmed);
+    if (dec_len != 32) return error.CorruptNodeKey;
+    var seed: [32]u8 = undefined;
+    try std.base64.standard.Decoder.decode(&seed, trimmed);
+    return seed;
+}
+
+pub fn encryptKeyFile(allocator: std.mem.Allocator, key_path: []const u8, passphrase: []const u8, params: Argon2.Params) !void {
+    const raw = try compat.readFileAlloc(allocator, key_path, 4096);
+    defer {
+        std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    if (isEncryptedKeyBytes(raw)) return error.KeyAlreadyEncrypted;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(trimmed);
+    if (dec_len != 32) return error.CorruptNodeKey;
+    var seed: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    try std.base64.standard.Decoder.decode(&seed, trimmed);
+
+    const enc_json = try encryptSeedToJson(allocator, seed, passphrase, params);
+    defer {
+        std.crypto.secureZero(u8, enc_json);
+        allocator.free(enc_json);
+    }
+    try compat.writeFileAtomic(allocator, key_path, enc_json, 0o600);
+}
+
+pub fn decryptKeyFile(allocator: std.mem.Allocator, key_path: []const u8, passphrase: []const u8) !void {
+    const raw = try compat.readFileAlloc(allocator, key_path, 4096);
+    defer {
+        std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    if (!isEncryptedKeyBytes(raw)) return error.KeyNotEncrypted;
+    var seed = try decryptSeedFromJson(allocator, raw, passphrase);
+    defer std.crypto.secureZero(u8, &seed);
+    try writePlaintextSeed(allocator, key_path, seed);
+}
+
+pub fn changeKeyPassphrase(allocator: std.mem.Allocator, key_path: []const u8, old_pass: []const u8, new_pass: []const u8, params: Argon2.Params) !void {
+    const raw = try compat.readFileAlloc(allocator, key_path, 4096);
+    defer {
+        std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    if (!isEncryptedKeyBytes(raw)) return error.KeyNotEncrypted;
+    var seed = try decryptSeedFromJson(allocator, raw, old_pass);
+    defer std.crypto.secureZero(u8, &seed);
+
+    const enc_json = try encryptSeedToJson(allocator, seed, new_pass, params);
+    defer {
+        std.crypto.secureZero(u8, enc_json);
+        allocator.free(enc_json);
+    }
+    try compat.writeFileAtomic(allocator, key_path, enc_json, 0o600);
+}
+
 pub fn verifyDidSignature(allocator: std.mem.Allocator, did_uri: []const u8, message: []const u8, sig_bytes: [64]u8) bool {
     const parsed = libself.DidKey.parse(allocator, did_uri) catch return false;
     return libself.identity.verifyWithPublicKey(message, sig_bytes, parsed.public_key);
+}
+
+pub fn didMatchesOverlayIpv4(
+    allocator: std.mem.Allocator,
+    did_uri: []const u8,
+    ip4: [4]u8,
+    base_net: [4]u8,
+    prefix: u8,
+) bool {
+    const parsed = libself.DidKey.parse(allocator, did_uri) catch return false;
+    const expected = deriveOverlayIpv4WithBase(parsed.public_key, 0, base_net[0], base_net[1], base_net[2], prefix);
+    return std.mem.eql(u8, &expected, &ip4);
 }
 
 test "identity deterministic did:key, node_id, overlay IP, and sign/verify" {
@@ -323,4 +555,45 @@ test "identity deterministic did:key, node_id, overlay IP, and sign/verify" {
     try std.testing.expect(verifyHybridSignature(allocator, id1.did, id1.pq_pub_bytes, "knot-pq-auth-test", hsig.ed25519, hsig.mldsa65));
     try std.testing.expect(!verifyHybridSignature(allocator, id1.did, id1.pq_pub_bytes, "tampered", hsig.ed25519, hsig.mldsa65));
     try std.testing.expect(verifyPqPin(allocator, id1.did, &id1.pq_pub_bytes, id1.pq_pin));
+}
+
+test "knot-key/2 Argon2id + AES-256-GCM encrypt, wrong pass fail, passwd rotate, decrypt" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = "/tmp/knot-test-keyv2";
+    defer compat.deleteTree(tmp_dir);
+    try compat.mkdirp(tmp_dir);
+    const key_path = tmp_dir ++ "/node.key";
+
+    const orig_seed: [32]u8 = @splat(0x9A);
+    var id_orig = try NodeIdentity.fromSeed(allocator, orig_seed);
+    defer id_orig.deinit();
+
+    try writePlaintextSeed(allocator, key_path, orig_seed);
+    try std.testing.expect(!isEncryptedKeyFile(allocator, key_path));
+
+    const test_params: Argon2.Params = .{ .t = 1, .m = 1024, .p = 1 };
+    try encryptKeyFile(allocator, key_path, "secret-pass-1", test_params);
+    try std.testing.expect(isEncryptedKeyFile(allocator, key_path));
+
+    const raw_enc = try compat.readFileAlloc(allocator, key_path, 4096);
+    defer allocator.free(raw_enc);
+    try std.testing.expectError(error.WrongPassphrase, decryptSeedFromJson(allocator, raw_enc, "wrong-pass"));
+
+    const dec_seed = try decryptSeedFromJson(allocator, raw_enc, "secret-pass-1");
+    var id_dec = try NodeIdentity.fromSeed(allocator, dec_seed);
+    defer id_dec.deinit();
+    try std.testing.expectEqualStrings(id_orig.did, id_dec.did);
+    try std.testing.expectEqualSlices(u8, &id_orig.pq_pub_bytes, &id_dec.pq_pub_bytes);
+
+    try changeKeyPassphrase(allocator, key_path, "secret-pass-1", "secret-pass-2", test_params);
+    const raw_enc2 = try compat.readFileAlloc(allocator, key_path, 4096);
+    defer allocator.free(raw_enc2);
+    try std.testing.expectError(error.WrongPassphrase, decryptSeedFromJson(allocator, raw_enc2, "secret-pass-1"));
+    const dec_seed2 = try decryptSeedFromJson(allocator, raw_enc2, "secret-pass-2");
+    try std.testing.expectEqualSlices(u8, &orig_seed, &dec_seed2);
+
+    try decryptKeyFile(allocator, key_path, "secret-pass-2");
+    try std.testing.expect(!isEncryptedKeyFile(allocator, key_path));
+    const plain_seed = try readSeedFromFile(allocator, key_path, null);
+    try std.testing.expectEqualSlices(u8, &orig_seed, &plain_seed);
 }

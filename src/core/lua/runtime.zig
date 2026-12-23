@@ -34,7 +34,7 @@ pub const KnotPrelude: [:0]const u8 =
     \\knot.expose = {}
     \\knot.tool = {}
     \\knot.host = {}
-    \\knot.ssh = {
+    \\knot.shell = {
     \\  detach_ttl = "30m",
     \\}
     \\
@@ -77,7 +77,7 @@ pub const StarterInitLua =
     \\-- Zero-trust ACLs (keyed by rule name; default-deny once any rule exists)
     \\-- knot.acl["dev-fleet"] = {
     \\--   match = { tag = "dev" },
-    \\--   allow = { "vpn", "ssh", "exec", "sftp", "pipe:*", "proxy" },
+    \\--   allow = { "vpn", "shell", "exec", "cp", "pipe:*", "proxy" },
     \\-- }
     \\
     \\-- Lifecycle hooks
@@ -419,8 +419,8 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     }
     lua.pop(1);
 
-    var ssh_detach_ttl_sec: u32 = 1800;
-    _ = lua.getField(root_idx, "ssh");
+    var shell_detach_ttl_sec: u32 = 1800;
+    _ = lua.getField(root_idx, "shell");
     if (lua.typeOf(-1) == .table) {
         const sidx = lua.getTop();
         lua.pushNil();
@@ -436,12 +436,12 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             .nil => {},
             .string => {
                 const ttl_s = lua.toString(-1) catch return error.InvalidDuration;
-                ssh_detach_ttl_sec = try parseDurationSec(ttl_s);
+                shell_detach_ttl_sec = try parseDurationSec(ttl_s);
             },
             .number => {
                 const n = lua.toInteger(-1) catch return error.InvalidDuration;
                 if (n < 0 or n > 86400) return error.InvalidDuration;
-                ssh_detach_ttl_sec = @intCast(n);
+                shell_detach_ttl_sec = @intCast(n);
             },
             else => return error.InvalidConfigType,
         }
@@ -501,6 +501,9 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                 var rule = cfg.AclRule{ .name = try allocator.dupe(u8, rname) };
                 errdefer rule.deinit(allocator);
                 try readStringListField(allocator, lua, ridx, "allow", &rule.allow);
+                for (rule.allow.items) |cap_item| {
+                    if (!cfg.isValidCapability(cap_item)) return error.InvalidCapability;
+                }
                 _ = lua.getField(ridx, "match");
                 if (lua.typeOf(-1) == .table) {
                     const midx = lua.getTop();
@@ -762,7 +765,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         .fallback_http3 = fallback_http3,
         .auto_trust = auto_trust,
         .timeout_ms = timeout_ms,
-        .ssh_detach_ttl_sec = ssh_detach_ttl_sec,
+        .shell_detach_ttl_sec = shell_detach_ttl_sec,
         .vpn = vpn,
         .acls = acls,
         .tools = tools,
@@ -782,7 +785,7 @@ test "lua runtime loads registration-style init.lua and hooks" {
         \\knot.listen = "0.0.0.0:7444"
         \\knot.relays = { "hive.bresilla.com:7443" }
         \\knot.vpn.enable = true
-        \\knot.acl["dev"] = { match = { tag = "dev" }, allow = { "ssh", "pipe:*" } }
+        \\knot.acl["dev"] = { match = { tag = "dev" }, allow = { "shell", "pipe:*" } }
         \\knot.tunnel["pg"] = { peer = "core", kind = "local", spec = "5432:127.0.0.1:5432" }
         \\knot.expose["hexe"] = { socket = "/run/user/1000/hexe/daemon.sock", allow = { "dev" } }
         \\knot.tool["echo"] = { transport = "fd", remote_cmd = { "cat" } }
@@ -842,28 +845,32 @@ test "lua runtime loads registration-style init.lua and hooks" {
         \\knot.acl["empty"] = { match = {}, allow = { "*" } }
     );
     defer rt_empty_match.deinit();
-    try std.testing.expect(!rt_empty_match.config.allowsCapability("did:key:z1", .peer, &.{}, "ssh"));
+    try std.testing.expect(!rt_empty_match.config.allowsCapability("did:key:z1", .peer, &.{}, "shell"));
 
     var rt_any_match = try LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
-        \\knot.acl["all"] = { match = { any = true }, allow = { "ssh" } }
+        \\knot.acl["all"] = { match = { any = true }, allow = { "shell" } }
     );
     defer rt_any_match.deinit();
-    try std.testing.expect(rt_any_match.config.allowsCapability("did:key:z1", .peer, &.{}, "ssh"));
+    try std.testing.expect(rt_any_match.config.allowsCapability("did:key:z1", .peer, &.{}, "shell"));
 
     try std.testing.expectError(error.InvalidAclMatchKey, LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
-        \\knot.acl["typo"] = { match = { tags = "dev" }, allow = { "ssh" } }
+        \\knot.acl["typo"] = { match = { tags = "dev" }, allow = { "shell" } }
+    ));
+    try std.testing.expectError(error.InvalidCapability, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.acl["legacy"] = { match = { any = true }, allow = { "ssh" } }
     ));
     try std.testing.expectError(error.InvalidRole, LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
         \\knot.node.role = "admn"
     ));
 
-    // Host presets and ssh detach_ttl parsing.
+    // Host presets and shell detach_ttl parsing.
     var rt_host = try LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
-        \\knot.ssh.detach_ttl = "45m"
+        \\knot.shell.detach_ttl = "45m"
         \\knot.host.nova = {
         \\  cd = "/srv/app",
         \\  shell = "oslo",
@@ -874,7 +881,7 @@ test "lua runtime loads registration-style init.lua and hooks" {
         \\}
     );
     defer rt_host.deinit();
-    try std.testing.expectEqual(@as(u32, 2700), rt_host.config.ssh_detach_ttl_sec);
+    try std.testing.expectEqual(@as(u32, 2700), rt_host.config.shell_detach_ttl_sec);
     const hp = rt_host.config.findHost("nova").?;
     try std.testing.expectEqualStrings("/srv/app", hp.cd.?);
     try std.testing.expectEqualStrings("oslo", hp.shell.?);
@@ -885,18 +892,18 @@ test "lua runtime loads registration-style init.lua and hooks" {
 
     try std.testing.expectError(error.InvalidDuration, LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
-        \\knot.ssh.detach_ttl = "bad"
+        \\knot.shell.detach_ttl = "bad"
     ));
     try std.testing.expectError(error.InvalidDuration, LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
-        \\knot.ssh.detach_ttl = "999999999999999999d"
+        \\knot.shell.detach_ttl = "999999999999999999d"
     ));
     try std.testing.expectError(error.InvalidConfig, LuaRuntime.initFromSource(allocator,
         \\_G.knot = nil
     ));
     try std.testing.expectError(error.InvalidConfigKey, LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
-        \\knot.ssh.typo = "10m"
+        \\knot.shell.typo = "10m"
     ));
     try std.testing.expectError(error.InvalidConfigKey, LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")

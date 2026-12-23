@@ -237,12 +237,12 @@ fn parseGraceSec(raw: []const u8) !u32 {
     return @intCast(ttl);
 }
 
-pub fn handleSsh(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    const code = try handleSshInner(allocator, args);
+pub fn handleShell(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const code = try handleShellInner(allocator, args);
     if (code != 0) std.process.exit(code);
 }
 
-fn handleSshInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 {
+fn handleShellInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 {
     var parsed = try cli.parse(allocator, args, &.{ "config", "cd", "timeout", "shell", "env", "grace", "forward", "expose" });
     defer parsed.deinit();
 
@@ -344,15 +344,20 @@ fn handleSshInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 {
 
     // Try daemon-bridged raw QUIC stream first (reuses NAT-punched P2P socket!).
     if (!want_tty and cmd.len > 0) {
-        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
+        if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "exec")) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
             return link.clientExecStreamOverFd(allocator, ds.fd, cd, cmd, .{
                 .shell = shell,
                 .env = env_pairs.items,
             });
-        } else |_| {}
-    } else if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
+        } else |err| {
+            if (err != error.DaemonNotRunning) {
+                ui.printErr(allocator, "failed to reach peer `{s}` via daemon ({s})", .{ peer_q, @errorName(err) });
+                return 1;
+            }
+        }
+    } else if (client.openDaemonStream(allocator, sock, peer_q, .shell)) |ds_val| {
         var ds = ds_val;
         defer ds.deinit(allocator);
 
@@ -372,7 +377,7 @@ fn handleSshInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 {
             fn reopen(ctx_ptr: ?*anyopaque) ?posix.socket_t {
                 const self: *@This() = @ptrCast(@alignCast(ctx_ptr orelse return null));
                 const alloc = std.heap.c_allocator;
-                const reopened = client.openDaemonStream(alloc, self.sock_path, self.peer, .ssh) catch return null;
+                const reopened = client.openDaemonStream(alloc, self.sock_path, self.peer, .shell) catch return null;
                 alloc.free(reopened.endpoint);
                 return reopened.fd;
             }
@@ -392,7 +397,12 @@ fn handleSshInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 {
             .reconnect_ctx = &rctx,
             .reconnect_fn = if (resumable and cmd.len == 0) ReconnectCtx.reopen else null,
         });
-    } else |_| {}
+    } else |err| {
+        if (err != error.DaemonNotRunning) {
+            ui.printErr(allocator, "failed to reach peer `{s}` via daemon ({s})", .{ peer_q, @errorName(err) });
+            return 1;
+        }
+    }
 
     var rt = if (preset_rt) |r| blk: {
         preset_rt = null;
@@ -727,7 +737,7 @@ fn emitCpJsonSummary(allocator: std.mem.Allocator, bytes: u64, files: usize, ela
 }
 
 fn remoteIsDir(allocator: std.mem.Allocator, sock: []const u8, peer: []const u8, path: []const u8) bool {
-    var ds = client.openDaemonStream(allocator, sock, peer, .ssh) catch return false;
+    var ds = client.openDaemonStreamWithCap(allocator, sock, peer, .shell, "cp") catch return false;
     defer ds.deinit(allocator);
     const rst = link.clientCpStatOverFd(allocator, ds.fd, path) catch return false;
     return rst.exists and rst.kind == .dir;
@@ -765,7 +775,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             ui.printErr(allocator, "--stat requires <peer:path>", .{});
             std.process.exit(2);
         };
-        var ds = try client.openDaemonStream(allocator, sock, spec.peer, .ssh);
+        var ds = try client.openDaemonStreamWithCap(allocator, sock, spec.peer, .shell, "cp");
         defer ds.deinit(allocator);
         const rst = try link.clientCpStatOverFd(allocator, ds.fd, spec.path);
         const kind_s: []const u8 = switch (rst.kind) {
@@ -791,7 +801,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             ui.printErr(allocator, "--stdout requires <peer:path>", .{});
             std.process.exit(2);
         };
-        var ds = try client.openDaemonStream(allocator, sock, spec.peer, .ssh);
+        var ds = try client.openDaemonStreamWithCap(allocator, sock, spec.peer, .shell, "cp");
         defer ds.deinit(allocator);
         _ = try link.clientCpPullOverFdExt(allocator, ds.fd, spec.path, "-", .{
             .label = "pull",
@@ -834,14 +844,14 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 var size_hint: u64 = 0;
                 if (update_only) {
                     var s_stat: ?link.CpStatResult = null;
-                    if (client.openDaemonStream(allocator, sock, sr.peer, .ssh)) |sds_val| {
+                    if (client.openDaemonStreamWithCap(allocator, sock, sr.peer, .shell, "cp")) |sds_val| {
                         var sds = sds_val;
                         defer sds.deinit(allocator);
                         s_stat = link.clientCpStatOverFd(allocator, sds.fd, spath) catch null;
                     } else |_| {}
                     if (s_stat) |ss| {
                         size_hint = ss.size;
-                        if (client.openDaemonStream(allocator, sock, dr.peer, .ssh)) |dds_val| {
+                        if (client.openDaemonStreamWithCap(allocator, sock, dr.peer, .shell, "cp")) |dds_val| {
                             var dds = dds_val;
                             defer dds.deinit(allocator);
                             if (link.clientCpStatOverFd(allocator, dds.fd, dpath)) |ds_st| {
@@ -853,9 +863,9 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                         } else |_| {}
                     }
                 }
-                var s_stream = try client.openDaemonStream(allocator, sock, sr.peer, .ssh);
+                var s_stream = try client.openDaemonStreamWithCap(allocator, sock, sr.peer, .shell, "cp");
                 defer s_stream.deinit(allocator);
-                var d_stream = try client.openDaemonStream(allocator, sock, dr.peer, .ssh);
+                var d_stream = try client.openDaemonStreamWithCap(allocator, sock, dr.peer, .shell, "cp");
                 defer d_stream.deinit(allocator);
                 total_bytes += try link.clientCpRelayOverFd(allocator, s_stream.fd, spath, d_stream.fd, dpath, 0o644, .{
                     .label = "relay",
@@ -885,13 +895,13 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             return;
         }
         var size_hint: u64 = 0;
-        if (client.openDaemonStream(allocator, sock, sr.peer, .ssh)) |sds_val| {
+        if (client.openDaemonStreamWithCap(allocator, sock, sr.peer, .shell, "cp")) |sds_val| {
             var sds = sds_val;
             defer sds.deinit(allocator);
             if (link.clientCpStatOverFd(allocator, sds.fd, sr.path)) |ss| {
                 size_hint = ss.size;
                 if (update_only) {
-                    if (client.openDaemonStream(allocator, sock, dr.peer, .ssh)) |dds_val| {
+                    if (client.openDaemonStreamWithCap(allocator, sock, dr.peer, .shell, "cp")) |dds_val| {
                         var dds = dds_val;
                         defer dds.deinit(allocator);
                         if (link.clientCpStatOverFd(allocator, dds.fd, dr.path)) |ds_st| {
@@ -908,9 +918,9 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 }
             } else |_| {}
         } else |_| {}
-        var s_stream = try client.openDaemonStream(allocator, sock, sr.peer, .ssh);
+        var s_stream = try client.openDaemonStreamWithCap(allocator, sock, sr.peer, .shell, "cp");
         defer s_stream.deinit(allocator);
-        var d_stream = try client.openDaemonStream(allocator, sock, dr.peer, .ssh);
+        var d_stream = try client.openDaemonStreamWithCap(allocator, sock, dr.peer, .shell, "cp");
         defer d_stream.deinit(allocator);
         const bytes = try link.clientCpRelayOverFd(allocator, s_stream.fd, sr.path, d_stream.fd, dr.path, 0o644, .{
             .label = "relay",
@@ -953,7 +963,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 defer allocator.free(rpath);
                 if (update_only) {
                     if (compat.lstatPath(lpath)) |lst| {
-                        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |sds_val| {
+                        if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |sds_val| {
                             var sds = sds_val;
                             defer sds.deinit(allocator);
                             if (link.clientCpStatOverFd(allocator, sds.fd, rpath)) |rst| {
@@ -967,7 +977,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 }
                 var lbuf: [64]u8 = undefined;
                 const lbl = std.fmt.bufPrint(&lbuf, "[{d}/{d}]", .{ fi + 1, rels.items.len }) catch "push";
-                var ds = try client.openDaemonStream(allocator, sock, peer_q, .ssh);
+                var ds = try client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp");
                 defer ds.deinit(allocator);
                 total_bytes += try link.clientCpPushOverFdExt(allocator, ds.fd, lpath, rpath, .{
                     .label = lbl,
@@ -997,7 +1007,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         }
         if (update_only and !std.mem.eql(u8, src, "-")) {
             if (compat.lstatPath(src)) |lst| {
-                if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |sds_val| {
+                if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |sds_val| {
                     var sds = sds_val;
                     defer sds.deinit(allocator);
                     if (link.clientCpStatOverFd(allocator, sds.fd, remote_path)) |rst| {
@@ -1013,7 +1023,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 } else |_| {}
             }
         }
-        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
+        if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
             const bytes = try link.clientCpPushOverFdExt(allocator, ds.fd, src, remote_path, .{
@@ -1033,7 +1043,9 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 });
             }
             return;
-        } else |_| {}
+        } else |err| {
+            if (err != error.DaemonNotRunning) return err;
+        }
 
         var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
         defer rt.deinit();
@@ -1086,7 +1098,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 defer allocator.free(lpath);
                 if (update_only) {
                     if (compat.lstatPath(lpath)) |lst| {
-                        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |sds_val| {
+                        if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |sds_val| {
                             var sds = sds_val;
                             defer sds.deinit(allocator);
                             if (link.clientCpStatOverFd(allocator, sds.fd, rpath)) |rst| {
@@ -1098,7 +1110,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                         } else |_| {}
                     }
                 }
-                var ds = try client.openDaemonStream(allocator, sock, peer_q, .ssh);
+                var ds = try client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp");
                 defer ds.deinit(allocator);
                 total_bytes += try link.clientCpPullOverFdExt(allocator, ds.fd, rpath, lpath, .{
                     .label = "pull",
@@ -1126,7 +1138,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             }
             return;
         }
-        if (client.openDaemonStream(allocator, sock, peer_q, .ssh)) |ds_val| {
+        if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
             const bytes = try link.clientCpPullOverFdExt(allocator, ds.fd, remote_path, dst, .{
@@ -1146,7 +1158,9 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 });
             }
             return;
-        } else |_| {}
+        } else |err| {
+            if (err != error.DaemonNotRunning) return err;
+        }
 
         var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
         defer rt.deinit();

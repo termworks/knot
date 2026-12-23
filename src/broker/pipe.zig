@@ -23,6 +23,7 @@ pub const ActivePipeStream = struct {
     session: *qs.PeerSession,
     stream_id: u64,
     state: PipeState = .awaiting_header,
+    auth_cap: ?[]u8 = null,
     created_ms: i64,
     last_active_ms: i64,
     transport: config_mod.PipeTransport = .stdio,
@@ -44,6 +45,7 @@ pub const ActivePipeStream = struct {
     }
 
     pub fn deinit(self: *ActivePipeStream) void {
+        if (self.auth_cap) |c| self.allocator.free(c);
         self.rx_buf.deinit(self.allocator);
         if (self.child) |*c| c.terminateAndClose();
         self.allocator.destroy(self);
@@ -61,6 +63,15 @@ pub const ActivePipeStream = struct {
             self.session.transport.closeStream(self.stream_id) catch {};
             self.state = .done;
             return false;
+        }
+        if (self.state == .streaming) {
+            if (self.auth_cap) |cap| {
+                if (!mgr.allowsInbound(self.session.peer_did, cap)) {
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.state = .done;
+                    return false;
+                }
+            }
         }
 
         var tmp: [16384]u8 = undefined;
@@ -227,8 +238,11 @@ pub const ActivePipeStream = struct {
 
         var cap_buf: [160]u8 = undefined;
         const cap = try std.fmt.bufPrint(&cap_buf, "pipe:{s}", .{tool_name});
-        const peer = mgr.roster.findPeerByDid(self.session.peer_did) orelse return error.AccessDenied;
-        if (!peer.allowsCapability(mgr.config, cap)) return error.AccessDenied;
+        if (!mgr.allowsInbound(self.session.peer_did, cap)) return error.AccessDenied;
+        if (self.auth_cap) |old| self.allocator.free(old);
+        self.auth_cap = try self.allocator.dupe(u8, cap);
+        const peer = mgr.findPeerByDid(self.session.peer_did);
+        if (peer == null and !self.session.isIntroSession()) return error.AccessDenied;
 
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.allocator);
@@ -243,7 +257,7 @@ pub const ActivePipeStream = struct {
             }
         };
 
-        const peer_tags_str = try std.mem.join(self.allocator, ",", peer.tags.items);
+        const peer_tags_str = if (peer) |p| try std.mem.join(self.allocator, ",", p.tags.items) else try self.allocator.dupe(u8, "");
         defer self.allocator.free(peer_tags_str);
 
         const env = [_]sandbox_mod.EnvPair{

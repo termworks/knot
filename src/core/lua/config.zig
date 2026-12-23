@@ -206,7 +206,7 @@ pub const Config = struct {
     fallback_http3: bool = true,
     auto_trust: bool = false,
     timeout_ms: u32 = 30_000,
-    ssh_detach_ttl_sec: u32 = 1800,
+    shell_detach_ttl_sec: u32 = 1800,
     vpn: VpnConfig,
     acls: std.ArrayList(AclRule) = .empty,
     tools: std.ArrayList(ToolSpec) = .empty,
@@ -265,9 +265,7 @@ pub const Config = struct {
         peer_tags: []const []const u8,
         capability: []const u8,
     ) bool {
-        if (peer_role == .admin) return true;
         if (self.acls.items.len == 0) {
-            // Default trusted-mesh policy when no explicit ACL rules are configured.
             return true;
         }
         for (self.acls.items) |rule| {
@@ -303,6 +301,34 @@ fn ruleMatches(rule: AclRule, peer_did: []const u8, peer_role: NodeRole, peer_ta
     return true;
 }
 
+fn isValidCapSuffix(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    if (std.mem.eql(u8, s, "*")) return true;
+    for (s) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn isValidCapability(cap: []const u8) bool {
+    if (cap.len == 0 or cap.len > 128) return false;
+    if (std.mem.eql(u8, cap, "*") or
+        std.mem.eql(u8, cap, "shell") or
+        std.mem.eql(u8, cap, "exec") or
+        std.mem.eql(u8, cap, "cp") or
+        std.mem.eql(u8, cap, "vpn") or
+        std.mem.eql(u8, cap, "proxy") or
+        std.mem.eql(u8, cap, "pipe:*") or
+        std.mem.eql(u8, cap, "expose:*"))
+    {
+        return true;
+    }
+    if (std.mem.startsWith(u8, cap, "pipe:")) return isValidCapSuffix(cap["pipe:".len..]);
+    if (std.mem.startsWith(u8, cap, "expose:")) return isValidCapSuffix(cap["expose:".len..]);
+    return false;
+}
+
 pub fn capMatches(pattern: []const u8, capability: []const u8) bool {
     if (std.mem.eql(u8, pattern, "*") or std.mem.eql(u8, pattern, capability)) return true;
     if (std.mem.endsWith(u8, pattern, ":*")) {
@@ -312,10 +338,29 @@ pub fn capMatches(pattern: []const u8, capability: []const u8) bool {
     return false;
 }
 
-test "capability wildcard matching works" {
-    try std.testing.expect(capMatches("*", "ssh"));
+test "capability validation and wildcard matching" {
+    try std.testing.expect(isValidCapability("shell"));
+    try std.testing.expect(isValidCapability("cp"));
+    try std.testing.expect(isValidCapability("pipe:hexe"));
+    try std.testing.expect(isValidCapability("expose:web"));
+    try std.testing.expect(!isValidCapability("ssh"));
+    try std.testing.expect(!isValidCapability("sftp"));
+    try std.testing.expect(capMatches("*", "shell"));
     try std.testing.expect(capMatches("pipe:*", "pipe:hexe"));
     try std.testing.expect(capMatches("pipe:*", "pipe:besa"));
     try std.testing.expect(capMatches("pipe:*", "pipe:desk"));
     try std.testing.expect(!capMatches("pipe:oslo", "pipe:desk"));
+
+    // Delimiter injection, control chars, slashes, and overlong suffixes are rejected.
+    try std.testing.expect(isValidCapability("expose:*"));
+    try std.testing.expect(!isValidCapability("pipe:"));
+    try std.testing.expect(!isValidCapability("expose:"));
+    try std.testing.expect(!isValidCapability("pipe:foo,*"));
+    try std.testing.expect(!isValidCapability("pipe:foo\n*"));
+    try std.testing.expect(!isValidCapability("expose:a/b"));
+    try std.testing.expect(!isValidCapability("expose:a@b"));
+    try std.testing.expect(!isValidCapability("pipe:foo bar"));
+    var huge: [70]u8 = @splat('a');
+    @memcpy(huge[0..5], "pipe:");
+    try std.testing.expect(!isValidCapability(&huge));
 }

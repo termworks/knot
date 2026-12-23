@@ -133,6 +133,16 @@ pub fn openDaemonStream(
     peer_q: []const u8,
     kind: wire.StreamKind,
 ) !OpenedDaemonStream {
+    return openDaemonStreamWithCap(allocator, sock_path, peer_q, kind, "");
+}
+
+pub fn openDaemonStreamWithCap(
+    allocator: std.mem.Allocator,
+    sock_path: []const u8,
+    peer_q: []const u8,
+    kind: wire.StreamKind,
+    cap: []const u8,
+) !OpenedDaemonStream {
     const fd = try connectUnixSocket(sock_path);
     errdefer compat.closeFd(fd);
 
@@ -143,6 +153,10 @@ pub fn openDaemonStream(
     var kbuf: [16]u8 = undefined;
     try req.appendSlice(allocator, ",\"kind\":");
     try req.appendSlice(allocator, try std.fmt.bufPrint(&kbuf, "{d}", .{@backingInt(kind)}));
+    if (cap.len > 0) {
+        try req.appendSlice(allocator, ",\"cap\":");
+        try wire.jsonEscapeAppend(allocator, &req, cap);
+    }
     try req.appendSlice(allocator, "}}");
 
     try wire.writeFrameFd(fd, req.items);

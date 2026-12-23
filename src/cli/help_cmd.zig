@@ -53,6 +53,7 @@ pub const ALL_GROUPS = [_]GroupDoc{
                     .{ .flag = "--dns-port PORT", .desc = "Local MagicDNS UDP port (default 5354)" },
                     .{ .flag = "--relay", .desc = "Act as a blind QUIC relay node" },
                     .{ .flag = "--listen ADDR", .desc = "UDP bind address (default 0.0.0.0:7443)" },
+                    .{ .flag = "--key-fd N", .desc = "Read encrypted node.key passphrase from file descriptor N" },
                     .{ .flag = "--config FILE", .desc = "Override init.lua path" },
                 },
                 .examples = &.{
@@ -74,6 +75,24 @@ pub const ALL_GROUPS = [_]GroupDoc{
                 .examples = &.{
                     .{ .cmd = "knot n status", .note = "show identity, PQ suite, NAT & live peers" },
                     .{ .cmd = "knot n status --json", .note = "JSON output (works online and offline)" },
+                },
+            },
+            .{
+                .name = "key",
+                .summary = "Manage optional encryption at rest for node.key (Argon2id + AES-256-GCM)",
+                .usage = "knot n key <status | encrypt | decrypt | passwd> [--key-fd N] [--json] [--system]",
+                .options = &.{
+                    .{ .flag = "status", .desc = "Show whether node.key is plaintext or knot-key/2 encrypted" },
+                    .{ .flag = "encrypt", .desc = "Encrypt node.key in place with a passphrase (same DID)" },
+                    .{ .flag = "decrypt", .desc = "Decrypt node.key back to 0600 plaintext" },
+                    .{ .flag = "passwd", .desc = "Change passphrase on an encrypted node.key" },
+                    .{ .flag = "--key-fd N", .desc = "Read passphrase from file descriptor N" },
+                    .{ .flag = "--system", .desc = "Operate on system daemon key" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot n key status", .note = "check whether node.key is encrypted" },
+                    .{ .cmd = "knot n key encrypt", .note = "encrypt node.key with Argon2id + AES-256-GCM" },
+                    .{ .cmd = "knot n run --key-fd 3 3<pass.txt", .note = "unlock encrypted key non-interactively" },
                 },
             },
             .{
@@ -132,17 +151,18 @@ pub const ALL_GROUPS = [_]GroupDoc{
         .subcommands = &.{
             .{
                 .name = "ls",
-                .summary = "List mesh peers or inspect one peer's full detail card",
-                .usage = "knot m ls [peer] [-W] [--all] [--json] [--system]",
+                .summary = "List mesh peers (and bridged peers) or inspect one peer's full detail card",
+                .usage = "knot m ls [peer] [--net MESH] [-W] [--all] [--json] [--system]",
                 .options = &.{
+                    .{ .flag = "--net MESH", .desc = "Filter peers to a specific mesh alias or ID" },
                     .{ .flag = "-W, --wide", .desc = "Show endpoint, tags, uptime, and PQ pin columns" },
                     .{ .flag = "--all", .desc = "Include revoked and expired peers" },
                     .{ .flag = "--json", .desc = "Emit machine-readable JSON" },
                     .{ .flag = "--system", .desc = "Query system daemon/roster" },
                 },
                 .examples = &.{
-                    .{ .cmd = "knot m ls", .note = "list active trusted peers" },
-                    .{ .cmd = "knot m ls -W", .note = "wide table with endpoints, tags & PQ pin" },
+                    .{ .cmd = "knot m ls", .note = "list active trusted and bridged peers across all meshes" },
+                    .{ .cmd = "knot m ls --net core", .note = "list peers in mesh `core` only" },
                     .{ .cmd = "knot m ls nova", .note = "show full detail card for nova" },
                 },
             },
@@ -155,19 +175,20 @@ pub const ALL_GROUPS = [_]GroupDoc{
                     .{ .flag = "--system", .desc = "Attach to system daemon" },
                 },
                 .examples = &.{
-                    .{ .cmd = "knot m top", .note = "open live TUI (j/k select, Enter ssh, p ping, q quit)" },
+                    .{ .cmd = "knot m top", .note = "open live TUI (j/k select, Enter shell, p ping, q quit)" },
                 },
             },
             .{
                 .name = "invite",
                 .summary = "Mint a signed one-time PQ invite URI (knot://...) for a new peer",
-                .usage = "knot m invite [--name N] [--for DUR] [--role R] [--tags CSV] [--allow CSV] [--ttl 15m] [--addr HOST:PORT]",
+                .usage = "knot m invite [--name N] [--for DUR] [--role R] [--group CSV] [--allow CSV] [--relay HOST:PORT] [--ttl 15m] [--addr HOST:PORT]",
                 .options = &.{
                     .{ .flag = "--name NAME", .desc = "Suggested peer name for the invitee" },
                     .{ .flag = "--for DUR", .desc = "Auto-expiring peer trust lease: 2h, 3d, 1w (default permanent)" },
                     .{ .flag = "--role ROLE", .desc = "peer, relay, or admin (default peer)" },
-                    .{ .flag = "--tags CSV", .desc = "Comma-separated tags (e.g. dev,gpu)" },
-                    .{ .flag = "--allow CSV", .desc = "Capabilities granted (e.g. ssh,pipe:*)" },
+                    .{ .flag = "--group CSV", .desc = "Comma-separated groups/tags (e.g. servers,dev)" },
+                    .{ .flag = "--allow CSV", .desc = "Capabilities granted (e.g. shell,cp,pipe:*)" },
+                    .{ .flag = "--relay HOST:PORT", .desc = "Fallback relay address for NAT-to-NAT initial join" },
                     .{ .flag = "--ttl DUR", .desc = "Invite token validity: 15m, 2h, 1d (default 15m)" },
                     .{ .flag = "--addr HOST:PORT", .desc = "Override reachable UDP address (auto-detected)" },
                     .{ .flag = "-c, --copy", .desc = "Copy raw URI to clipboard" },
@@ -176,8 +197,8 @@ pub const ALL_GROUPS = [_]GroupDoc{
                     .{ .flag = "--json", .desc = "Emit JSON with id and uri" },
                 },
                 .examples = &.{
+                    .{ .cmd = "knot m invite --name srv1 --group servers --relay gate.example.com:7443", .note = "NAT-friendly server invite via relay" },
                     .{ .cmd = "knot m invite --name guest --for 3d --copy", .note = "3-day lease invite copied to clipboard" },
-                    .{ .cmd = "knot m invite --name laptop --qr", .note = "display QR code for quick pairing" },
                 },
             },
             .{
@@ -207,6 +228,109 @@ pub const ALL_GROUPS = [_]GroupDoc{
                 .examples = &.{
                     .{ .cmd = "knot m revoke old-laptop", .note = "confirm, disconnect & revoke peer" },
                     .{ .cmd = "knot m revoke old-laptop -y", .note = "non-interactive revocation" },
+                },
+            },
+            .{
+                .name = "allow",
+                .summary = "Grant temporary or permanent directional access between peers/groups",
+                .usage = "knot m allow <src> <dst> [--cap CSV] [--both] [--for DUR] [--system]",
+                .options = &.{
+                    .{ .flag = "--cap CSV", .desc = "Capabilities to allow (default shell,exec,cp)" },
+                    .{ .flag = "--both", .desc = "Allow both directions (src <-> dst)" },
+                    .{ .flag = "--for DUR", .desc = "Auto-expiring grant duration (e.g. 2h, 1d)" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot m allow laptop my-pc --cap shell,cp --for 2h", .note = "allow laptop into my-pc for 2h" },
+                    .{ .cmd = "knot m allow laptop my-pc --cap shell,cp", .note = "permanently allow laptop into my-pc" },
+                },
+            },
+            .{
+                .name = "deny",
+                .summary = "Revoke a directional allow grant immediately across the mesh",
+                .usage = "knot m deny <src> <dst> [--system]",
+                .options = &.{
+                    .{ .flag = "--system", .desc = "Update system daemon/roster" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot m deny laptop my-pc", .note = "revoke allow:laptop->my-pc immediately" },
+                },
+            },
+            .{
+                .name = "policy",
+                .summary = "Manage signed P2P directional policies (NetBird-style groups)",
+                .usage = "knot m policy <ls | add <id> --from SEL --to SEL --allow CSV [--both] [--for DUR] | rm <id>>",
+                .options = &.{
+                    .{ .flag = "--from SEL", .desc = "Source selector (*, role:admin, group:<name>, peer:<did>, or peer name)" },
+                    .{ .flag = "--to SEL", .desc = "Destination selector" },
+                    .{ .flag = "--allow CSV", .desc = "Capabilities: shell, exec, cp, vpn, proxy, pipe:*, expose:<name>, *" },
+                    .{ .flag = "--both", .desc = "Bidirectional policy (src <-> dst)" },
+                    .{ .flag = "--for DUR", .desc = "Optional auto-expiration duration" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot m policy add servers-net --from group:servers --to group:servers --both --allow vpn,proxy", .note = "allow servers to network with each other" },
+                    .{ .cmd = "knot m policy ls", .note = "list active signed mesh policies" },
+                },
+            },
+            .{
+                .name = "group",
+                .summary = "Inspect or update signed peer group memberships",
+                .usage = "knot m group <ls | <peer> <set|add|rm> <groups>>",
+                .options = &.{
+                    .{ .flag = "ls", .desc = "List active peers and their groups" },
+                    .{ .flag = "set|add|rm CSV", .desc = "Update signed groups for a peer (admin only)" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot m group nova add servers,prod", .note = "add nova to servers and prod groups" },
+                    .{ .cmd = "knot m group ls", .note = "list all peers and groups" },
+                },
+            },
+            .{
+                .name = "net",
+                .summary = "Manage independent meshes owned or joined by this machine",
+                .usage = "knot m net <ls | new <name> | rename <old> <new> | default <mesh> | leave <mesh> [--yes]>",
+                .options = &.{
+                    .{ .flag = "ls", .desc = "List all meshes, roles, peer counts, and local host_cap" },
+                    .{ .flag = "new NAME", .desc = "Create a new owned mesh on this node" },
+                    .{ .flag = "rename OLD NEW", .desc = "Rename a mesh's local alias" },
+                    .{ .flag = "default MESH", .desc = "Set default mesh for invite/policy commands" },
+                    .{ .flag = "leave MESH", .desc = "Leave a joined mesh and purge its local roster" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot m net ls", .note = "show personal and joined meshes" },
+                    .{ .cmd = "knot m net new lab", .note = "create a new owned mesh named `lab`" },
+                    .{ .cmd = "knot m net leave work --yes", .note = "leave the `work` mesh" },
+                },
+            },
+            .{
+                .name = "cap",
+                .summary = "Set local sovereign host_cap ceiling for a joined mesh",
+                .usage = "knot m cap <mesh> <CSV | none | *> [--system]",
+                .options = &.{
+                    .{ .flag = "none", .desc = "Deny all inbound streams from this mesh (outbound-only)" },
+                    .{ .flag = "*", .desc = "Allow any capability permitted by mesh policy & local ACL" },
+                    .{ .flag = "CSV", .desc = "Cap inbound capabilities (e.g. cp,vpn,shell,exec,pipe:hexe)" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot m cap core cp", .note = "restrict `core` mesh to file copy only" },
+                    .{ .cmd = "knot m cap core none", .note = "make `core` mesh outbound-only" },
+                },
+            },
+            .{
+                .name = "bridge",
+                .summary = "Opt-in invisible proxy chaining between two meshes this node belongs to",
+                .usage = "knot m bridge <ls | add <id> --from MESH[:SEL] --to MESH[:SEL] --allow CSV [--mode hop|e2e] [--as ALIAS] [--for DUR] | rm <id>>",
+                .options = &.{
+                    .{ .flag = "--from MESH[:SEL]", .desc = "Upstream mesh and optional source selector (default *)" },
+                    .{ .flag = "--to MESH[:SEL]", .desc = "Target mesh and optional target peer/group selector (default *)" },
+                    .{ .flag = "--allow CSV", .desc = "Capabilities permitted across this bridge (e.g. shell,exec,cp)" },
+                    .{ .flag = "--mode hop|e2e", .desc = "Bastion stream hop (default) or blind E2E tunnel (e2e)" },
+                    .{ .flag = "--as ALIAS", .desc = "Override advertised alias for the bridged peer" },
+                    .{ .flag = "--for DUR", .desc = "Optional auto-expiry duration (e.g. 2h, 1d)" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot m bridge add b1 --from core:core --to self:bob --allow shell,exec,cp", .note = "expose bob to core via bastion hop" },
+                    .{ .cmd = "knot m bridge add b2 --from core:core --to self:bob --allow shell,exec --mode e2e", .note = "expose bob via blind E2E tunnel" },
+                    .{ .cmd = "knot m bridge rm b1", .note = "revoke bridge and cut off active streams immediately" },
                 },
             },
             .{
@@ -246,7 +370,7 @@ pub const ALL_GROUPS = [_]GroupDoc{
                 },
                 .examples = &.{
                     .{ .cmd = "knot m acl ls", .note = "list loaded ACL rules" },
-                    .{ .cmd = "knot m acl check nova ssh", .note = "verify whether nova can use ssh" },
+                    .{ .cmd = "knot m acl check nova shell", .note = "verify whether nova can open a shell" },
                 },
             },
         },
@@ -813,7 +937,7 @@ pub fn handleCompletions(allocator: std.mem.Allocator, args: []const []const u8)
             \\complete -c knot -n "__fish_use_subcommand" -a "m" -d "Mesh peers, top, invite, join, ping, facts, acl"
             \\complete -c knot -n "__fish_use_subcommand" -a "w" -d "Wire vpn, tun, proxy"
             \\complete -c knot -n "__fish_use_subcommand" -a "p" -d "Pipe open, ls, cp, nc, share"
-            \\complete -c knot -n "__fish_use_subcommand" -a "(knot _complete peers 2>/dev/null)" -d "Direct PQ SSH peer"
+            \\complete -c knot -n "__fish_use_subcommand" -a "(knot _complete peers 2>/dev/null)" -d "Direct PQ shell peer"
             \\complete -c knot -n "__fish_seen_subcommand_from n" -a "(knot _complete subcommands n 2>/dev/null)"
             \\complete -c knot -n "__fish_seen_subcommand_from m" -a "(knot _complete subcommands m 2>/dev/null)"
             \\complete -c knot -n "__fish_seen_subcommand_from w" -a "(knot _complete subcommands w 2>/dev/null)"

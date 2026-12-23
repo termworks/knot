@@ -9,11 +9,15 @@ pub const AttestationAction = enum {
     trust,
     revoke,
     update,
+    policy_set,
+    policy_del,
 
     pub fn parse(s: []const u8) !AttestationAction {
         if (std.mem.eql(u8, s, "trust")) return .trust;
         if (std.mem.eql(u8, s, "revoke")) return .revoke;
         if (std.mem.eql(u8, s, "update")) return .update;
+        if (std.mem.eql(u8, s, "policy_set")) return .policy_set;
+        if (std.mem.eql(u8, s, "policy_del")) return .policy_del;
         return error.InvalidAction;
     }
 
@@ -22,9 +26,38 @@ pub const AttestationAction = enum {
             .trust => "trust",
             .revoke => "revoke",
             .update => "update",
+            .policy_set => "policy_set",
+            .policy_del => "policy_del",
         };
     }
+
+    pub fn isPolicy(self: AttestationAction) bool {
+        return self == .policy_set or self == .policy_del;
+    }
 };
+
+pub fn isValidPolicyId(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    for (s) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == ':' or c == '>' or c == '<';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn isValidSelector(s: []const u8) bool {
+    if (std.mem.eql(u8, s, "*")) return true;
+    if (std.mem.eql(u8, s, "role:admin") or std.mem.eql(u8, s, "role:peer") or std.mem.eql(u8, s, "role:relay")) return true;
+    if (std.mem.startsWith(u8, s, "group:")) {
+        const g = s["group:".len..];
+        return g.len > 0 and wire.isSafeLabel(g, 64);
+    }
+    if (std.mem.startsWith(u8, s, "peer:")) {
+        const d = s["peer:".len..];
+        return std.mem.startsWith(u8, d, "did:") and wire.isSafeLabel(d, 128);
+    }
+    return false;
+}
 
 pub const PeerStatus = enum {
     trusted,
@@ -39,7 +72,7 @@ pub const PeerStatus = enum {
 };
 
 pub const Attestation = struct {
-    version: u8 = 2,
+    version: u8 = 3,
     seq: u64,
     ts: i64,
     action: AttestationAction,
@@ -57,6 +90,11 @@ pub const Attestation = struct {
     subnets: std.ArrayList([]u8) = .empty,
     exit_node: bool = false,
     expires_at: i64 = 0,
+    clear_tags: bool = false,
+    policy_id: []u8,
+    policy_src: []u8,
+    policy_dst: []u8,
+    policy_both: bool = false,
     sig_b64: []u8,
     pq_sig_b64: []u8,
 
@@ -76,6 +114,9 @@ pub const Attestation = struct {
         self.endpoints.deinit(allocator);
         for (self.subnets.items) |s| allocator.free(s);
         self.subnets.deinit(allocator);
+        allocator.free(self.policy_id);
+        allocator.free(self.policy_src);
+        allocator.free(self.policy_dst);
         allocator.free(self.sig_b64);
         allocator.free(self.pq_sig_b64);
     }
@@ -96,6 +137,11 @@ pub const Attestation = struct {
             .overlay_ipv6 = try allocator.dupe(u8, self.overlay_ipv6),
             .exit_node = self.exit_node,
             .expires_at = self.expires_at,
+            .clear_tags = self.clear_tags,
+            .policy_id = try allocator.dupe(u8, self.policy_id),
+            .policy_src = try allocator.dupe(u8, self.policy_src),
+            .policy_dst = try allocator.dupe(u8, self.policy_dst),
+            .policy_both = self.policy_both,
             .sig_b64 = try allocator.dupe(u8, self.sig_b64),
             .pq_sig_b64 = try allocator.dupe(u8, self.pq_sig_b64),
         };
@@ -110,10 +156,34 @@ pub const Attestation = struct {
     pub fn signingBytes(self: *const Attestation, allocator: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        const tags_j = try std.mem.join(allocator, ",", self.tags.items);
-        defer allocator.free(tags_j);
         const allow_j = try std.mem.join(allocator, ",", self.allow.items);
         defer allocator.free(allow_j);
+
+        if (self.action.isPolicy()) {
+            const text = try std.fmt.allocPrint(
+                allocator,
+                "tw-roster/3\n{d}\n{d}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\nexp={d}",
+                .{
+                    self.seq,
+                    self.ts,
+                    self.action.asStr(),
+                    self.issuer_did,
+                    self.issuer_pq_pub_b64,
+                    self.policy_id,
+                    self.policy_src,
+                    self.policy_dst,
+                    if (self.policy_both) "1" else "0",
+                    allow_j,
+                    self.expires_at,
+                },
+            );
+            defer allocator.free(text);
+            try out.appendSlice(allocator, text);
+            return out.toOwnedSlice(allocator);
+        }
+
+        const tags_j = try std.mem.join(allocator, ",", self.tags.items);
+        defer allocator.free(tags_j);
         const ep_j = try std.mem.join(allocator, ",", self.endpoints.items);
         defer allocator.free(ep_j);
         const sub_j = try std.mem.join(allocator, ",", self.subnets.items);
@@ -121,7 +191,7 @@ pub const Attestation = struct {
 
         const text = try std.fmt.allocPrint(
             allocator,
-            "tw-roster/2\n{d}\n{d}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}",
+            "tw-roster/3\n{d}\n{d}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}",
             .{
                 self.seq,
                 self.ts,
@@ -147,11 +217,22 @@ pub const Attestation = struct {
             var ebuf: [32]u8 = undefined;
             try out.appendSlice(allocator, try std.fmt.bufPrint(&ebuf, "\nexp={d}", .{self.expires_at}));
         }
+        if (self.clear_tags) {
+            try out.appendSlice(allocator, "\nct=1");
+        }
         return out.toOwnedSlice(allocator);
     }
 
     pub fn verify(self: *const Attestation, allocator: std.mem.Allocator) bool {
-        if (self.version != 2) return false;
+        if (self.version != 3) return false;
+        if (self.action.isPolicy()) {
+            if (!isValidPolicyId(self.policy_id)) return false;
+            if (self.action == .policy_set) {
+                if (!isValidSelector(self.policy_src) or !isValidSelector(self.policy_dst)) return false;
+                if (self.allow.items.len == 0) return false;
+                for (self.allow.items) |cap| if (!config_mod.isValidCapability(cap)) return false;
+            }
+        }
         const msg = self.signingBytes(allocator) catch return false;
         defer allocator.free(msg);
 
@@ -174,7 +255,7 @@ pub const Attestation = struct {
     }
 
     pub fn appendJson(self: *const Attestation, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        try out.appendSlice(allocator, "{\"v\":2,\"seq\":");
+        try out.appendSlice(allocator, "{\"v\":3,\"seq\":");
         var nbuf: [32]u8 = undefined;
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.seq}));
         try out.appendSlice(allocator, ",\"ts\":");
@@ -185,28 +266,44 @@ pub const Attestation = struct {
         try wire.jsonEscapeAppend(allocator, out, self.issuer_did);
         try out.appendSlice(allocator, ",\"issuer_pq_pub\":");
         try wire.jsonEscapeAppend(allocator, out, self.issuer_pq_pub_b64);
-        try out.appendSlice(allocator, ",\"subject\":");
-        try wire.jsonEscapeAppend(allocator, out, self.subject_did);
-        try out.appendSlice(allocator, ",\"subject_pq_pub\":");
-        try wire.jsonEscapeAppend(allocator, out, self.subject_pq_pub_b64);
-        try out.appendSlice(allocator, ",\"name\":");
-        try wire.jsonEscapeAppend(allocator, out, self.subject_name);
-        try out.appendSlice(allocator, ",\"role\":");
-        try wire.jsonEscapeAppend(allocator, out, self.role.asStr());
-        try out.appendSlice(allocator, ",\"tags\":");
-        try appendJsonStringList(allocator, out, self.tags.items);
-        try out.appendSlice(allocator, ",\"allow\":");
-        try appendJsonStringList(allocator, out, self.allow.items);
-        try out.appendSlice(allocator, ",\"overlay_ipv4\":");
-        try wire.jsonEscapeAppend(allocator, out, self.overlay_ipv4);
-        try out.appendSlice(allocator, ",\"overlay_ipv6\":");
-        try wire.jsonEscapeAppend(allocator, out, self.overlay_ipv6);
-        try out.appendSlice(allocator, ",\"endpoints\":");
-        try appendJsonStringList(allocator, out, self.endpoints.items);
-        try out.appendSlice(allocator, ",\"subnets\":");
-        try appendJsonStringList(allocator, out, self.subnets.items);
-        try out.appendSlice(allocator, ",\"exit_node\":");
-        try out.appendSlice(allocator, if (self.exit_node) "true" else "false");
+        if (self.action.isPolicy()) {
+            try out.appendSlice(allocator, ",\"policy_id\":");
+            try wire.jsonEscapeAppend(allocator, out, self.policy_id);
+            try out.appendSlice(allocator, ",\"policy_src\":");
+            try wire.jsonEscapeAppend(allocator, out, self.policy_src);
+            try out.appendSlice(allocator, ",\"policy_dst\":");
+            try wire.jsonEscapeAppend(allocator, out, self.policy_dst);
+            try out.appendSlice(allocator, ",\"policy_both\":");
+            try out.appendSlice(allocator, if (self.policy_both) "true" else "false");
+            try out.appendSlice(allocator, ",\"allow\":");
+            try appendJsonStringList(allocator, out, self.allow.items);
+        } else {
+            try out.appendSlice(allocator, ",\"subject\":");
+            try wire.jsonEscapeAppend(allocator, out, self.subject_did);
+            try out.appendSlice(allocator, ",\"subject_pq_pub\":");
+            try wire.jsonEscapeAppend(allocator, out, self.subject_pq_pub_b64);
+            try out.appendSlice(allocator, ",\"name\":");
+            try wire.jsonEscapeAppend(allocator, out, self.subject_name);
+            try out.appendSlice(allocator, ",\"role\":");
+            try wire.jsonEscapeAppend(allocator, out, self.role.asStr());
+            try out.appendSlice(allocator, ",\"tags\":");
+            try appendJsonStringList(allocator, out, self.tags.items);
+            try out.appendSlice(allocator, ",\"allow\":");
+            try appendJsonStringList(allocator, out, self.allow.items);
+            try out.appendSlice(allocator, ",\"overlay_ipv4\":");
+            try wire.jsonEscapeAppend(allocator, out, self.overlay_ipv4);
+            try out.appendSlice(allocator, ",\"overlay_ipv6\":");
+            try wire.jsonEscapeAppend(allocator, out, self.overlay_ipv6);
+            try out.appendSlice(allocator, ",\"endpoints\":");
+            try appendJsonStringList(allocator, out, self.endpoints.items);
+            try out.appendSlice(allocator, ",\"subnets\":");
+            try appendJsonStringList(allocator, out, self.subnets.items);
+            try out.appendSlice(allocator, ",\"exit_node\":");
+            try out.appendSlice(allocator, if (self.exit_node) "true" else "false");
+            if (self.clear_tags) {
+                try out.appendSlice(allocator, ",\"clear_tags\":true");
+            }
+        }
         if (self.expires_at > 0) {
             try out.appendSlice(allocator, ",\"expires_at\":");
             try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.expires_at}));
@@ -222,36 +319,76 @@ pub const Attestation = struct {
         if (val != .object) return error.InvalidAttestation;
         const obj = val.object;
         const v_val = obj.get("v") orelse return error.InvalidAttestation;
-        if (v_val != .integer or v_val.integer != 2) return error.InvalidAttestation;
+        if (v_val != .integer or v_val.integer != 3) return error.InvalidAttestation;
         const seq_v = obj.get("seq") orelse return error.InvalidAttestation;
         const ts_v = obj.get("ts") orelse return error.InvalidAttestation;
         const action_s = getJsonStr(obj, "action") orelse return error.InvalidAttestation;
+        const action = try AttestationAction.parse(action_s);
         const issuer_s = getJsonStr(obj, "issuer") orelse return error.InvalidAttestation;
         const issuer_pq_s = getJsonStr(obj, "issuer_pq_pub") orelse return error.InvalidAttestation;
+        const sig_s = getJsonStr(obj, "sig") orelse return error.InvalidAttestation;
+        const pq_sig_s = getJsonStr(obj, "pq_sig") orelse return error.InvalidAttestation;
+        if (!wire.isSafeLabel(issuer_s, 128)) return error.InvalidAttestation;
+        if (issuer_pq_s.len > 4096 or sig_s.len > 256 or pq_sig_s.len > 8192) return error.InvalidAttestation;
+        const expires_at: i64 = blk: {
+            if (obj.get("expires_at")) |ev| if (ev == .integer and ev.integer > 0) break :blk ev.integer;
+            break :blk 0;
+        };
+        const seq: u64 = if (seq_v == .integer and seq_v.integer >= 0 and @as(u64, @intCast(seq_v.integer)) <= Roster.MAX_SEQ) @intCast(seq_v.integer) else return error.InvalidAttestation;
+        const ts: i64 = if (ts_v == .integer) ts_v.integer else return error.InvalidAttestation;
+
+        if (action.isPolicy()) {
+            const pid_s = getJsonStr(obj, "policy_id") orelse return error.InvalidAttestation;
+            const psrc_s = getJsonStr(obj, "policy_src") orelse "";
+            const pdst_s = getJsonStr(obj, "policy_dst") orelse "";
+            const pboth = if (obj.get("policy_both")) |b| (b == .bool and b.bool) else false;
+            if (!isValidPolicyId(pid_s)) return error.InvalidAttestation;
+            if (action == .policy_set and (!isValidSelector(psrc_s) or !isValidSelector(pdst_s))) return error.InvalidAttestation;
+            var att = Attestation{
+                .version = 3,
+                .seq = seq,
+                .ts = ts,
+                .action = action,
+                .issuer_did = try allocator.dupe(u8, issuer_s),
+                .issuer_pq_pub_b64 = try allocator.dupe(u8, issuer_pq_s),
+                .subject_did = try allocator.dupe(u8, pid_s),
+                .subject_pq_pub_b64 = try allocator.dupe(u8, ""),
+                .subject_name = try allocator.dupe(u8, ""),
+                .role = .peer,
+                .overlay_ipv4 = try allocator.dupe(u8, ""),
+                .overlay_ipv6 = try allocator.dupe(u8, ""),
+                .expires_at = expires_at,
+                .policy_id = try allocator.dupe(u8, pid_s),
+                .policy_src = try allocator.dupe(u8, psrc_s),
+                .policy_dst = try allocator.dupe(u8, pdst_s),
+                .policy_both = pboth,
+                .sig_b64 = try allocator.dupe(u8, sig_s),
+                .pq_sig_b64 = try allocator.dupe(u8, pq_sig_s),
+            };
+            errdefer att.deinit(allocator);
+            try parseJsonStringList(allocator, obj.get("allow"), &att.allow);
+            return att;
+        }
+
         const subject_s = getJsonStr(obj, "subject") orelse return error.InvalidAttestation;
         const subject_pq_s = getJsonStr(obj, "subject_pq_pub") orelse "";
         const name_s = getJsonStr(obj, "name") orelse "";
         const role_s = getJsonStr(obj, "role") orelse "peer";
         const ip4_s = getJsonStr(obj, "overlay_ipv4") orelse "";
         const ip6_s = getJsonStr(obj, "overlay_ipv6") orelse "";
-        const sig_s = getJsonStr(obj, "sig") orelse return error.InvalidAttestation;
-        const pq_sig_s = getJsonStr(obj, "pq_sig") orelse return error.InvalidAttestation;
-        if (!wire.isSafeLabel(issuer_s, 128) or !wire.isSafeLabel(subject_s, 128)) return error.InvalidAttestation;
+        if (!wire.isSafeLabel(subject_s, 128)) return error.InvalidAttestation;
         if (name_s.len > 0 and !wire.isSafeLabel(name_s, 64)) return error.InvalidAttestation;
         if (ip4_s.len > 0 and !wire.isSafeLabel(ip4_s, 64)) return error.InvalidAttestation;
         if (ip6_s.len > 0 and !wire.isSafeLabel(ip6_s, 64)) return error.InvalidAttestation;
-        if (issuer_pq_s.len > 4096 or subject_pq_s.len > 4096 or sig_s.len > 256 or pq_sig_s.len > 8192) return error.InvalidAttestation;
+        if (subject_pq_s.len > 4096) return error.InvalidAttestation;
         const exit_node = if (obj.get("exit_node")) |b| (b == .bool and b.bool) else false;
-        const expires_at: i64 = blk: {
-            if (obj.get("expires_at")) |ev| if (ev == .integer and ev.integer > 0) break :blk ev.integer;
-            break :blk 0;
-        };
+        const clear_tags = if (obj.get("clear_tags")) |b| (b == .bool and b.bool) else false;
 
         var att = Attestation{
-            .version = 2,
-            .seq = if (seq_v == .integer and seq_v.integer >= 0 and @as(u64, @intCast(seq_v.integer)) <= Roster.MAX_SEQ) @intCast(seq_v.integer) else return error.InvalidAttestation,
-            .ts = if (ts_v == .integer) ts_v.integer else return error.InvalidAttestation,
-            .action = try AttestationAction.parse(action_s),
+            .version = 3,
+            .seq = seq,
+            .ts = ts,
+            .action = action,
             .issuer_did = try allocator.dupe(u8, issuer_s),
             .issuer_pq_pub_b64 = try allocator.dupe(u8, issuer_pq_s),
             .subject_did = try allocator.dupe(u8, subject_s),
@@ -262,6 +399,10 @@ pub const Attestation = struct {
             .overlay_ipv6 = try allocator.dupe(u8, ip6_s),
             .exit_node = exit_node,
             .expires_at = expires_at,
+            .clear_tags = clear_tags,
+            .policy_id = try allocator.dupe(u8, ""),
+            .policy_src = try allocator.dupe(u8, ""),
+            .policy_dst = try allocator.dupe(u8, ""),
             .sig_b64 = try allocator.dupe(u8, sig_s),
             .pq_sig_b64 = try allocator.dupe(u8, pq_sig_s),
         };
@@ -273,6 +414,67 @@ pub const Attestation = struct {
         return att;
     }
 };
+
+pub const PolicyEntry = struct {
+    id: []u8,
+    src: []u8,
+    dst: []u8,
+    both: bool = false,
+    allow: std.ArrayList([]u8) = .empty,
+    expires_at: i64 = 0,
+    deleted: bool = false,
+    ts: i64 = 0,
+    seq: u64 = 0,
+    issuer_did: []u8,
+
+    pub fn isExpired(self: *const PolicyEntry, now_sec: i64) bool {
+        return self.expires_at > 0 and now_sec >= self.expires_at;
+    }
+
+    pub fn isActive(self: *const PolicyEntry, now_sec: i64) bool {
+        return !self.deleted and !self.isExpired(now_sec);
+    }
+
+    pub fn deinit(self: *PolicyEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.src);
+        allocator.free(self.dst);
+        for (self.allow.items) |s| allocator.free(s);
+        self.allow.deinit(allocator);
+        allocator.free(self.issuer_did);
+    }
+};
+
+pub const AccessDecision = struct {
+    allowed: bool,
+    reason: []const u8,
+};
+
+const NodeView = struct {
+    did: []const u8,
+    role: config_mod.NodeRole,
+    tags: []const []u8,
+    allow: []const []u8,
+    active: bool,
+};
+
+fn selectorMatches(sel: []const u8, node: NodeView) bool {
+    if (std.mem.eql(u8, sel, "*")) return true;
+    if (std.mem.eql(u8, sel, "role:admin")) return node.role == .admin;
+    if (std.mem.eql(u8, sel, "role:peer")) return node.role == .peer;
+    if (std.mem.eql(u8, sel, "role:relay")) return node.role == .relay;
+    if (std.mem.startsWith(u8, sel, "group:")) {
+        const g = sel["group:".len..];
+        for (node.tags) |t| {
+            if (std.mem.eql(u8, t, g)) return true;
+        }
+        return false;
+    }
+    if (std.mem.startsWith(u8, sel, "peer:")) {
+        return std.mem.eql(u8, sel["peer:".len..], node.did);
+    }
+    return false;
+}
 
 pub const PeerEntry = struct {
     did: []u8,
@@ -366,6 +568,7 @@ pub const Roster = struct {
     next_seq: u64 = 1,
     attestations: std.ArrayList(Attestation) = .empty,
     peers: std.ArrayList(PeerEntry) = .empty,
+    policies: std.ArrayList(PolicyEntry) = .empty,
     trust_store: libself.TrustStore,
 
     pub fn init(allocator: std.mem.Allocator, self_did: []const u8) !Roster {
@@ -388,10 +591,13 @@ pub const Roster = struct {
         self.attestations.deinit(self.allocator);
         for (self.peers.items) |*p| p.deinit(self.allocator);
         self.peers.deinit(self.allocator);
+        for (self.policies.items) |*pol| pol.deinit(self.allocator);
+        self.policies.deinit(self.allocator);
         self.trust_store.deinit();
     }
 
     pub const MAX_ATTESTATIONS: usize = 4096;
+    pub const MAX_POLICIES: usize = 512;
     pub const MAX_LIST_ITEMS: usize = 64;
     pub const MAX_SEQ: u64 = (@as(u64, 1) << 52);
 
@@ -400,7 +606,7 @@ pub const Roster = struct {
         errdefer r.deinit();
         if (!compat.fileExists(path)) return r;
 
-        const raw = try compat.readFileAlloc(allocator, path, 8 * 1024 * 1024);
+        const raw = try compat.readRegularFileNoFollow(allocator, path, 8 * 1024 * 1024);
         defer allocator.free(raw);
         if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return r;
 
@@ -439,7 +645,7 @@ pub const Roster = struct {
     pub fn toJson(self: *const Roster, allocator: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.appendSlice(allocator, "{\"proto\":\"tw-roster/2\",\"attestations\":[");
+        try out.appendSlice(allocator, "{\"proto\":\"tw-roster/3\",\"attestations\":[");
         for (self.attestations.items, 0..) |att, i| {
             if (i > 0) try out.append(allocator, ',');
             try att.appendJson(allocator, &out);
@@ -462,7 +668,93 @@ pub const Roster = struct {
         subnets: []const []const u8 = &.{},
         exit_node: bool = false,
         expires_at: i64 = 0,
+        clear_tags: bool = false,
     };
+
+    pub const PolicyParams = struct {
+        id: []const u8,
+        src: []const u8,
+        dst: []const u8,
+        both: bool = false,
+        allow: []const []const u8,
+        expires_at: i64 = 0,
+    };
+
+    pub fn issuePolicySet(self: *Roster, id: *const identity_mod.NodeIdentity, params: PolicyParams) !Attestation {
+        if (self.next_seq > MAX_SEQ) return error.InvalidAttestation;
+        if (!isValidPolicyId(params.id)) return error.InvalidPolicyId;
+        if (!isValidSelector(params.src) or !isValidSelector(params.dst)) return error.InvalidSelector;
+        if (params.allow.len == 0 or params.allow.len > MAX_LIST_ITEMS) return error.InvalidCapability;
+        for (params.allow) |cap| if (!config_mod.isValidCapability(cap)) return error.InvalidCapability;
+
+        const seq = self.next_seq;
+        self.next_seq += 1;
+
+        var att = Attestation{
+            .version = 3,
+            .seq = seq,
+            .ts = compat.nowSec(),
+            .action = .policy_set,
+            .issuer_did = try self.allocator.dupe(u8, id.did),
+            .issuer_pq_pub_b64 = try self.allocator.dupe(u8, id.pq_pub_b64),
+            .subject_did = try self.allocator.dupe(u8, params.id),
+            .subject_pq_pub_b64 = try self.allocator.dupe(u8, ""),
+            .subject_name = try self.allocator.dupe(u8, ""),
+            .role = .peer,
+            .overlay_ipv4 = try self.allocator.dupe(u8, ""),
+            .overlay_ipv6 = try self.allocator.dupe(u8, ""),
+            .expires_at = params.expires_at,
+            .policy_id = try self.allocator.dupe(u8, params.id),
+            .policy_src = try self.allocator.dupe(u8, params.src),
+            .policy_dst = try self.allocator.dupe(u8, params.dst),
+            .policy_both = params.both,
+            .sig_b64 = try self.allocator.dupe(u8, ""),
+            .pq_sig_b64 = try self.allocator.dupe(u8, ""),
+        };
+        errdefer att.deinit(self.allocator);
+        for (params.allow) |s| try att.allow.append(self.allocator, try self.allocator.dupe(u8, s));
+
+        try signAndFinalize(self.allocator, id, &att);
+        const copy = try att.clone(self.allocator);
+        try self.attestations.append(self.allocator, att);
+        try self.rebuildState();
+        return copy;
+    }
+
+    pub fn issuePolicyDel(self: *Roster, id: *const identity_mod.NodeIdentity, policy_id: []const u8) !Attestation {
+        if (self.next_seq > MAX_SEQ) return error.InvalidAttestation;
+        if (!isValidPolicyId(policy_id)) return error.InvalidPolicyId;
+
+        const seq = self.next_seq;
+        self.next_seq += 1;
+
+        var att = Attestation{
+            .version = 3,
+            .seq = seq,
+            .ts = compat.nowSec(),
+            .action = .policy_del,
+            .issuer_did = try self.allocator.dupe(u8, id.did),
+            .issuer_pq_pub_b64 = try self.allocator.dupe(u8, id.pq_pub_b64),
+            .subject_did = try self.allocator.dupe(u8, policy_id),
+            .subject_pq_pub_b64 = try self.allocator.dupe(u8, ""),
+            .subject_name = try self.allocator.dupe(u8, ""),
+            .role = .peer,
+            .overlay_ipv4 = try self.allocator.dupe(u8, ""),
+            .overlay_ipv6 = try self.allocator.dupe(u8, ""),
+            .policy_id = try self.allocator.dupe(u8, policy_id),
+            .policy_src = try self.allocator.dupe(u8, ""),
+            .policy_dst = try self.allocator.dupe(u8, ""),
+            .sig_b64 = try self.allocator.dupe(u8, ""),
+            .pq_sig_b64 = try self.allocator.dupe(u8, ""),
+        };
+        errdefer att.deinit(self.allocator);
+
+        try signAndFinalize(self.allocator, id, &att);
+        const copy = try att.clone(self.allocator);
+        try self.attestations.append(self.allocator, att);
+        try self.rebuildState();
+        return copy;
+    }
 
     pub fn issue(self: *Roster, id: *const identity_mod.NodeIdentity, params: IssueParams) !Attestation {
         if (self.next_seq > MAX_SEQ) return error.InvalidAttestation;
@@ -517,7 +809,7 @@ pub const Roster = struct {
         };
 
         var att = Attestation{
-            .version = 2,
+            .version = 3,
             .seq = seq,
             .ts = compat.nowSec(),
             .action = params.action,
@@ -531,6 +823,10 @@ pub const Roster = struct {
             .overlay_ipv6 = try self.allocator.dupe(u8, resolved_ip6),
             .exit_node = params.exit_node,
             .expires_at = params.expires_at,
+            .clear_tags = params.clear_tags,
+            .policy_id = try self.allocator.dupe(u8, ""),
+            .policy_src = try self.allocator.dupe(u8, ""),
+            .policy_dst = try self.allocator.dupe(u8, ""),
             .sig_b64 = try self.allocator.dupe(u8, ""),
             .pq_sig_b64 = try self.allocator.dupe(u8, ""),
         };
@@ -541,25 +837,29 @@ pub const Roster = struct {
         for (params.endpoints) |s| try att.endpoints.append(self.allocator, try self.allocator.dupe(u8, s));
         for (params.subnets) |s| try att.subnets.append(self.allocator, try self.allocator.dupe(u8, s));
 
-        const msg = try att.signingBytes(self.allocator);
-        defer self.allocator.free(msg);
-        const hsig = try id.signHybrid(msg);
-
-        var b64_buf: [128]u8 = undefined;
-        const b64 = std.base64.standard.Encoder.encode(&b64_buf, &hsig.ed25519);
-        self.allocator.free(att.sig_b64);
-        att.sig_b64 = try self.allocator.dupe(u8, b64);
-
-        const pq_sz = std.base64.standard.Encoder.calcSize(identity_mod.PQ_SIG_LEN);
-        const pq_b64 = try self.allocator.alloc(u8, pq_sz);
-        _ = std.base64.standard.Encoder.encode(pq_b64, &hsig.mldsa65);
-        self.allocator.free(att.pq_sig_b64);
-        att.pq_sig_b64 = pq_b64;
+        try signAndFinalize(self.allocator, id, &att);
 
         const copy = try att.clone(self.allocator);
         try self.attestations.append(self.allocator, att);
         try self.rebuildState();
         return copy;
+    }
+
+    fn signAndFinalize(allocator: std.mem.Allocator, id: *const identity_mod.NodeIdentity, att: *Attestation) !void {
+        const msg = try att.signingBytes(allocator);
+        defer allocator.free(msg);
+        const hsig = try id.signHybrid(msg);
+
+        var b64_buf: [128]u8 = undefined;
+        const b64 = std.base64.standard.Encoder.encode(&b64_buf, &hsig.ed25519);
+        allocator.free(att.sig_b64);
+        att.sig_b64 = try allocator.dupe(u8, b64);
+
+        const pq_sz = std.base64.standard.Encoder.calcSize(identity_mod.PQ_SIG_LEN);
+        const pq_b64 = try allocator.alloc(u8, pq_sz);
+        _ = std.base64.standard.Encoder.encode(pq_b64, &hsig.mldsa65);
+        allocator.free(att.pq_sig_b64);
+        att.pq_sig_b64 = pq_b64;
     }
 
     fn evictForRevoke(self: *Roster) void {
@@ -717,11 +1017,30 @@ pub const Roster = struct {
         defer self.allocator.free(verify_cache);
         @memset(verify_cache, 0);
 
+        // When joining an inviter who was itself enrolled by a mesh founder (e.g. gate -> tron -> lama),
+        // allow bootstrapping from the founder's root attestations once the authenticated inviter appears in the chain.
+        var effective_bootstrap_did = bootstrap_issuer_did;
+        if (trust_issuer_bootstrap and self.attestations.items.len == 0 and parsed_atts.items.len > 0) {
+            if (bootstrap_issuer_did) |inv_did| {
+                const founder_did = parsed_atts.items[0].issuer_did;
+                if (!std.mem.eql(u8, founder_did, inv_did)) {
+                    var inviter_in_chain = false;
+                    for (parsed_atts.items) |*att| {
+                        if (std.mem.eql(u8, att.issuer_did, inv_did) and att.verify(self.allocator)) {
+                            inviter_in_chain = true;
+                            break;
+                        }
+                    }
+                    if (inviter_in_chain) effective_bootstrap_did = founder_did;
+                }
+            }
+        }
+
         // Apply revocations before trust/update delegations on every pass, verifying each sig at most once.
         for (0..3) |_| {
             for (parsed_atts.items, 0..) |*att, idx| {
                 if (att.action != .revoke) continue;
-                const outcome = try self.mergeAttestationScopedWithCache(att, trust_issuer_bootstrap, bootstrap_issuer_did, &verify_cache[idx]);
+                const outcome = try self.mergeAttestationScopedWithCache(att, trust_issuer_bootstrap, effective_bootstrap_did, &verify_cache[idx]);
                 if (outcome == .revoked) {
                     added += 1;
                     try revoked_dids.append(self.allocator, try self.allocator.dupe(u8, att.subject_did));
@@ -729,7 +1048,7 @@ pub const Roster = struct {
             }
             for (parsed_atts.items, 0..) |*att, idx| {
                 if (att.action == .revoke) continue;
-                const outcome = try self.mergeAttestationScopedWithCache(att, trust_issuer_bootstrap, bootstrap_issuer_did, &verify_cache[idx]);
+                const outcome = try self.mergeAttestationScopedWithCache(att, trust_issuer_bootstrap, effective_bootstrap_did, &verify_cache[idx]);
                 if (outcome == .added) added += 1;
             }
         }
@@ -744,6 +1063,21 @@ pub const Roster = struct {
         action: AttestationAction,
         target_role: config_mod.NodeRole,
     ) bool {
+        if (action.isPolicy()) {
+            if (std.mem.eql(u8, issuer_did, self.self_did)) {
+                if (self.self_pq_pub_b64) |spq| {
+                    if (!std.mem.eql(u8, spq, issuer_pq_pub_b64)) return false;
+                }
+                if (self.findPeerByDid(self.self_did)) |me| {
+                    return me.role == .admin and me.isActive(compat.nowSec());
+                }
+                return true;
+            }
+            const p = self.findPeerByDid(issuer_did) orelse return false;
+            if (!p.isActive(compat.nowSec())) return false;
+            if (p.pq_pub_b64.len == 0 or !std.mem.eql(u8, p.pq_pub_b64, issuer_pq_pub_b64)) return false;
+            return p.role == .admin;
+        }
         if (std.mem.eql(u8, issuer_did, self.self_did)) {
             if (self.self_pq_pub_b64) |spq| {
                 return std.mem.eql(u8, spq, issuer_pq_pub_b64);
@@ -758,13 +1092,23 @@ pub const Roster = struct {
             return true;
         }
         if (p.role == .admin) return true;
-        // A relay that bootstrapped this mesh (first issuer) may enroll/revoke non-admin peers, never admins.
+        // A relay that bootstrapped this mesh (first issuer) may enroll the very first admin (when none exists)
+        // and enroll/revoke non-admin peers, but can never enroll a second admin or touch an existing admin.
         if (p.role == .relay and self.attestations.items.len > 0 and std.mem.eql(u8, self.attestations.items[0].issuer_did, issuer_did)) {
-            if (target_role == .admin) return false;
+            if (target_role == .admin) {
+                if (action != .trust or self.hasAnyAdmin()) return false;
+            }
             if (self.findPeerByDid(subject_did)) |subj| {
                 if (subj.role == .admin) return false;
             }
             return true;
+        }
+        return false;
+    }
+
+    fn hasAnyAdmin(self: *const Roster) bool {
+        for (self.peers.items) |p| {
+            if (p.role == .admin and p.status != .revoked) return true;
         }
         return false;
     }
@@ -836,9 +1180,109 @@ pub const Roster = struct {
         return best;
     }
 
+    pub fn findPolicy(self: *const Roster, id: []const u8) ?*const PolicyEntry {
+        for (self.policies.items) |*pol| {
+            if (std.mem.eql(u8, pol.id, id)) return pol;
+        }
+        return null;
+    }
+
+    fn resolveNodeView(self: *const Roster, cfg: *const config_mod.Config, did: []const u8) ?NodeView {
+        if (self.findPeerByDid(did)) |p| {
+            return .{
+                .did = p.did,
+                .role = p.role,
+                .tags = p.tags.items,
+                .allow = p.allow.items,
+                .active = p.isActive(compat.nowSec()),
+            };
+        }
+        if (std.mem.eql(u8, did, self.self_did)) {
+            return .{
+                .did = self.self_did,
+                .role = cfg.node_role,
+                .tags = cfg.tags.items,
+                .allow = &.{},
+                .active = true,
+            };
+        }
+        return null;
+    }
+
+    /// Evaluate directional access from `src_did` to `dst_did` for `capability`.
+    pub fn evaluateAccess(
+        self: *const Roster,
+        cfg: *const config_mod.Config,
+        src_did: []const u8,
+        dst_did: []const u8,
+        capability: []const u8,
+    ) AccessDecision {
+        const src = self.resolveNodeView(cfg, src_did) orelse return .{ .allowed = false, .reason = "unknown-src" };
+        const dst = self.resolveNodeView(cfg, dst_did) orelse return .{ .allowed = false, .reason = "unknown-dst" };
+        if (!src.active) return .{ .allowed = false, .reason = "inactive-peer" };
+        if (dst.role == .relay and !std.mem.startsWith(u8, capability, "expose:")) {
+            return .{ .allowed = false, .reason = "relay-deny" };
+        }
+        if (src.allow.len > 0) {
+            var granted = false;
+            for (src.allow) |pat| {
+                if (config_mod.capMatches(pat, capability)) {
+                    granted = true;
+                    break;
+                }
+            }
+            if (!granted) return .{ .allowed = false, .reason = "peer-allow-deny" };
+        }
+
+        const now_sec = compat.nowSec();
+        var matched_policy: ?[]const u8 = null;
+        if (self.policies.items.len == 0) {
+            if (src.role == .admin) {
+                matched_policy = "admin-all (default)";
+            } else {
+                return .{ .allowed = false, .reason = "default-deny" };
+            }
+        } else {
+            for (self.policies.items) |*pol| {
+                if (!pol.isActive(now_sec)) continue;
+                const fwd = selectorMatches(pol.src, src) and selectorMatches(pol.dst, dst);
+                const rev = pol.both and selectorMatches(pol.dst, src) and selectorMatches(pol.src, dst);
+                if (!fwd and !rev) continue;
+                for (pol.allow.items) |pat| {
+                    if (config_mod.capMatches(pat, capability)) {
+                        matched_policy = pol.id;
+                        break;
+                    }
+                }
+                if (matched_policy != null) break;
+            }
+            if (matched_policy == null) return .{ .allowed = false, .reason = "no-matching-policy" };
+        }
+
+        // Local `knot.acl` on this host acts as a tighten-only cap for inbound non-admin traffic.
+        if (std.mem.eql(u8, dst_did, self.self_did) and cfg.acls.items.len > 0) {
+            if (!cfg.allowsCapability(src.did, src.role, src.tags, capability)) {
+                return .{ .allowed = false, .reason = "local-acl-deny" };
+            }
+        }
+        return .{ .allowed = true, .reason = matched_policy.? };
+    }
+
+    pub fn allowsInbound(self: *const Roster, cfg: *const config_mod.Config, src_did: []const u8, capability: []const u8) bool {
+        return self.evaluateAccess(cfg, src_did, self.self_did, capability).allowed;
+    }
+
+    fn isNewerPolicy(att: *const Attestation, existing: *const PolicyEntry) bool {
+        if (att.ts != existing.ts) return att.ts > existing.ts;
+        if (att.seq != existing.seq) return att.seq > existing.seq;
+        return std.mem.order(u8, att.issuer_did, existing.issuer_did) == .gt;
+    }
+
     fn rebuildState(self: *Roster) !void {
         for (self.peers.items) |*p| p.deinit(self.allocator);
         self.peers.clearRetainingCapacity();
+        for (self.policies.items) |*pol| pol.deinit(self.allocator);
+        self.policies.clearRetainingCapacity();
 
         // Reset TrustStore to stay in lockstep with signed roster state.
         self.trust_store.deinit();
@@ -854,9 +1298,17 @@ pub const Roster = struct {
                 !self.isRevokedDid(att.issuer_did);
             const bootstrap_relay_ok = blk: {
                 if (!is_bootstrap) break :blk false;
+                if (att.action.isPolicy()) {
+                    if (self.findPeerByDid(att.issuer_did)) |bp| {
+                        if (bp.role != .admin) break :blk false;
+                    }
+                    break :blk true;
+                }
                 if (self.findPeerByDid(att.issuer_did)) |bp| {
                     if (bp.role == .relay) {
-                        if (att.role == .admin) break :blk false;
+                        if (att.role == .admin) {
+                            if (att.action != .trust or self.hasAnyAdmin()) break :blk false;
+                        }
                         if (self.findPeerByDid(att.subject_did)) |subj| {
                             if (subj.role == .admin) break :blk false;
                         }
@@ -866,6 +1318,53 @@ pub const Roster = struct {
             };
             const allowed = bootstrap_relay_ok or self.isAuthorizedIssuer(att.issuer_did, att.issuer_pq_pub_b64, att.subject_did, att.action, att.role);
             if (!allowed) continue;
+
+            if (att.action.isPolicy()) {
+                if (att.seq >= self.next_seq and att.seq < MAX_SEQ) self.next_seq = att.seq + 1;
+                var pol_ptr: ?*PolicyEntry = null;
+                for (self.policies.items) |*pol| {
+                    if (std.mem.eql(u8, pol.id, att.policy_id)) {
+                        pol_ptr = pol;
+                        break;
+                    }
+                }
+                if (pol_ptr == null) {
+                    if (self.policies.items.len >= MAX_POLICIES) continue;
+                    var entry = PolicyEntry{
+                        .id = try self.allocator.dupe(u8, att.policy_id),
+                        .src = try self.allocator.dupe(u8, att.policy_src),
+                        .dst = try self.allocator.dupe(u8, att.policy_dst),
+                        .both = att.policy_both,
+                        .expires_at = att.expires_at,
+                        .deleted = (att.action == .policy_del),
+                        .ts = att.ts,
+                        .seq = att.seq,
+                        .issuer_did = try self.allocator.dupe(u8, att.issuer_did),
+                    };
+                    errdefer entry.deinit(self.allocator);
+                    try copyStringList(self.allocator, &entry.allow, att.allow.items);
+                    try self.policies.append(self.allocator, entry);
+                } else {
+                    const pol = pol_ptr.?;
+                    if (isNewerPolicy(&att, pol)) {
+                        pol.ts = att.ts;
+                        pol.seq = att.seq;
+                        self.allocator.free(pol.issuer_did);
+                        pol.issuer_did = try self.allocator.dupe(u8, att.issuer_did);
+                        pol.deleted = (att.action == .policy_del);
+                        if (att.action == .policy_set) {
+                            self.allocator.free(pol.src);
+                            pol.src = try self.allocator.dupe(u8, att.policy_src);
+                            self.allocator.free(pol.dst);
+                            pol.dst = try self.allocator.dupe(u8, att.policy_dst);
+                            pol.both = att.policy_both;
+                            pol.expires_at = att.expires_at;
+                            try replaceStringList(self.allocator, &pol.allow, att.allow.items);
+                        }
+                    }
+                }
+                continue;
+            }
 
             const is_self_update = att.action == .update and std.mem.eql(u8, att.issuer_did, att.subject_did);
             const issuer_is_admin = std.mem.eql(u8, att.issuer_did, self.self_did) or is_bootstrap or blk: {
@@ -947,7 +1446,11 @@ pub const Roster = struct {
                 }
                 p.exit_node = att.exit_node;
                 p.expires_at = att.expires_at;
-                if (att.tags.items.len > 0) try replaceStringList(self.allocator, &p.tags, att.tags.items);
+                if (att.clear_tags) {
+                    try replaceStringList(self.allocator, &p.tags, att.tags.items);
+                } else if (att.tags.items.len > 0) {
+                    try replaceStringList(self.allocator, &p.tags, att.tags.items);
+                }
                 if (att.allow.items.len > 0) try replaceStringList(self.allocator, &p.allow, att.allow.items);
                 if (att.endpoints.items.len > 0) try replaceStringList(self.allocator, &p.endpoints, att.endpoints.items);
                 if (att.subnets.items.len > 0) try replaceStringList(self.allocator, &p.subnets, att.subnets.items);
@@ -1053,7 +1556,7 @@ test "roster sign, gossip merge, and revocation-always-wins" {
         .subject_name = "laptop",
         .role = .peer,
         .tags = &.{"dev"},
-        .allow = &.{ "ssh", "pipe:hexe" },
+        .allow = &.{ "shell", "pipe:hexe" },
         .endpoints = &.{"127.0.0.1:7444"},
     });
     defer att1.deinit(allocator);
@@ -1108,7 +1611,7 @@ test "roster signed peer lease expiration enforces trust and rejects tampering" 
         .action = .trust,
         .subject_did = guest.did,
         .subject_name = "guest",
-        .allow = &.{"ssh"},
+        .allow = &.{"shell"},
         .expires_at = now + 3600,
     });
     defer active_att.deinit(allocator);
@@ -1126,7 +1629,7 @@ test "roster signed peer lease expiration enforces trust and rejects tampering" 
         .action = .trust,
         .subject_did = guest.did,
         .subject_name = "guest",
-        .allow = &.{"ssh"},
+        .allow = &.{"shell"},
         .expires_at = now - 5,
     });
     defer exp_att.deinit(allocator);
@@ -1180,7 +1683,7 @@ test "roster blocks peer/relay privilege escalation, delimiter injection, and un
         .subject_pq_pub = peer.pq_pub_bytes,
         .subject_name = "guest",
         .role = .peer,
-        .allow = &.{"ssh"},
+        .allow = &.{"shell"},
         .expires_at = exp_ts,
     });
     defer a_peer.deinit(allocator);
@@ -1360,4 +1863,178 @@ test "roster isolates non-admin self-update seq, compacts in-place, rejects i64:
     }
     try std.testing.expect(r_dst.isRevokedDid(admin2.did));
     try std.testing.expect(!r_dst.isTrustedDid(evil.did));
+}
+
+test "tw-roster/3 signed directional policies: one-way default, admin-only writes, groups, expiry, tombstones, local cap" {
+    const allocator = std.testing.allocator;
+    var admin = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x81));
+    defer admin.deinit();
+    var laptop = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x82));
+    defer laptop.deinit();
+    var srv1 = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x83));
+    defer srv1.deinit();
+    var srv2 = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x84));
+    defer srv2.deinit();
+    var relay = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x85));
+    defer relay.deinit();
+
+    // Legacy ssh/sftp names are rejected fail-closed.
+    try std.testing.expect(!config_mod.isValidCapability("ssh"));
+    try std.testing.expect(!config_mod.isValidCapability("sftp"));
+    try std.testing.expect(config_mod.isValidCapability("shell"));
+    try std.testing.expect(config_mod.isValidCapability("cp"));
+
+    var r = try Roster.init(allocator, admin.did);
+    defer r.deinit();
+
+    var a_adm = try r.issue(&admin, .{ .action = .trust, .subject_did = admin.did, .subject_pq_pub = admin.pq_pub_bytes, .subject_name = "my-pc", .role = .admin });
+    a_adm.deinit(allocator);
+    var a_lap = try r.issue(&admin, .{ .action = .trust, .subject_did = laptop.did, .subject_pq_pub = laptop.pq_pub_bytes, .subject_name = "laptop", .role = .peer });
+    a_lap.deinit(allocator);
+    var a_s1 = try r.issue(&admin, .{ .action = .trust, .subject_did = srv1.did, .subject_pq_pub = srv1.pq_pub_bytes, .subject_name = "srv1", .role = .peer, .tags = &.{"servers"} });
+    a_s1.deinit(allocator);
+    var a_s2 = try r.issue(&admin, .{ .action = .trust, .subject_did = srv2.did, .subject_pq_pub = srv2.pq_pub_bytes, .subject_name = "srv2", .role = .peer, .tags = &.{"servers"} });
+    a_s2.deinit(allocator);
+    var a_rel = try r.issue(&admin, .{ .action = .trust, .subject_did = relay.did, .subject_pq_pub = relay.pq_pub_bytes, .subject_name = "gate", .role = .relay });
+    a_rel.deinit(allocator);
+
+    var cfg_adm = config_mod.Config{
+        .allocator = allocator,
+        .node_name = try allocator.dupe(u8, "my-pc"),
+        .node_role = .admin,
+        .listen = try allocator.dupe(u8, "127.0.0.1:0"),
+        .vpn = .{
+            .interface = try allocator.dupe(u8, "knot0"),
+            .dns_domain = try allocator.dupe(u8, "knot"),
+        },
+    };
+    defer cfg_adm.deinit();
+
+    var p_seed = try r.issuePolicySet(&admin, .{ .id = "admin-all", .src = "role:admin", .dst = "*", .both = false, .allow = &.{"*"} });
+    p_seed.deinit(allocator);
+
+    // 1. Default strict one-way: admin -> laptop allowed, laptop -> admin denied, srv1 -> srv2 denied.
+    try std.testing.expect(r.evaluateAccess(&cfg_adm, admin.did, laptop.did, "shell").allowed);
+    try std.testing.expect(r.evaluateAccess(&cfg_adm, admin.did, srv1.did, "cp").allowed);
+    try std.testing.expect(!r.evaluateAccess(&cfg_adm, laptop.did, admin.did, "shell").allowed);
+    try std.testing.expect(!r.evaluateAccess(&cfg_adm, srv1.did, srv2.did, "vpn").allowed);
+    // Blind relay always denied as destination.
+    try std.testing.expect(!r.evaluateAccess(&cfg_adm, admin.did, relay.did, "shell").allowed);
+
+    // 2. Non-admin (peer or relay) forged policy_set is rejected on merge!
+    var r_lap = try Roster.init(allocator, laptop.did);
+    defer r_lap.deinit();
+    var forged_p = try r_lap.issuePolicySet(&laptop, .{ .id = "pwn", .src = "*", .dst = "*", .allow = &.{"*"} });
+    defer forged_p.deinit(allocator);
+    try std.testing.expectEqual(MergeOutcome.ignored, try r.mergeAttestation(&forged_p, false));
+    try std.testing.expect(!r.evaluateAccess(&cfg_adm, laptop.did, admin.did, "shell").allowed);
+
+    var r_rel = try Roster.init(allocator, relay.did);
+    defer r_rel.deinit();
+    var forged_r = try r_rel.issuePolicySet(&relay, .{ .id = "pwn-r", .src = "*", .dst = "*", .allow = &.{"*"} });
+    defer forged_r.deinit(allocator);
+    try std.testing.expectEqual(MergeOutcome.ignored, try r.mergeAttestation(&forged_r, false));
+
+    // 3. Group policy: group:servers <-> group:servers allows vpn,proxy but not shell or laptop.
+    var p_srv = try r.issuePolicySet(&admin, .{
+        .id = "servers-net",
+        .src = "group:servers",
+        .dst = "group:servers",
+        .both = true,
+        .allow = &.{ "vpn", "proxy" },
+    });
+    p_srv.deinit(allocator);
+    try std.testing.expect(r.evaluateAccess(&cfg_adm, srv1.did, srv2.did, "vpn").allowed);
+    try std.testing.expect(r.evaluateAccess(&cfg_adm, srv2.did, srv1.did, "proxy").allowed);
+    try std.testing.expect(!r.evaluateAccess(&cfg_adm, srv1.did, srv2.did, "shell").allowed);
+    try std.testing.expect(!r.evaluateAccess(&cfg_adm, laptop.did, srv1.did, "vpn").allowed);
+
+    // 4. Temporary grant (--for): active before expiry, denied after expiry, tombstone deletes immediately.
+    const now = compat.nowSec();
+    const src_sel = try std.fmt.allocPrint(allocator, "peer:{s}", .{laptop.did});
+    defer allocator.free(src_sel);
+    const dst_sel = try std.fmt.allocPrint(allocator, "peer:{s}", .{admin.did});
+    defer allocator.free(dst_sel);
+    var p_tmp = try r.issuePolicySet(&admin, .{
+        .id = "allow:laptop->my-pc",
+        .src = src_sel,
+        .dst = dst_sel,
+        .allow = &.{ "shell", "cp" },
+        .expires_at = now + 3600,
+    });
+    p_tmp.deinit(allocator);
+    try std.testing.expect(r.evaluateAccess(&cfg_adm, laptop.did, admin.did, "shell").allowed);
+    try std.testing.expect(!r.evaluateAccess(&cfg_adm, laptop.did, admin.did, "vpn").allowed);
+
+    // Gossip tw-roster/3 snapshot to a fresh laptop roster and verify it sees the exact same policies.
+    const snap = try r.toJson(allocator);
+    defer allocator.free(snap);
+    try std.testing.expect(std.mem.indexOf(u8, snap, "\"proto\":\"tw-roster/3\"") != null);
+    var r_lap_sync = try Roster.init(allocator, laptop.did);
+    defer r_lap_sync.deinit();
+    var m_lap = try r_lap_sync.mergeJson(snap, true);
+    defer {
+        for (m_lap.revoked_dids.items) |d| allocator.free(d);
+        m_lap.revoked_dids.deinit(allocator);
+    }
+    try std.testing.expect(r_lap_sync.evaluateAccess(&cfg_adm, laptop.did, admin.did, "shell").allowed);
+    try std.testing.expect(r_lap_sync.evaluateAccess(&cfg_adm, srv1.did, srv2.did, "vpn").allowed);
+
+    // Delete policy via signed tombstone -> immediately denied after gossip.
+    var p_del = try r.issuePolicyDel(&admin, "allow:laptop->my-pc");
+    p_del.deinit(allocator);
+    try std.testing.expect(!r.evaluateAccess(&cfg_adm, laptop.did, admin.did, "shell").allowed);
+
+    // Already-expired policy does not grant access.
+    var p_exp = try r.issuePolicySet(&admin, .{
+        .id = "expired-grant",
+        .src = src_sel,
+        .dst = dst_sel,
+        .allow = &.{"shell"},
+        .expires_at = now - 5,
+    });
+    p_exp.deinit(allocator);
+    try std.testing.expect(!r.evaluateAccess(&cfg_adm, laptop.did, admin.did, "shell").allowed);
+
+    // 5. Local host knot.acl acts strictly as a tighten-only cap (can narrow, never widen).
+    var cfg = config_mod.Config{
+        .allocator = allocator,
+        .node_name = try allocator.dupe(u8, "srv1"),
+        .node_role = .peer,
+        .listen = try allocator.dupe(u8, "127.0.0.1:0"),
+        .vpn = .{
+            .interface = try allocator.dupe(u8, "knot0"),
+            .dns_domain = try allocator.dupe(u8, "knot"),
+        },
+    };
+    defer cfg.deinit();
+    var r_s1 = try Roster.init(allocator, srv1.did);
+    defer r_s1.deinit();
+    var m_s1 = try r_s1.mergeJson(snap, true);
+    defer {
+        for (m_s1.revoked_dids.items) |d| allocator.free(d);
+        m_s1.revoked_dids.deinit(allocator);
+    }
+    // Without local cap, admin has shell and cp on srv1; laptop has nothing.
+    try std.testing.expect(r_s1.allowsInbound(&cfg, admin.did, "shell"));
+    try std.testing.expect(r_s1.allowsInbound(&cfg, admin.did, "cp"));
+    try std.testing.expect(!r_s1.allowsInbound(&cfg, laptop.did, "shell"));
+
+    // Add local cap restricting admin to cp only, and attempting to grant laptop *.
+    var rule_adm = config_mod.AclRule{
+        .name = try allocator.dupe(u8, "cap-admin"),
+        .match_role = .admin,
+    };
+    try rule_adm.allow.append(allocator, try allocator.dupe(u8, "cp"));
+    try cfg.acls.append(allocator, rule_adm);
+    var rule_lap = config_mod.AclRule{
+        .name = try allocator.dupe(u8, "try-widen-laptop"),
+        .match_did = try allocator.dupe(u8, laptop.did),
+    };
+    try rule_lap.allow.append(allocator, try allocator.dupe(u8, "*"));
+    try cfg.acls.append(allocator, rule_lap);
+
+    try std.testing.expect(!r_s1.allowsInbound(&cfg, admin.did, "shell"));
+    try std.testing.expect(r_s1.allowsInbound(&cfg, admin.did, "cp"));
+    try std.testing.expect(!r_s1.allowsInbound(&cfg, laptop.did, "shell"));
 }

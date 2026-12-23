@@ -11,6 +11,7 @@ const lua_runtime = @import("../core/lua/runtime.zig");
 const identity_mod = @import("../mesh/identity.zig");
 const roster_mod = @import("../mesh/roster.zig");
 const invite_mod = @import("../mesh/invite.zig");
+const mesh_store_mod = @import("../mesh/mesh_store.zig");
 const wire = @import("../mesh/wire.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const client = @import("client.zig");
@@ -39,12 +40,13 @@ fn detectDaemonPublicAddr(allocator: std.mem.Allocator, sock: []const u8) ?[]u8 
 }
 
 pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "name", "tags", "allow", "role", "ttl", "addr", "for", "expires", "lease" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "net", "name", "tags", "group", "groups", "allow", "role", "ttl", "addr", "relay", "for", "expires", "lease" });
     defer parsed.deinit();
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
     defer p.deinit();
 
+    const net_filter = parsed.getValue("net") orelse "";
     const ttl_label = parsed.getValue("ttl") orelse "15m";
     const ttl_sec = try invite_mod.parseTtlSec(ttl_label);
     const lease_label = parsed.getValue("for") orelse parsed.getValue("expires") orelse parsed.getValue("lease");
@@ -52,8 +54,20 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     var tags = try splitCsv(allocator, parsed.getValue("tags"));
     defer freeSliceList(allocator, &tags);
+    if (parsed.getValue("group") orelse parsed.getValue("groups")) |gv| {
+        var extra = try splitCsv(allocator, gv);
+        defer freeSliceList(allocator, &extra);
+        for (extra.items) |g| try tags.append(allocator, try allocator.dupe(u8, g));
+    }
     var allow = try splitCsv(allocator, parsed.getValue("allow"));
     defer freeSliceList(allocator, &allow);
+    for (allow.items) |cap| {
+        if (!config_mod.isValidCapability(cap)) {
+            ui.printErr(allocator, "invalid capability: {s}", .{cap});
+            ui.printHintStderr(allocator, "valid capabilities: shell, exec, cp, vpn, proxy, pipe:<tool>, pipe:*, expose:<name>, *", .{});
+            std.process.exit(2);
+        }
+    }
 
     const role = if (parsed.getValue("role")) |r| config_mod.NodeRole.parse(r) else .peer;
     const invite_name = parsed.getValue("name") orelse "";
@@ -63,14 +77,21 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
     var tok_id_owned: []u8 = undefined;
     var uri_owned: []u8 = undefined;
     var addr_owned: []u8 = undefined;
+    var relay_owned: []u8 = undefined;
+    var mesh_id_owned: []u8 = undefined;
+    var mesh_name_owned: []u8 = undefined;
 
     // Prefer minting via the live daemon so system-mode state ownership stays under the `knot` user.
     const minted_via_daemon = blk: {
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(allocator);
         var nbuf: [32]u8 = undefined;
-        try req.appendSlice(allocator, "{\"call\":\"admin.invite\",\"arg\":{\"addr\":");
+        try req.appendSlice(allocator, "{\"call\":\"admin.invite\",\"arg\":{\"mesh\":");
+        try wire.jsonEscapeAppend(allocator, &req, net_filter);
+        try req.appendSlice(allocator, ",\"addr\":");
         try wire.jsonEscapeAppend(allocator, &req, parsed.getValue("addr") orelse "");
+        try req.appendSlice(allocator, ",\"relay\":");
+        try wire.jsonEscapeAppend(allocator, &req, parsed.getValue("relay") orelse "");
         try req.appendSlice(allocator, ",\"name\":");
         try wire.jsonEscapeAppend(allocator, &req, invite_name);
         try req.appendSlice(allocator, ",\"role\":");
@@ -107,11 +128,20 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         const rid = getStr(robj, "id") orelse break :blk false;
         const ruri = getStr(robj, "uri") orelse break :blk false;
         const raddr = getStr(robj, "addr") orelse "";
+        const rrelay = getStr(robj, "relay") orelse "";
+        const rmid = getStr(robj, "mesh_id") orelse "";
+        const rmname = getStr(robj, "mesh_name") orelse "";
         tok_id_owned = try allocator.dupe(u8, rid);
         errdefer allocator.free(tok_id_owned);
         uri_owned = try allocator.dupe(u8, ruri);
         errdefer allocator.free(uri_owned);
         addr_owned = try allocator.dupe(u8, raddr);
+        errdefer allocator.free(addr_owned);
+        relay_owned = try allocator.dupe(u8, rrelay);
+        errdefer allocator.free(relay_owned);
+        mesh_id_owned = try allocator.dupe(u8, rmid);
+        errdefer allocator.free(mesh_id_owned);
+        mesh_name_owned = try allocator.dupe(u8, rmname);
         break :blk true;
     };
 
@@ -122,12 +152,20 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
 
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        defer ms.deinit();
+        const target_mesh = if (net_filter.len > 0)
+            (ms.findMeshMut(net_filter) orelse {
+                ui.printErr(allocator, "mesh not found: {s}", .{net_filter});
+                std.process.exit(1);
+            })
+        else
+            ms.defaultMesh();
+
         const addr_res: []u8 = if (parsed.getValue("addr")) |av|
             try allocator.dupe(u8, av)
         else if (detectDaemonPublicAddr(allocator, sock)) |pub_ep|
             pub_ep
-        else if (rt.config.relays.items.len > 0)
-            try allocator.dupe(u8, rt.config.relays.items[0])
         else blk: {
             const hp = try wire.parseHostPort(rt.config.listen, 7443);
             const host = if (std.mem.eql(u8, hp.host, "0.0.0.0")) "127.0.0.1" else hp.host;
@@ -135,8 +173,19 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         };
         errdefer allocator.free(addr_res);
 
+        const relay_res: []u8 = if (parsed.getValue("relay")) |rv|
+            try allocator.dupe(u8, rv)
+        else if (rt.config.relays.items.len > 0)
+            try allocator.dupe(u8, rt.config.relays.items[0])
+        else
+            try allocator.dupe(u8, "");
+        errdefer allocator.free(relay_res);
+
         var tok = try invite_mod.mintInvite(allocator, &id, .{
+            .mesh_id = target_mesh.id,
+            .mesh_name = target_mesh.alias,
             .inviter_addr = addr_res,
+            .relay_addr = relay_res,
             .name = invite_name,
             .role = role,
             .tags = tags.items,
@@ -146,19 +195,18 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         });
         defer tok.deinit(allocator);
 
-        const invites_path = try std.fmt.allocPrint(allocator, "{s}/invites.json", .{p.state_dir});
-        defer allocator.free(invites_path);
-        const inv_lock = compat.FileLock.acquire(allocator, invites_path);
-        defer if (inv_lock) |l| l.release();
-        var store = try invite_mod.InviteStore.load(allocator, invites_path);
-        defer store.deinit();
-        try store.add(try tok.clone(allocator));
-        try store.save(invites_path);
+        try target_mesh.invites.add(try tok.clone(allocator));
+        try target_mesh.save(allocator);
 
         tok_id_owned = try allocator.dupe(u8, tok.id);
         errdefer allocator.free(tok_id_owned);
         uri_owned = try tok.toUri(allocator);
+        errdefer allocator.free(uri_owned);
         addr_owned = addr_res;
+        relay_owned = relay_res;
+        mesh_id_owned = try allocator.dupe(u8, target_mesh.id);
+        errdefer allocator.free(mesh_id_owned);
+        mesh_name_owned = try allocator.dupe(u8, target_mesh.alias);
     }
     defer allocator.free(tok_id_owned);
     defer {
@@ -166,6 +214,9 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         allocator.free(uri_owned);
     }
     defer allocator.free(addr_owned);
+    defer allocator.free(relay_owned);
+    defer allocator.free(mesh_id_owned);
+    defer allocator.free(mesh_name_owned);
 
     const uri = uri_owned;
     const addr = addr_owned;
@@ -175,8 +226,16 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         defer out.deinit(allocator);
         try out.appendSlice(allocator, "{\"id\":");
         try wire.jsonEscapeAppend(allocator, &out, tok_id_owned);
+        try out.appendSlice(allocator, ",\"mesh_id\":");
+        try wire.jsonEscapeAppend(allocator, &out, mesh_id_owned);
+        try out.appendSlice(allocator, ",\"mesh_name\":");
+        try wire.jsonEscapeAppend(allocator, &out, mesh_name_owned);
         try out.appendSlice(allocator, ",\"uri\":");
         try wire.jsonEscapeAppend(allocator, &out, uri);
+        if (relay_owned.len > 0) {
+            try out.appendSlice(allocator, ",\"relay\":");
+            try wire.jsonEscapeAppend(allocator, &out, relay_owned);
+        }
         if (peer_ttl_sec > 0) {
             var nbuf: [32]u8 = undefined;
             try out.appendSlice(allocator, ",\"peer_ttl\":");
@@ -205,8 +264,14 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
     const st = ui.Style.init();
     ui.printHeadingBadge(allocator, "knot invite", role.asStr(), ui.Style.roleKind(role.asStr()), "signed PQ one-time token");
     ui.printRule(allocator, 68);
+    if (mesh_name_owned.len > 0 or mesh_id_owned.len > 0) {
+        var mbuf: [96]u8 = undefined;
+        const mlbl = std.fmt.bufPrint(&mbuf, "{s} ({s})", .{ mesh_name_owned, mesh_id_owned }) catch mesh_name_owned;
+        ui.printFactColored(allocator, "mesh", .accent, mlbl);
+    }
     if (invite_name.len > 0) ui.printFactColored(allocator, "name", .accent, invite_name);
     ui.printFactColored(allocator, "address", .info, addr);
+    if (relay_owned.len > 0) ui.printFactColored(allocator, "relay", .pink, relay_owned);
     ui.printFactColored(allocator, "invite ttl", .warn, ttl_label);
     if (lease_label) |ll| {
         var lbuf: [64]u8 = undefined;
@@ -248,7 +313,7 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
 }
 
 pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "timeout", "listen", "cidr", "dns-port" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "timeout", "listen", "cidr", "dns-port", "as", "allow" });
     defer parsed.deinit();
 
     var owned_uri: ?[]u8 = null;
@@ -292,7 +357,7 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
                 allocator.free(clip);
             }
         }
-        ui.printErr(allocator, "usage: knot m join [knot://...|-] [--ephemeral]", .{});
+        ui.printErr(allocator, "usage: knot m join [knot://...|-] [--as ALIAS] [--allow CSV|none|*] [--yes] [--ephemeral]", .{});
         ui.printHintStderr(allocator, "pass a URI, set KNOT_INVITE_URI, pipe via stdin, or copy to clipboard", .{});
         std.process.exit(2);
     };
@@ -309,6 +374,50 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
         std.process.exit(1);
     }
 
+    const desired_alias = parsed.getValue("as") orelse (if (tok.mesh_name.len > 0) tok.mesh_name else "");
+    var host_caps: std.ArrayList([]u8) = .empty;
+    defer freeSliceList(allocator, &host_caps);
+    const st = ui.Style.init();
+
+    if (parsed.getValue("allow")) |allow_raw| {
+        const tr = std.mem.trim(u8, allow_raw, " \t");
+        if (!std.mem.eql(u8, tr, "none")) {
+            var parsed_caps = try splitCsv(allocator, tr);
+            defer freeSliceList(allocator, &parsed_caps);
+            for (parsed_caps.items) |cap| {
+                if (!config_mod.isValidCapability(cap)) {
+                    ui.printErr(allocator, "invalid capability in --allow: {s}", .{cap});
+                    std.process.exit(2);
+                }
+                try host_caps.append(allocator, try allocator.dupe(u8, cap));
+            }
+        }
+    } else if (!parsed.hasFlag("yes") and !parsed.hasFlag("y") and ui.Style.isStdoutTty() and (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null) {
+        ui.printHeadingBadge(allocator, "knot join consent", if (tok.mesh_name.len > 0) tok.mesh_name else "mesh", .accent, "sovereign local host_cap");
+        ui.printRule(allocator, 64);
+        if (tok.mesh_id.len > 0) ui.printFactColored(allocator, "mesh id", .accent, tok.mesh_id);
+        ui.printFactColored(allocator, "inviter", .info, tok.inviter_addr);
+        var dbuf: [40]u8 = undefined;
+        ui.printFactColored(allocator, "inviter did", .mute, ui.shortenDid(&dbuf, tok.inviter_did));
+        ui.printFactColored(allocator, "assigned role", .pink, tok.role.asStr());
+        compat.printStdout(allocator, "\n  allow inbound from this mesh? [1] full (*)  [2] cp only  [3] none (outbound-only)  [q] cancel: ", .{});
+        var ans: [16]u8 = undefined;
+        const n = compat.readSomeFd(posix.STDIN_FILENO, &ans) catch 0;
+        const reply = std.mem.trim(u8, ans[0..n], " \t\r\n");
+        if (reply.len == 0 or reply[0] == '1') {
+            try host_caps.append(allocator, try allocator.dupe(u8, "*"));
+        } else if (reply[0] == '2') {
+            try host_caps.append(allocator, try allocator.dupe(u8, "cp"));
+        } else if (reply[0] == '3') {
+            // empty host_caps = outbound-only
+        } else {
+            ui.printHint(allocator, "join cancelled", .{});
+            return;
+        }
+    } else {
+        try host_caps.append(allocator, try allocator.dupe(u8, "*"));
+    }
+
     // Zero-trace guest mode: launch an in-memory ephemeral daemon that joins immediately and writes nothing to disk.
     if (parsed.hasFlag("ephemeral")) {
         var fwd: std.ArrayList([]const u8) = .empty;
@@ -316,6 +425,14 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
         try fwd.append(allocator, "--ephemeral");
         try fwd.append(allocator, "--join");
         try fwd.append(allocator, uri);
+        if (desired_alias.len > 0) {
+            try fwd.append(allocator, "--as");
+            try fwd.append(allocator, desired_alias);
+        }
+        const allow_fwd = if (host_caps.items.len == 0) try allocator.dupe(u8, "none") else try std.mem.join(allocator, ",", host_caps.items);
+        defer allocator.free(allow_fwd);
+        try fwd.append(allocator, "--allow");
+        try fwd.append(allocator, allow_fwd);
         if (parsed.hasFlag("system")) try fwd.append(allocator, "--system") else try fwd.append(allocator, "--userspace");
         if (parsed.hasFlag("tun")) try fwd.append(allocator, "--tun");
         if (parsed.hasFlag("dns")) try fwd.append(allocator, "--dns");
@@ -349,11 +466,20 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
     defer allocator.free(sock);
     var req: std.ArrayList(u8) = .empty;
     defer req.deinit(allocator);
-    try req.appendSlice(allocator, "{\"call\":\"admin.join\",\"arg\":");
+    try req.appendSlice(allocator, "{\"call\":\"admin.join\",\"arg\":{\"uri\":");
     try wire.jsonEscapeAppend(allocator, &req, uri);
-    try req.append(allocator, '}');
+    try req.appendSlice(allocator, ",\"alias\":");
+    try wire.jsonEscapeAppend(allocator, &req, desired_alias);
+    try req.appendSlice(allocator, ",\"host_cap\":[");
+    for (host_caps.items, 0..) |c, ci| {
+        if (ci > 0) try req.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, &req, c);
+    }
+    try req.appendSlice(allocator, "]}}");
 
-    const st = ui.Style.init();
+    const cap_disp = if (host_caps.items.len == 0) try allocator.dupe(u8, "none (outbound-only)") else try std.mem.join(allocator, ",", host_caps.items);
+    defer allocator.free(cap_disp);
+
     if (client.callDaemon(allocator, sock, req.items)) |resp| {
         defer allocator.free(resp);
         if (client.daemonReplyError(allocator, resp)) |err_msg| {
@@ -364,8 +490,8 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
             }
             std.process.exit(1);
         }
-        ui.printOk(allocator, "joined mesh via daemon ({s}{s}{s})", .{ st.info(), tok.inviter_addr, st.reset() });
-        ui.printHint(allocator, "run `knot m ls` to inspect the mesh", .{});
+        ui.printOk(allocator, "joined mesh via daemon ({s}{s}{s}, host_cap: {s})", .{ st.info(), tok.inviter_addr, st.reset(), cap_disp });
+        ui.printHint(allocator, "run `knot m net ls` or `knot m ls` to inspect your meshes", .{});
         return;
     } else |_| {}
 
@@ -374,28 +500,34 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
 
-    const roster_path = try p.rosterLockFile();
-    defer allocator.free(roster_path);
-    var roster = try roster_mod.Roster.loadOrInit(allocator, roster_path, id.did);
-    defer roster.deinit();
-    var invites = invite_mod.InviteStore.init(allocator);
-    defer invites.deinit();
+    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+    defer ms.deinit();
+    const def_m = ms.defaultMesh();
 
-    var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
+    var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &def_m.roster, &def_m.invites, "0.0.0.0:0");
     defer mgr.deinit();
-    mgr.roster_path = roster_path;
+    mgr.mesh_store = &ms;
+    mgr.roster_path = def_m.roster_path;
 
-    const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 5000;
-    const sess = try mgr.dial(tok.inviter_addr, &tok, timeout_ms);
-    try roster.save(roster_path);
+    const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 6000;
+    var jres = try mgr.joinWithInviteHostCap(&tok, desired_alias, host_caps.items, timeout_ms);
+    defer jres.deinit(allocator);
+    try ms.save();
     var did_buf: [40]u8 = undefined;
-    ui.printOk(allocator, "joined {s}{s}{s} ({s}{s}{s}) — {d} peer(s) in roster", .{
-        st.bold(), sess.peer_name, st.reset(), st.mute(), ui.shortenDid(&did_buf, sess.peer_did), st.reset(), roster.peers.items.len,
+    ui.printOk(allocator, "joined {s}{s}{s} ({s}{s}{s}){s} — host_cap: {s}", .{
+        st.bold(),
+        jres.peer_name,
+        st.reset(),
+        st.mute(),
+        ui.shortenDid(&did_buf, jres.peer_did),
+        st.reset(),
+        if (jres.via_relay) " via relay" else "",
+        cap_disp,
     });
 }
 
 pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{"config"});
+    var parsed = try cli.parse(allocator, args, &.{ "config", "net" });
     defer parsed.deinit();
 
     if (parsed.hasFlag("watch") or parsed.hasFlag("w")) {
@@ -409,11 +541,21 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
     defer p.deinit();
     const show_all = parsed.hasFlag("all");
     const wide = parsed.hasFlag("wide") or parsed.hasFlag("W");
+    const net_filter = parsed.getValue("net") orelse "";
     const st = ui.Style.init();
 
     const sock = try p.socketFile();
     defer allocator.free(sock);
-    if (client.callDaemon(allocator, sock, "{\"call\":\"peers\"}")) |resp| {
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    if (net_filter.len > 0) {
+        try req.appendSlice(allocator, "{\"call\":\"peers\",\"arg\":{\"mesh\":");
+        try wire.jsonEscapeAppend(allocator, &req, net_filter);
+        try req.appendSlice(allocator, "}}");
+    } else {
+        try req.appendSlice(allocator, "{\"call\":\"peers\"}");
+    }
+    if (client.callDaemon(allocator, sock, req.items)) |resp| {
         defer allocator.free(resp);
         if (parsed.hasFlag("json")) {
             compat.printStdout(allocator, "{s}\n", .{resp});
@@ -453,9 +595,9 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                         for (owned.items) |c| allocator.free(c);
                         owned.deinit(allocator);
                     }
-                    var row_buf_std: [][6][]const u8 = if (!wide) try allocator.alloc([6][]const u8, visible_count) else &.{};
+                    var row_buf_std: [][7][]const u8 = if (!wide) try allocator.alloc([7][]const u8, visible_count) else &.{};
                     defer if (!wide) allocator.free(row_buf_std);
-                    var row_buf_wide: [][10][]const u8 = if (wide) try allocator.alloc([10][]const u8, visible_count) else &.{};
+                    var row_buf_wide: [][11][]const u8 = if (wide) try allocator.alloc([11][]const u8, visible_count) else &.{};
                     defer if (wide) allocator.free(row_buf_wide);
                     var row_slices: std.ArrayList([]const []const u8) = .empty;
                     defer row_slices.deinit(allocator);
@@ -471,9 +613,12 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                         const expires_at: i64 = if (obj.get("expires_at")) |xv| (if (xv == .integer) xv.integer else 0) else 0;
                         if (!show_all and (!std.mem.eql(u8, status, "trusted") or expired)) continue;
                         const name = getStr(obj, "name") orelse "?";
+                        const mesh_alias = getStr(obj, "mesh_alias") orelse "self";
                         const role = getStr(obj, "role") orelse "peer";
                         const ip4 = getStr(obj, "overlay_ipv4") orelse "-";
                         const path = getStr(obj, "path") orelse "offline";
+                        const bridged = if (obj.get("bridged")) |bv| (bv == .bool and bv.bool) else false;
+                        const via_s = getStr(obj, "via") orelse "";
                         const rtt_ms: u64 = blk: {
                             if (obj.get("rtt_ms")) |rv| if (rv == .integer and rv.integer >= 0) break :blk @intCast(rv.integer);
                             break :blk 0;
@@ -481,7 +626,9 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
 
                         const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), name, st.reset() });
                         try owned.append(allocator, name_c);
-                        const role_c = try ui.badge(allocator, st, role, ui.Style.roleKind(role));
+                        const mesh_c = try ui.paint(allocator, st, st.accent(), mesh_alias);
+                        try owned.append(allocator, mesh_c);
+                        const role_c = try ui.badge(allocator, st, if (bridged) "bridge" else role, if (bridged) .pink else ui.Style.roleKind(role));
                         try owned.append(allocator, role_c);
                         const state_c = try formatPeerState(allocator, st, status, expires_at, expired, now_sec);
                         try owned.append(allocator, state_c);
@@ -494,9 +641,10 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                         };
                         const path_dot = if (is_self or std.mem.eql(u8, path, "direct")) "●" else if (std.mem.eql(u8, path, "offline")) "○" else "◐";
                         const path_fg = if (is_self) st.info() else st.kindFg(ui.Style.pathKind(path));
-                        const path_c = try std.fmt.allocPrint(allocator, "{s}{s} {s}{s}", .{
-                            path_fg, path_dot, path, st.reset(),
-                        });
+                        const path_c = if (bridged and via_s.len > 0)
+                            try std.fmt.allocPrint(allocator, "{s}{s} {s} via {s}{s}", .{ path_fg, path_dot, path, via_s, st.reset() })
+                        else
+                            try std.fmt.allocPrint(allocator, "{s}{s} {s}{s}", .{ path_fg, path_dot, path, st.reset() });
                         try owned.append(allocator, path_c);
 
                         const rtt_c = if (is_self or std.mem.eql(u8, path, "offline"))
@@ -527,18 +675,18 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                             const pin_c = try ui.paint(allocator, st, st.accent(), short_pin);
                             try owned.append(allocator, pin_c);
 
-                            row_buf_wide[idx] = .{ name_c, role_c, state_c, ip_c, path_c, rtt_c, ep_c, tags_c, up_c, pin_c };
+                            row_buf_wide[idx] = .{ name_c, mesh_c, role_c, state_c, ip_c, path_c, rtt_c, ep_c, tags_c, up_c, pin_c };
                             try row_slices.append(allocator, &row_buf_wide[idx]);
                         } else {
-                            row_buf_std[idx] = .{ name_c, role_c, state_c, ip_c, path_c, rtt_c };
+                            row_buf_std[idx] = .{ name_c, mesh_c, role_c, state_c, ip_c, path_c, rtt_c };
                             try row_slices.append(allocator, &row_buf_std[idx]);
                         }
                         idx += 1;
                     }
                     if (wide) {
-                        ui.printTable(allocator, &.{ "NODE", "ROLE", "STATE", "OVERLAY", "PATH", "RTT", "ENDPOINT", "TAGS", "UPTIME", "PQ PIN" }, row_slices.items);
+                        ui.printTable(allocator, &.{ "NODE", "MESH", "ROLE", "STATE", "OVERLAY", "PATH", "RTT", "ENDPOINT", "GROUPS", "UPTIME", "PQ PIN" }, row_slices.items);
                     } else {
-                        ui.printTable(allocator, &.{ "NODE", "ROLE", "STATE", "OVERLAY", "PATH", "RTT" }, row_slices.items);
+                        ui.printTable(allocator, &.{ "NODE", "MESH", "ROLE", "STATE", "OVERLAY", "PATH", "RTT" }, row_slices.items);
                     }
                     return;
                 }
@@ -546,17 +694,16 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
         }
     } else |_| {}
 
+    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+    defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
-    const rp = try p.rosterLockFile();
-    defer allocator.free(rp);
-    const roster_lock = compat.FileLock.acquire(allocator, rp);
-    defer if (roster_lock) |l| l.release();
-    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
-    defer roster.deinit();
+    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+    defer ms.deinit();
 
     if (parsed.hasFlag("json")) {
-        const json = try roster.toJson(allocator);
+        const target_m = if (net_filter.len > 0) (ms.findMesh(net_filter) orelse ms.defaultMesh()) else ms.defaultMesh();
+        const json = try target_m.roster.toJson(allocator);
         defer allocator.free(json);
         compat.printStdout(allocator, "{s}\n", .{json});
         return;
@@ -564,9 +711,12 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
 
     const now_sec = compat.nowSec();
     var visible: usize = 0;
-    for (roster.peers.items) |peer| {
-        if (!show_all and !peer.isActive(now_sec)) continue;
-        visible += 1;
+    for (ms.meshes.items) |m| {
+        if (net_filter.len > 0 and !std.mem.eql(u8, m.id, net_filter) and !std.mem.eql(u8, m.alias, net_filter)) continue;
+        for (m.roster.peers.items) |peer| {
+            if (!show_all and !peer.isActive(now_sec)) continue;
+            visible += 1;
+        }
     }
 
     var cbuf: [24]u8 = undefined;
@@ -575,7 +725,7 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
         "knot peers",
         std.fmt.bufPrint(&cbuf, "{d} saved", .{visible}) catch "saved",
         .mute,
-        "persisted roster (daemon offline)",
+        "persisted meshes (daemon offline)",
     );
     compat.writeStdout("\n");
 
@@ -590,46 +740,630 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
         for (owned.items) |c| allocator.free(c);
         owned.deinit(allocator);
     }
-    var row_buf = try allocator.alloc([5][]const u8, visible);
+    var row_buf = try allocator.alloc([6][]const u8, visible);
     defer allocator.free(row_buf);
     var row_slices: std.ArrayList([]const []const u8) = .empty;
     defer row_slices.deinit(allocator);
 
     var idx: usize = 0;
-    for (roster.peers.items) |peer| {
-        if (!show_all and !peer.isActive(now_sec)) continue;
-        const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), peer.name, st.reset() });
-        try owned.append(allocator, name_c);
-        const role_s = peer.role.asStr();
-        const role_c = try ui.badge(allocator, st, role_s, ui.Style.roleKind(role_s));
-        try owned.append(allocator, role_c);
-        const state_c = try formatPeerState(allocator, st, peer.status.asStr(), peer.expires_at, peer.isExpired(now_sec), now_sec);
-        try owned.append(allocator, state_c);
-        const ip_c = try ui.paint(allocator, st, st.info(), peer.overlay_ipv4);
-        try owned.append(allocator, ip_c);
-        var did_buf: [40]u8 = undefined;
-        const did_c = try ui.paint(allocator, st, st.mute(), ui.shortenDid(&did_buf, peer.did));
-        try owned.append(allocator, did_c);
+    for (ms.meshes.items) |m| {
+        if (net_filter.len > 0 and !std.mem.eql(u8, m.id, net_filter) and !std.mem.eql(u8, m.alias, net_filter)) continue;
+        for (m.roster.peers.items) |peer| {
+            if (!show_all and !peer.isActive(now_sec)) continue;
+            const name_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.bright(), peer.name, st.reset() });
+            try owned.append(allocator, name_c);
+            const mesh_c = try ui.paint(allocator, st, st.accent(), m.alias);
+            try owned.append(allocator, mesh_c);
+            const role_s = peer.role.asStr();
+            const role_c = try ui.badge(allocator, st, role_s, ui.Style.roleKind(role_s));
+            try owned.append(allocator, role_c);
+            const state_c = try formatPeerState(allocator, st, peer.status.asStr(), peer.expires_at, peer.isExpired(now_sec), now_sec);
+            try owned.append(allocator, state_c);
+            const ip_c = try ui.paint(allocator, st, st.info(), peer.overlay_ipv4);
+            try owned.append(allocator, ip_c);
+            var did_buf: [40]u8 = undefined;
+            const did_c = try ui.paint(allocator, st, st.mute(), ui.shortenDid(&did_buf, peer.did));
+            try owned.append(allocator, did_c);
 
-        row_buf[idx] = .{ name_c, role_c, state_c, ip_c, did_c };
-        try row_slices.append(allocator, &row_buf[idx]);
-        idx += 1;
+            row_buf[idx] = .{ name_c, mesh_c, role_c, state_c, ip_c, did_c };
+            try row_slices.append(allocator, &row_buf[idx]);
+            idx += 1;
+        }
     }
-    ui.printTable(allocator, &.{ "NODE", "ROLE", "STATE", "OVERLAY", "DID" }, row_slices.items);
+    ui.printTable(allocator, &.{ "NODE", "MESH", "ROLE", "STATE", "OVERLAY", "DID" }, row_slices.items);
     compat.writeStdout("\n");
     ui.printHint(allocator, "start the daemon (`knot n run --userspace`) to see live QUIC paths & RTT", .{});
 }
 
-pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !void {
+pub fn handleNet(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const sub = if (args.len > 0) args[0] else "ls";
+    const rest = if (args.len > 0) args[1..] else args;
+
+    var parsed = try cli.parse(allocator, rest, &.{"config"});
+    defer parsed.deinit();
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    const st = ui.Style.init();
+
+    if (std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "list")) {
+        if (client.callDaemon(allocator, sock, "{\"call\":\"mesh.list\"}")) |resp| {
+            defer allocator.free(resp);
+            if (parsed.hasFlag("json")) {
+                compat.printStdout(allocator, "{s}\n", .{resp});
+                return;
+            }
+            const j = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+            defer j.deinit();
+            if (j.value == .object) if (j.value.object.get("result")) |rv| if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .array) {
+                const items = rv.array.items[0].array.items;
+                var cbuf: [24]u8 = undefined;
+                ui.printHeadingBadge(allocator, "knot meshes", std.fmt.bufPrint(&cbuf, "{d} nets", .{items.len}) catch "nets", .accent, "independent multi-mesh overlays");
+                compat.writeStdout("\n");
+                var owned: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (owned.items) |s| allocator.free(s);
+                    owned.deinit(allocator);
+                }
+                var rows = try allocator.alloc([6][]const u8, items.len);
+                defer allocator.free(rows);
+                var slices: std.ArrayList([]const []const u8) = .empty;
+                defer slices.deinit(allocator);
+                var idx: usize = 0;
+                for (items) |it| {
+                    if (it != .object) continue;
+                    const o = it.object;
+                    const alias = getStr(o, "alias") orelse "?";
+                    const mid = getStr(o, "id") orelse "";
+                    const is_owned = if (o.get("owned")) |v| (v == .bool and v.bool) else false;
+                    const is_def = if (o.get("default")) |v| (v == .bool and v.bool) else false;
+                    const peers_n: i64 = if (o.get("peers")) |v| (if (v == .integer) v.integer else 0) else 0;
+                    const caps_s = try joinJsonStrArray(allocator, o.get("host_cap"));
+                    defer allocator.free(caps_s);
+
+                    const a_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}", .{ st.bold(), st.bright(), alias, if (is_def) " *" else "", st.reset() });
+                    try owned.append(allocator, a_c);
+                    const id_c = try ui.paint(allocator, st, st.mute(), mid);
+                    try owned.append(allocator, id_c);
+                    const own_c = try ui.badge(allocator, st, if (is_owned) "owner" else "joined", if (is_owned) .ok else .info);
+                    try owned.append(allocator, own_c);
+                    const p_c = try std.fmt.allocPrint(allocator, "{d}", .{peers_n});
+                    try owned.append(allocator, p_c);
+                    const cap_c = try ui.paint(allocator, st, if (caps_s.len == 0) st.warn() else st.ok(), if (caps_s.len == 0) "none (outbound)" else caps_s);
+                    try owned.append(allocator, cap_c);
+                    const br_n: i64 = if (o.get("bridges")) |v| (if (v == .integer) v.integer else 0) else 0;
+                    const br_c = try std.fmt.allocPrint(allocator, "{d}", .{br_n});
+                    try owned.append(allocator, br_c);
+                    rows[idx] = .{ a_c, id_c, own_c, p_c, cap_c, br_c };
+                    try slices.append(allocator, &rows[idx]);
+                    idx += 1;
+                }
+                ui.printTable(allocator, &.{ "ALIAS", "MESH ID", "MODE", "PEERS", "HOST CAP", "BRIDGES" }, slices.items);
+                return;
+            };
+        } else |_| {}
+
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        defer ms.deinit();
+
+        var cbuf: [24]u8 = undefined;
+        ui.printHeadingBadge(allocator, "knot meshes", std.fmt.bufPrint(&cbuf, "{d} saved", .{ms.meshes.items.len}) catch "saved", .mute, "persisted meshes (daemon offline)");
+        compat.writeStdout("\n");
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |s| allocator.free(s);
+            owned.deinit(allocator);
+        }
+        var rows = try allocator.alloc([6][]const u8, ms.meshes.items.len);
+        defer allocator.free(rows);
+        var slices: std.ArrayList([]const []const u8) = .empty;
+        defer slices.deinit(allocator);
+        for (ms.meshes.items, 0..) |m, idx| {
+            const is_def = std.mem.eql(u8, ms.default_mesh_id, m.id);
+            const a_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}", .{ st.bold(), st.bright(), m.alias, if (is_def) " *" else "", st.reset() });
+            try owned.append(allocator, a_c);
+            const id_c = try ui.paint(allocator, st, st.mute(), m.id);
+            try owned.append(allocator, id_c);
+            const own_c = try ui.badge(allocator, st, if (m.owned) "owner" else "joined", if (m.owned) .ok else .info);
+            try owned.append(allocator, own_c);
+            const p_c = try std.fmt.allocPrint(allocator, "{d}", .{m.roster.peers.items.len});
+            try owned.append(allocator, p_c);
+            const cap_j = if (m.host_cap.items.len == 0) try allocator.dupe(u8, "none (outbound)") else try std.mem.join(allocator, ",", m.host_cap.items);
+            defer allocator.free(cap_j);
+            const cap_c = try ui.paint(allocator, st, if (m.host_cap.items.len == 0) st.warn() else st.ok(), cap_j);
+            try owned.append(allocator, cap_c);
+            const br_c = try std.fmt.allocPrint(allocator, "{d}", .{m.bridges.items.len});
+            try owned.append(allocator, br_c);
+            rows[idx] = .{ a_c, id_c, own_c, p_c, cap_c, br_c };
+            try slices.append(allocator, &rows[idx]);
+        }
+        ui.printTable(allocator, &.{ "ALIAS", "MESH ID", "MODE", "PEERS", "HOST CAP", "BRIDGES" }, slices.items);
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "new") or std.mem.eql(u8, sub, "create")) {
+        if (parsed.positionals.items.len < 1) {
+            ui.printErr(allocator, "usage: knot m net new <name>", .{});
+            std.process.exit(2);
+        }
+        const name = parsed.positionals.items[0];
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        try req.appendSlice(allocator, "{\"call\":\"mesh.create\",\"arg\":");
+        try wire.jsonEscapeAppend(allocator, &req, name);
+        try req.append(allocator, '}');
+        if (client.callDaemon(allocator, sock, req.items)) |resp| {
+            defer allocator.free(resp);
+            if (client.daemonReplyError(allocator, resp)) |e| {
+                defer allocator.free(e);
+                ui.printErr(allocator, "create mesh failed: {s}", .{e});
+                std.process.exit(1);
+            }
+            ui.printOk(allocator, "created owned mesh `{s}`", .{name});
+            return;
+        } else |_| {}
+        try p.ensureStateDirs();
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        defer ms.deinit();
+        const m = try ms.createOwnedMesh(name, &id, rt.config.node_name, rt.config.node_role, rt.config.tags.items);
+        ui.printOk(allocator, "created owned mesh `{s}` ({s})", .{ m.alias, m.id });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "rename")) {
+        if (parsed.positionals.items.len < 2) {
+            ui.printErr(allocator, "usage: knot m net rename <old> <new>", .{});
+            std.process.exit(2);
+        }
+        const old_q = parsed.positionals.items[0];
+        const new_a = parsed.positionals.items[1];
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        try req.appendSlice(allocator, "{\"call\":\"mesh.rename\",\"arg\":{\"mesh\":");
+        try wire.jsonEscapeAppend(allocator, &req, old_q);
+        try req.appendSlice(allocator, ",\"alias\":");
+        try wire.jsonEscapeAppend(allocator, &req, new_a);
+        try req.appendSlice(allocator, "}}");
+        if (client.callDaemon(allocator, sock, req.items)) |resp| {
+            defer allocator.free(resp);
+            if (client.daemonReplyError(allocator, resp)) |e| {
+                defer allocator.free(e);
+                ui.printErr(allocator, "rename failed: {s}", .{e});
+                std.process.exit(1);
+            }
+            ui.printOk(allocator, "renamed mesh `{s}` -> `{s}`", .{ old_q, new_a });
+            return;
+        } else |_| {}
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        defer ms.deinit();
+        try ms.renameMesh(old_q, new_a);
+        ui.printOk(allocator, "renamed mesh `{s}` -> `{s}`", .{ old_q, new_a });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "default")) {
+        if (parsed.positionals.items.len < 1) {
+            ui.printErr(allocator, "usage: knot m net default <mesh>", .{});
+            std.process.exit(2);
+        }
+        const mq = parsed.positionals.items[0];
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        try req.appendSlice(allocator, "{\"call\":\"mesh.default\",\"arg\":");
+        try wire.jsonEscapeAppend(allocator, &req, mq);
+        try req.append(allocator, '}');
+        if (client.callDaemon(allocator, sock, req.items)) |resp| {
+            defer allocator.free(resp);
+            if (client.daemonReplyError(allocator, resp)) |e| {
+                defer allocator.free(e);
+                ui.printErr(allocator, "set default mesh failed: {s}", .{e});
+                std.process.exit(1);
+            }
+            ui.printOk(allocator, "default mesh set to `{s}`", .{mq});
+            return;
+        } else |_| {}
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        defer ms.deinit();
+        try ms.setDefaultMesh(mq);
+        ui.printOk(allocator, "default mesh set to `{s}`", .{mq});
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "leave")) {
+        if (parsed.positionals.items.len < 1) {
+            ui.printErr(allocator, "usage: knot m net leave <mesh> [--yes]", .{});
+            std.process.exit(2);
+        }
+        const mq = parsed.positionals.items[0];
+        const skip_confirm = parsed.hasFlag("yes") or parsed.hasFlag("y");
+        if (!skip_confirm and ui.Style.isStdoutTty() and (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null) {
+            compat.printStdout(allocator, "  {s}!{s} leave mesh {s}{s}{s} and remove its local roster? [y/N] ", .{
+                st.warn(), st.reset(), st.bad(), mq, st.reset(),
+            });
+            var ans: [16]u8 = undefined;
+            const n = compat.readSomeFd(posix.STDIN_FILENO, &ans) catch 0;
+            const reply = std.mem.trim(u8, ans[0..n], " \t\r\n");
+            if (reply.len == 0 or (reply[0] != 'y' and reply[0] != 'Y')) {
+                ui.printHint(allocator, "cancelled", .{});
+                return;
+            }
+        }
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        try req.appendSlice(allocator, "{\"call\":\"mesh.leave\",\"arg\":");
+        try wire.jsonEscapeAppend(allocator, &req, mq);
+        try req.append(allocator, '}');
+        if (client.callDaemon(allocator, sock, req.items)) |resp| {
+            defer allocator.free(resp);
+            if (client.daemonReplyError(allocator, resp)) |e| {
+                defer allocator.free(e);
+                ui.printErr(allocator, "leave mesh failed: {s}", .{e});
+                std.process.exit(1);
+            }
+            ui.printOk(allocator, "left mesh `{s}`", .{mq});
+            return;
+        } else |_| {}
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        defer ms.deinit();
+        const rem_id = try ms.leaveMesh(mq);
+        defer allocator.free(rem_id);
+        ui.printOk(allocator, "left mesh `{s}` ({s})", .{ mq, rem_id });
+        return;
+    }
+
+    ui.printErr(allocator, "unknown net subcommand: {s} (expected ls, new, rename, default, leave)", .{sub});
+    std.process.exit(2);
+}
+
+pub fn handleCap(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var parsed = try cli.parse(allocator, args, &.{"config"});
+    defer parsed.deinit();
+    if (parsed.positionals.items.len < 2) {
+        ui.printErr(allocator, "usage: knot m cap <mesh> <CSV | none | *>", .{});
+        std.process.exit(2);
+    }
+    const mq = parsed.positionals.items[0];
+    const cap_raw = std.mem.trim(u8, parsed.positionals.items[1], " \t");
+    var caps: std.ArrayList([]u8) = .empty;
+    defer freeSliceList(allocator, &caps);
+    if (!std.mem.eql(u8, cap_raw, "none")) {
+        var sp = try splitCsv(allocator, cap_raw);
+        defer freeSliceList(allocator, &sp);
+        for (sp.items) |c| {
+            if (!config_mod.isValidCapability(c)) {
+                ui.printErr(allocator, "invalid capability: {s}", .{c});
+                std.process.exit(2);
+            }
+            try caps.append(allocator, try allocator.dupe(u8, c));
+        }
+    }
+
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    try req.appendSlice(allocator, "{\"call\":\"mesh.cap.set\",\"arg\":{\"mesh\":");
+    try wire.jsonEscapeAppend(allocator, &req, mq);
+    try req.appendSlice(allocator, ",\"caps\":[");
+    for (caps.items, 0..) |c, ci| {
+        if (ci > 0) try req.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, &req, c);
+    }
+    try req.appendSlice(allocator, "]}}");
+
+    if (client.callDaemon(allocator, sock, req.items)) |resp| {
+        defer allocator.free(resp);
+        if (client.daemonReplyError(allocator, resp)) |e| {
+            defer allocator.free(e);
+            ui.printErr(allocator, "host_cap update failed: {s}", .{e});
+            std.process.exit(1);
+        }
+        ui.printOk(allocator, "updated local host_cap for `{s}`: {s}", .{ mq, cap_raw });
+        return;
+    } else |_| {}
+
+    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+    defer rt.deinit();
+    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+    defer id.deinit();
+    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+    defer ms.deinit();
+    try ms.setHostCap(mq, caps.items);
+    ui.printOk(allocator, "updated local host_cap for `{s}`: {s}", .{ mq, cap_raw });
+}
+
+fn splitMeshAndSelector(raw: []const u8) struct { mesh: []const u8, sel: []const u8 } {
+    if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
+        return .{ .mesh = raw[0..colon], .sel = raw[colon + 1 ..] };
+    }
+    return .{ .mesh = raw, .sel = "*" };
+}
+
+pub fn handleBridge(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const sub = if (args.len > 0) args[0] else "ls";
+    const rest = if (args.len > 0) args[1..] else args;
+
+    var parsed = try cli.parse(allocator, rest, &.{ "config", "from", "to", "allow", "cap", "mode", "as", "for", "expires" });
+    defer parsed.deinit();
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    const st = ui.Style.init();
+
+    if (std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "list")) {
+        if (client.callDaemon(allocator, sock, "{\"call\":\"bridge.list\"}")) |resp| {
+            defer allocator.free(resp);
+            if (parsed.hasFlag("json")) {
+                compat.printStdout(allocator, "{s}\n", .{resp});
+                return;
+            }
+            const j = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+            defer j.deinit();
+            if (j.value == .object) if (j.value.object.get("result")) |rv| if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .array) {
+                const items = rv.array.items[0].array.items;
+                var cbuf: [24]u8 = undefined;
+                ui.printHeadingBadge(allocator, "knot bridges", std.fmt.bufPrint(&cbuf, "{d} rules", .{items.len}) catch "rules", .pink, "opt-in invisible proxy chains");
+                compat.writeStdout("\n");
+                if (items.len == 0) {
+                    ui.printHint(allocator, "no bridges configured (meshes are strictly isolated by default)", .{});
+                    ui.printHint(allocator, "add one: knot m bridge add b1 --from core:core --to self:bob --allow shell,exec,cp", .{});
+                    return;
+                }
+                var owned: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (owned.items) |s| allocator.free(s);
+                    owned.deinit(allocator);
+                }
+                var rows = try allocator.alloc([6][]const u8, items.len);
+                defer allocator.free(rows);
+                var slices: std.ArrayList([]const []const u8) = .empty;
+                defer slices.deinit(allocator);
+                const now_sec = compat.nowSec();
+                var idx: usize = 0;
+                for (items) |it| {
+                    if (it != .object) continue;
+                    const o = it.object;
+                    const bid = getStr(o, "id") orelse "?";
+                    const up_m = getStr(o, "upstream_mesh") orelse "?";
+                    const up_s = getStr(o, "upstream_src") orelse "*";
+                    const tg_m = getStr(o, "target_mesh") orelse "?";
+                    const tg_s = getStr(o, "target") orelse "*";
+                    const mode_s = getStr(o, "mode") orelse "hop";
+                    const exp: i64 = if (o.get("expires_at")) |ev| (if (ev == .integer) ev.integer else 0) else 0;
+                    const allow_s = try joinJsonStrArray(allocator, o.get("allow"));
+                    defer allocator.free(allow_s);
+
+                    const id_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.accent(), bid, st.reset() });
+                    try owned.append(allocator, id_c);
+                    const from_c = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ up_m, up_s });
+                    try owned.append(allocator, from_c);
+                    const to_c = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ tg_m, tg_s });
+                    try owned.append(allocator, to_c);
+                    const mode_c = try ui.badge(allocator, st, mode_s, if (std.mem.eql(u8, mode_s, "e2e")) .ok else .info);
+                    try owned.append(allocator, mode_c);
+                    const allow_c = try ui.paint(allocator, st, st.ok(), allow_s);
+                    try owned.append(allocator, allow_c);
+                    const exp_c = if (exp == 0)
+                        try allocator.dupe(u8, "permanent")
+                    else if (exp <= now_sec)
+                        try ui.paint(allocator, st, st.bad(), "expired")
+                    else blk: {
+                        var dbuf: [32]u8 = undefined;
+                        break :blk try ui.paint(allocator, st, st.warn(), ui.formatDuration(&dbuf, exp - now_sec));
+                    };
+                    try owned.append(allocator, exp_c);
+                    rows[idx] = .{ id_c, from_c, to_c, mode_c, allow_c, exp_c };
+                    try slices.append(allocator, &rows[idx]);
+                    idx += 1;
+                }
+                ui.printTable(allocator, &.{ "ID", "FROM", "TO", "MODE", "ALLOW", "EXPIRES" }, slices.items);
+                return;
+            };
+        } else |_| {}
+
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        defer ms.deinit();
+        var count: usize = 0;
+        for (ms.meshes.items) |m| count += m.bridges.items.len;
+        if (count == 0) {
+            ui.printHint(allocator, "no bridges configured (daemon offline)", .{});
+            return;
+        }
+        for (ms.meshes.items) |m| {
+            for (m.bridges.items) |r| {
+                const up_a = if (ms.findMesh(r.upstream_mesh_id)) |um| um.alias else r.upstream_mesh_id;
+                const al = try std.mem.join(allocator, ",", r.allow.items);
+                defer allocator.free(al);
+                compat.printStdout(allocator, "  {s:<12} {s}:{s} -> {s}:{s}  [{s}]  allow={s}\n", .{
+                    r.id, up_a, r.upstream_src, m.alias, r.target_selector, r.mode.asStr(), al,
+                });
+            }
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "add") or std.mem.eql(u8, sub, "set")) {
+        if (parsed.positionals.items.len < 1) {
+            ui.printErr(allocator, "usage: knot m bridge add <id> --from MESH[:SEL] --to MESH[:SEL] --allow CSV [--mode hop|e2e] [--as ALIAS] [--for DUR]", .{});
+            std.process.exit(2);
+        }
+        const bid = parsed.positionals.items[0];
+        const from_raw = parsed.getValue("from") orelse {
+            ui.printErr(allocator, "missing --from MESH[:SEL]", .{});
+            std.process.exit(2);
+        };
+        const to_raw = parsed.getValue("to") orelse {
+            ui.printErr(allocator, "missing --to MESH[:SEL]", .{});
+            std.process.exit(2);
+        };
+        const allow_raw = parsed.getValue("allow") orelse parsed.getValue("cap") orelse {
+            ui.printErr(allocator, "missing --allow CSV", .{});
+            std.process.exit(2);
+        };
+        const mode_s = parsed.getValue("mode") orelse "hop";
+        const mode = mesh_store_mod.BridgeMode.parse(mode_s) catch {
+            ui.printErr(allocator, "invalid --mode: {s} (expected hop or e2e)", .{mode_s});
+            std.process.exit(2);
+        };
+        const alias_s = parsed.getValue("as") orelse "";
+        const dur_label = parsed.getValue("for") orelse parsed.getValue("expires");
+        const exp: i64 = if (dur_label) |dl| compat.nowSec() + try invite_mod.parseTtlSec(dl) else 0;
+
+        var caps = try splitCsv(allocator, allow_raw);
+        defer freeSliceList(allocator, &caps);
+        for (caps.items) |c| {
+            if (!config_mod.isValidCapability(c)) {
+                ui.printErr(allocator, "invalid capability: {s}", .{c});
+                std.process.exit(2);
+            }
+        }
+        const up = splitMeshAndSelector(from_raw);
+        const tg = splitMeshAndSelector(to_raw);
+
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        var nbuf: [32]u8 = undefined;
+        try req.appendSlice(allocator, "{\"call\":\"bridge.add\",\"arg\":{\"id\":");
+        try wire.jsonEscapeAppend(allocator, &req, bid);
+        try req.appendSlice(allocator, ",\"upstream_mesh\":");
+        try wire.jsonEscapeAppend(allocator, &req, up.mesh);
+        try req.appendSlice(allocator, ",\"upstream_src\":");
+        try wire.jsonEscapeAppend(allocator, &req, up.sel);
+        try req.appendSlice(allocator, ",\"target_mesh\":");
+        try wire.jsonEscapeAppend(allocator, &req, tg.mesh);
+        try req.appendSlice(allocator, ",\"target\":");
+        try wire.jsonEscapeAppend(allocator, &req, tg.sel);
+        try req.appendSlice(allocator, ",\"mode\":");
+        try wire.jsonEscapeAppend(allocator, &req, mode.asStr());
+        try req.appendSlice(allocator, ",\"alias\":");
+        try wire.jsonEscapeAppend(allocator, &req, alias_s);
+        try req.appendSlice(allocator, ",\"expires_at\":");
+        try req.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{exp}));
+        try req.appendSlice(allocator, ",\"allow\":[");
+        for (caps.items, 0..) |c, ci| {
+            if (ci > 0) try req.append(allocator, ',');
+            try wire.jsonEscapeAppend(allocator, &req, c);
+        }
+        try req.appendSlice(allocator, "]}}");
+
+        if (client.callDaemon(allocator, sock, req.items)) |resp| {
+            defer allocator.free(resp);
+            if (client.daemonReplyError(allocator, resp)) |e| {
+                defer allocator.free(e);
+                ui.printErr(allocator, "bridge add failed: {s}", .{e});
+                std.process.exit(1);
+            }
+            ui.printOk(allocator, "added bridge `{s}` ({s} -> {s}, mode={s}, allow={s})", .{ bid, from_raw, to_raw, mode.asStr(), allow_raw });
+            return;
+        } else |_| {}
+
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        defer ms.deinit();
+        const up_m = ms.findMesh(up.mesh) orelse {
+            ui.printErr(allocator, "upstream mesh not found: {s}", .{up.mesh});
+            std.process.exit(1);
+        };
+        const tg_m = ms.findMesh(tg.mesh) orelse {
+            ui.printErr(allocator, "target mesh not found: {s}", .{tg.mesh});
+            std.process.exit(1);
+        };
+        try ms.addBridge(.{
+            .id = bid,
+            .upstream_mesh_id = up_m.id,
+            .upstream_src = up.sel,
+            .target_mesh_id = tg_m.id,
+            .target_selector = tg.sel,
+            .allow = caps.items,
+            .mode = mode,
+            .alias = alias_s,
+            .expires_at = exp,
+        });
+        ui.printOk(allocator, "added bridge `{s}` ({s} -> {s}, mode={s})", .{ bid, from_raw, to_raw, mode.asStr() });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "rm") or std.mem.eql(u8, sub, "del")) {
+        if (parsed.positionals.items.len < 1) {
+            ui.printErr(allocator, "usage: knot m bridge rm <id>", .{});
+            std.process.exit(2);
+        }
+        const bid = parsed.positionals.items[0];
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        try req.appendSlice(allocator, "{\"call\":\"bridge.rm\",\"arg\":");
+        try wire.jsonEscapeAppend(allocator, &req, bid);
+        try req.append(allocator, '}');
+        if (client.callDaemon(allocator, sock, req.items)) |resp| {
+            defer allocator.free(resp);
+            if (client.daemonReplyError(allocator, resp)) |e| {
+                defer allocator.free(e);
+                ui.printErr(allocator, "bridge rm failed: {s}", .{e});
+                std.process.exit(1);
+            }
+            ui.printOk(allocator, "removed bridge `{s}` (active bridged streams cut off)", .{bid});
+            return;
+        } else |_| {}
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        defer ms.deinit();
+        if (!try ms.removeBridge(bid)) {
+            ui.printErr(allocator, "bridge not found: {s}", .{bid});
+            std.process.exit(1);
+        }
+        ui.printOk(allocator, "removed bridge `{s}`", .{bid});
+        return;
+    }
+
+    ui.printErr(allocator, "unknown bridge subcommand: {s} (expected ls, add, rm)", .{sub});
+    std.process.exit(2);
+}
+
+pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{ "config", "net" });
     defer parsed.deinit();
 
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot m revoke <peer|did> [--yes]", .{});
+        ui.printErr(allocator, "usage: knot m revoke <peer|did> [--net MESH] [--yes]", .{});
         ui.printHintStderr(allocator, "run `knot m ls` to see peer names and DIDs", .{});
         std.process.exit(2);
     }
     const target = parsed.positionals.items[0];
+    const net_filter = parsed.getValue("net") orelse "";
     const skip_confirm = parsed.hasFlag("yes") or parsed.hasFlag("y");
     if (!skip_confirm and ui.Style.isStdoutTty() and (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null) {
         const st_c = ui.Style.init();
@@ -651,9 +1385,11 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer allocator.free(sock);
     var req: std.ArrayList(u8) = .empty;
     defer req.deinit(allocator);
-    try req.appendSlice(allocator, "{\"call\":\"admin.revoke\",\"arg\":");
+    try req.appendSlice(allocator, "{\"call\":\"admin.revoke\",\"arg\":{\"peer\":");
     try wire.jsonEscapeAppend(allocator, &req, target);
-    try req.append(allocator, '}');
+    try req.appendSlice(allocator, ",\"mesh\":");
+    try wire.jsonEscapeAppend(allocator, &req, net_filter);
+    try req.appendSlice(allocator, "}}");
     const st = ui.Style.init();
     if (client.callDaemon(allocator, sock, req.items)) |resp| {
         defer allocator.free(resp);
@@ -666,16 +1402,18 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
         return;
     } else |_| {}
 
+    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+    defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
-    const rp = try p.rosterLockFile();
-    defer allocator.free(rp);
-    const roster_lock = compat.FileLock.acquire(allocator, rp);
-    defer if (roster_lock) |l| l.release();
-    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
-    defer roster.deinit();
+    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+    defer ms.deinit();
+    const m = if (net_filter.len > 0) (ms.findMeshMut(net_filter) orelse {
+        ui.printErr(allocator, "mesh not found: {s}", .{net_filter});
+        std.process.exit(1);
+    }) else ms.defaultMesh();
 
-    const found = roster.findPeer(target) orelse {
+    const found = m.roster.findPeer(target) orelse {
         ui.printErr(allocator, "peer not found: {s}", .{target});
         ui.printHintStderr(allocator, "run `knot m ls --all` to list all known peers", .{});
         std.process.exit(1);
@@ -685,24 +1423,57 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
     const name_copy = try allocator.dupe(u8, found.name);
     defer allocator.free(name_copy);
 
-    var att = try roster.issue(&id, .{
+    var att = try m.roster.issue(&id, .{
         .action = .revoke,
         .subject_did = did_copy,
         .subject_name = name_copy,
     });
     att.deinit(allocator);
-    try roster.save(rp);
+    try m.save(allocator);
     var did_buf: [40]u8 = undefined;
     ui.printOk(allocator, "revoked {s}{s}{s} ({s}{s}{s})", .{
         st.bad(), name_copy, st.reset(), st.mute(), ui.shortenDid(&did_buf, did_copy), st.reset(),
     });
 }
 
+fn resolveMeshRosterPath(allocator: std.mem.Allocator, p: *const paths_mod.Paths, net_filter: ?[]const u8) ![]u8 {
+    const idx_path = try p.meshesIndexFile();
+    defer allocator.free(idx_path);
+    if (compat.readRegularFileNoFollow(allocator, idx_path, 512 * 1024)) |raw| {
+        defer allocator.free(raw);
+        if (std.json.parseFromSlice(std.json.Value, allocator, raw, .{})) |jv| {
+            defer jv.deinit();
+            if (jv.value == .object) {
+                const def_id = getStr(jv.value.object, "default_mesh") orelse "";
+                if (jv.value.object.get("meshes")) |mv| if (mv == .array) {
+                    const want = if (net_filter) |nf| (if (nf.len > 0) nf else def_id) else def_id;
+                    for (mv.array.items) |it| {
+                        if (it != .object) continue;
+                        const mid = getStr(it.object, "id") orelse continue;
+                        if (!wire.isStrictHex(mid, 16, 16)) continue;
+                        const mal = getStr(it.object, "alias") orelse "";
+                        if (std.mem.eql(u8, mid, want) or (want.len > 0 and std.mem.eql(u8, mal, want))) {
+                            return p.meshRosterFile(mid);
+                        }
+                    }
+                    if (net_filter) |nf| if (nf.len > 0) return error.MeshNotFound;
+                    if (mv.array.items.len > 0 and mv.array.items[0] == .object) {
+                        if (getStr(mv.array.items[0].object, "id")) |mid0| {
+                            if (wire.isStrictHex(mid0, 16, 16)) return p.meshRosterFile(mid0);
+                        }
+                    }
+                };
+            }
+        } else |_| {}
+    } else |_| {}
+    return p.rosterLockFile();
+}
+
 pub fn handleAcl(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const sub = if (args.len > 0) args[0] else "ls";
     const rest = if (args.len > 0) args[1..] else args;
 
-    var parsed = try cli.parse(allocator, rest, &.{"config"});
+    var parsed = try cli.parse(allocator, rest, &.{ "config", "net" });
     defer parsed.deinit();
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
@@ -752,34 +1523,54 @@ pub fn handleAcl(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 
     if (std.mem.eql(u8, sub, "check")) {
-        if (parsed.positionals.items.len < 2) {
-            ui.printErr(allocator, "usage: knot m acl check <peer> <capability>", .{});
-            ui.printHintStderr(allocator, "example: knot m acl check nova ssh", .{});
+        if (parsed.positionals.items.len < 2 or parsed.positionals.items.len > 3) {
+            ui.printErr(allocator, "usage: knot m acl check <src> [dst] <capability>", .{});
+            ui.printHintStderr(allocator, "example: knot m acl check nova shell", .{});
             std.process.exit(2);
         }
-        const peer_q = parsed.positionals.items[0];
-        const cap = parsed.positionals.items[1];
-        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
-        defer id.deinit();
-        const rp = try p.rosterLockFile();
+        const src_q = parsed.positionals.items[0];
+        const dst_q: ?[]const u8 = if (parsed.positionals.items.len == 3) parsed.positionals.items[1] else null;
+        const cap = if (parsed.positionals.items.len == 3) parsed.positionals.items[2] else parsed.positionals.items[1];
+        if (!config_mod.isValidCapability(cap)) {
+            ui.printErr(allocator, "invalid capability: {s}", .{cap});
+            ui.printHintStderr(allocator, "valid capabilities: shell, exec, cp, vpn, proxy, pipe:<tool>, expose:<name>, *", .{});
+            std.process.exit(2);
+        }
+        const self_did = try resolveSelfDid(allocator, &p);
+        defer allocator.free(self_did);
+        const rp = try resolveMeshRosterPath(allocator, &p, parsed.getValue("net"));
         defer allocator.free(rp);
-        var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
+        var roster = try roster_mod.Roster.loadOrInit(allocator, rp, self_did);
         defer roster.deinit();
 
-        const peer = roster.findPeer(peer_q) orelse {
-            ui.printErr(allocator, "peer not found: {s}", .{peer_q});
+        const src_did: []const u8 = if (std.mem.eql(u8, src_q, "self") or std.mem.eql(u8, src_q, rt.config.node_name) or std.mem.eql(u8, src_q, self_did))
+            self_did
+        else if (roster.findPeer(src_q)) |sp|
+            sp.did
+        else {
+            ui.printErr(allocator, "source peer not found: {s}", .{src_q});
             std.process.exit(1);
         };
-        const allowed = peer.allowsCapability(&rt.config, cap);
-        const pill = try ui.badge(allocator, st, if (allowed) "ALLOW" else "DENY", if (allowed) .ok else .bad);
+        const dst_did: []const u8 = if (dst_q) |dq| blk: {
+            if (std.mem.eql(u8, dq, "self") or std.mem.eql(u8, dq, rt.config.node_name) or std.mem.eql(u8, dq, self_did)) break :blk self_did;
+            if (roster.findPeer(dq)) |dp| break :blk dp.did;
+            ui.printErr(allocator, "destination peer not found: {s}", .{dq});
+            std.process.exit(1);
+        } else self_did;
+
+        const dec = roster.evaluateAccess(&rt.config, src_did, dst_did, cap);
+        const pill = try ui.badge(allocator, st, if (dec.allowed) "ALLOW" else "DENY", if (dec.allowed) .ok else .bad);
         defer allocator.free(pill);
-        if (allowed) {
-            compat.printStdout(allocator, "{s}  {s}{s}{s} → {s}{s}{s}\n", .{
-                pill, st.bold(), peer.name, st.reset(), st.info(), cap, st.reset(),
+        const dst_label = dst_q orelse rt.config.node_name;
+        if (dec.allowed) {
+            compat.printStdout(allocator, "{s}  {s}{s}{s} → {s}{s}{s}  {s}{s}{s}  {s}({s}){s}\n", .{
+                pill,      st.bold(), src_q,      st.reset(), st.bold(),  dst_label,  st.reset(),
+                st.info(), cap,       st.reset(), st.mute(),  dec.reason, st.reset(),
             });
         } else {
-            compat.printStderr(allocator, "{s}  {s}{s}{s} → {s}{s}{s}\n", .{
-                pill, st.bold(), peer.name, st.reset(), st.bad(), cap, st.reset(),
+            compat.printStderr(allocator, "{s}  {s}{s}{s} → {s}{s}{s}  {s}{s}{s}  {s}({s}){s}\n", .{
+                pill,     st.bold(), src_q,      st.reset(), st.bold(),  dst_label,  st.reset(),
+                st.bad(), cap,       st.reset(), st.mute(),  dec.reason, st.reset(),
             });
             std.process.exit(1);
         }
@@ -789,6 +1580,562 @@ pub fn handleAcl(allocator: std.mem.Allocator, args: []const []const u8) !void {
     ui.printErr(allocator, "unknown acl subcommand: {s}", .{sub});
     ui.printHintStderr(allocator, "valid subcommands: ls, check", .{});
     std.process.exit(2);
+}
+
+fn resolveSelfDid(allocator: std.mem.Allocator, p: *const paths_mod.Paths) ![]u8 {
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    if (client.callDaemon(allocator, sock, "{\"call\":\"id\"}")) |resp| {
+        defer allocator.free(resp);
+        if (std.json.parseFromSlice(std.json.Value, allocator, resp, .{})) |pv| {
+            defer pv.deinit();
+            if (pv.value == .object) if (pv.value.object.get("result")) |rv|
+                if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .object)
+                    if (getStr(rv.array.items[0].object, "did")) |d| return allocator.dupe(u8, d);
+        } else |_| {}
+    } else |_| {}
+    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, p);
+    defer id.deinit();
+    return allocator.dupe(u8, id.did);
+}
+
+fn resolveSelector(
+    allocator: std.mem.Allocator,
+    roster: *const roster_mod.Roster,
+    self_did: []const u8,
+    cfg: *const config_mod.Config,
+    raw: []const u8,
+) ![]u8 {
+    if (roster_mod.isValidSelector(raw)) return allocator.dupe(u8, raw);
+    if (std.mem.eql(u8, raw, "self") or std.mem.eql(u8, raw, cfg.node_name) or std.mem.eql(u8, raw, self_did)) {
+        return std.fmt.allocPrint(allocator, "peer:{s}", .{self_did});
+    }
+    if (roster.findPeer(raw)) |peer| {
+        return std.fmt.allocPrint(allocator, "peer:{s}", .{peer.did});
+    }
+    return error.InvalidSelector;
+}
+
+fn formatAllowPolicyId(allocator: std.mem.Allocator, src_label: []const u8, dst_label: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "allow:");
+    for (src_label) |c| {
+        if (out.items.len >= 30) break;
+        const ok = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+        try out.append(allocator, if (ok) c else '_');
+    }
+    try out.appendSlice(allocator, "->");
+    for (dst_label) |c| {
+        if (out.items.len >= 62) break;
+        const ok = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+        try out.append(allocator, if (ok) c else '_');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn submitPolicySet(
+    allocator: std.mem.Allocator,
+    p: *const paths_mod.Paths,
+    mesh_q: ?[]const u8,
+    params: roster_mod.Roster.PolicyParams,
+) !void {
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    var nbuf: [32]u8 = undefined;
+    try req.appendSlice(allocator, "{\"call\":\"admin.policy.set\",\"arg\":{\"mesh\":");
+    try wire.jsonEscapeAppend(allocator, &req, mesh_q orelse "");
+    try req.appendSlice(allocator, ",\"id\":");
+    try wire.jsonEscapeAppend(allocator, &req, params.id);
+    try req.appendSlice(allocator, ",\"src\":");
+    try wire.jsonEscapeAppend(allocator, &req, params.src);
+    try req.appendSlice(allocator, ",\"dst\":");
+    try wire.jsonEscapeAppend(allocator, &req, params.dst);
+    try req.appendSlice(allocator, ",\"both\":");
+    try req.appendSlice(allocator, if (params.both) "true" else "false");
+    try req.appendSlice(allocator, ",\"expires_at\":");
+    try req.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{params.expires_at}));
+    try req.appendSlice(allocator, ",\"allow\":[");
+    for (params.allow, 0..) |c, ci| {
+        if (ci > 0) try req.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, &req, c);
+    }
+    try req.appendSlice(allocator, "]}}");
+
+    if (client.callDaemon(allocator, sock, req.items)) |resp| {
+        defer allocator.free(resp);
+        if (client.daemonReplyError(allocator, resp)) |err_msg| {
+            defer allocator.free(err_msg);
+            ui.printErr(allocator, "policy update failed: {s}", .{err_msg});
+            std.process.exit(1);
+        }
+        return;
+    } else |_| {}
+
+    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, p);
+    defer id.deinit();
+    const rp = try resolveMeshRosterPath(allocator, p, mesh_q);
+    defer allocator.free(rp);
+    const lock = compat.FileLock.acquire(allocator, rp);
+    defer if (lock) |l| l.release();
+    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
+    defer roster.deinit();
+    var att = try roster.issuePolicySet(&id, params);
+    att.deinit(allocator);
+    try roster.save(rp);
+}
+
+fn submitPolicyDel(
+    allocator: std.mem.Allocator,
+    p: *const paths_mod.Paths,
+    mesh_q: ?[]const u8,
+    policy_id: []const u8,
+) !void {
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    try req.appendSlice(allocator, "{\"call\":\"admin.policy.del\",\"arg\":{\"mesh\":");
+    try wire.jsonEscapeAppend(allocator, &req, mesh_q orelse "");
+    try req.appendSlice(allocator, ",\"id\":");
+    try wire.jsonEscapeAppend(allocator, &req, policy_id);
+    try req.appendSlice(allocator, "}}");
+
+    if (client.callDaemon(allocator, sock, req.items)) |resp| {
+        defer allocator.free(resp);
+        if (client.daemonReplyError(allocator, resp)) |err_msg| {
+            defer allocator.free(err_msg);
+            ui.printErr(allocator, "policy delete failed: {s}", .{err_msg});
+            std.process.exit(1);
+        }
+        return;
+    } else |_| {}
+
+    var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, p);
+    defer id.deinit();
+    const rp = try resolveMeshRosterPath(allocator, p, mesh_q);
+    defer allocator.free(rp);
+    const lock = compat.FileLock.acquire(allocator, rp);
+    defer if (lock) |l| l.release();
+    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
+    defer roster.deinit();
+    var att = try roster.issuePolicyDel(&id, policy_id);
+    att.deinit(allocator);
+    try roster.save(rp);
+}
+
+pub fn handleAllow(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{ "config", "net", "cap", "allow", "for", "expires" });
+    defer parsed.deinit();
+    if (parsed.positionals.items.len < 2) {
+        ui.printErr(allocator, "usage: knot m allow <src> <dst> [--net MESH] [--cap shell,cp] [--both] [--for DUR]", .{});
+        std.process.exit(2);
+    }
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+    defer rt.deinit();
+    const net_filter = parsed.getValue("net");
+    const self_did = try resolveSelfDid(allocator, &p);
+    defer allocator.free(self_did);
+    const rp = try resolveMeshRosterPath(allocator, &p, net_filter);
+    defer allocator.free(rp);
+    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, self_did);
+    defer roster.deinit();
+
+    const src_arg = parsed.positionals.items[0];
+    const dst_arg = parsed.positionals.items[1];
+    const src_sel = resolveSelector(allocator, &roster, self_did, &rt.config, src_arg) catch {
+        ui.printErr(allocator, "unknown source selector or peer: {s}", .{src_arg});
+        std.process.exit(1);
+    };
+    defer allocator.free(src_sel);
+    const dst_sel = resolveSelector(allocator, &roster, self_did, &rt.config, dst_arg) catch {
+        ui.printErr(allocator, "unknown destination selector or peer: {s}", .{dst_arg});
+        std.process.exit(1);
+    };
+    defer allocator.free(dst_sel);
+
+    const caps_csv = parsed.getValue("cap") orelse parsed.getValue("allow") orelse "shell,exec,cp";
+    var caps = try splitCsv(allocator, caps_csv);
+    defer freeSliceList(allocator, &caps);
+    for (caps.items) |c| {
+        if (!config_mod.isValidCapability(c)) {
+            ui.printErr(allocator, "invalid capability: {s}", .{c});
+            ui.printHintStderr(allocator, "valid: shell, exec, cp, vpn, proxy, pipe:<tool>, pipe:*, expose:<name>, *", .{});
+            std.process.exit(2);
+        }
+    }
+
+    const dur_label = parsed.getValue("for") orelse parsed.getValue("expires");
+    const expires_at: i64 = if (dur_label) |dl| compat.nowSec() + try invite_mod.parseTtlSec(dl) else 0;
+    const pid = try formatAllowPolicyId(allocator, src_arg, dst_arg);
+    defer allocator.free(pid);
+
+    try submitPolicySet(allocator, &p, net_filter, .{
+        .id = pid,
+        .src = src_sel,
+        .dst = dst_sel,
+        .both = parsed.hasFlag("both"),
+        .allow = caps.items,
+        .expires_at = expires_at,
+    });
+
+    const st = ui.Style.init();
+    const arrow = if (parsed.hasFlag("both")) "↔" else "→";
+    if (dur_label) |dl| {
+        ui.printOk(allocator, "allowed {s}{s}{s} {s} {s}{s}{s} ({s}) for {s}  [{s}]", .{
+            st.bold(), src_arg, st.reset(), arrow, st.bold(), dst_arg, st.reset(), caps_csv, dl, pid,
+        });
+    } else {
+        ui.printOk(allocator, "allowed {s}{s}{s} {s} {s}{s}{s} ({s})  [{s}]", .{
+            st.bold(), src_arg, st.reset(), arrow, st.bold(), dst_arg, st.reset(), caps_csv, pid,
+        });
+    }
+}
+
+pub fn handleDeny(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{ "config", "net" });
+    defer parsed.deinit();
+    if (parsed.positionals.items.len < 2) {
+        ui.printErr(allocator, "usage: knot m deny <src> <dst> [--net MESH]", .{});
+        std.process.exit(2);
+    }
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    const pid = try formatAllowPolicyId(allocator, parsed.positionals.items[0], parsed.positionals.items[1]);
+    defer allocator.free(pid);
+    try submitPolicyDel(allocator, &p, parsed.getValue("net"), pid);
+    ui.printOk(allocator, "revoked policy {s}", .{pid});
+}
+
+pub fn handlePolicy(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    const sub = if (args.len > 0) args[0] else "ls";
+    const rest = if (args.len > 0) args[1..] else args;
+
+    var parsed = try cli.parse(allocator, rest, &.{ "config", "net", "from", "to", "allow", "cap", "for", "expires" });
+    defer parsed.deinit();
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+    defer rt.deinit();
+    const net_filter = parsed.getValue("net");
+    const self_did = try resolveSelfDid(allocator, &p);
+    defer allocator.free(self_did);
+    const rp = try resolveMeshRosterPath(allocator, &p, net_filter);
+    defer allocator.free(rp);
+    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, self_did);
+    defer roster.deinit();
+    const st = ui.Style.init();
+
+    if (std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "list")) {
+        const show_all = parsed.hasFlag("all");
+        const now_sec = compat.nowSec();
+        if (parsed.hasFlag("json")) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            var nbuf: [32]u8 = undefined;
+            try out.append(allocator, '[');
+            var first = true;
+            for (roster.policies.items) |pol| {
+                if (!show_all and !pol.isActive(now_sec)) continue;
+                if (!first) try out.append(allocator, ',');
+                first = false;
+                try out.appendSlice(allocator, "{\"id\":");
+                try wire.jsonEscapeAppend(allocator, &out, pol.id);
+                try out.appendSlice(allocator, ",\"src\":");
+                try wire.jsonEscapeAppend(allocator, &out, pol.src);
+                try out.appendSlice(allocator, ",\"dst\":");
+                try wire.jsonEscapeAppend(allocator, &out, pol.dst);
+                try out.appendSlice(allocator, ",\"both\":");
+                try out.appendSlice(allocator, if (pol.both) "true" else "false");
+                try out.appendSlice(allocator, ",\"deleted\":");
+                try out.appendSlice(allocator, if (pol.deleted) "true" else "false");
+                try out.appendSlice(allocator, ",\"expires_at\":");
+                try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{pol.expires_at}));
+                try out.appendSlice(allocator, ",\"allow\":[");
+                for (pol.allow.items, 0..) |c, ci| {
+                    if (ci > 0) try out.append(allocator, ',');
+                    try wire.jsonEscapeAppend(allocator, &out, c);
+                }
+                try out.appendSlice(allocator, "]}");
+            }
+            try out.appendSlice(allocator, "]\n");
+            compat.writeStdout(out.items);
+            return;
+        }
+
+        var count: usize = 0;
+        for (roster.policies.items) |pol| {
+            if (show_all or pol.isActive(now_sec)) count += 1;
+        }
+        var cbuf: [24]u8 = undefined;
+        ui.printHeadingBadge(
+            allocator,
+            "knot m policy",
+            std.fmt.bufPrint(&cbuf, "{d} policies", .{count}) catch "policies",
+            .accent,
+            "signed mesh directional rules",
+        );
+        compat.writeStdout("\n");
+        if (count == 0) {
+            ui.printHint(allocator, "no signed policies yet (implicit default: role:admin -> * allowing *)", .{});
+            ui.printHint(allocator, "add one: knot m policy add servers-net --from group:servers --to group:servers --both --allow vpn,proxy", .{});
+            return;
+        }
+
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |s| allocator.free(s);
+            owned.deinit(allocator);
+        }
+        var rows = try allocator.alloc([5][]const u8, count);
+        defer allocator.free(rows);
+        var slices: std.ArrayList([]const []const u8) = .empty;
+        defer slices.deinit(allocator);
+        var idx: usize = 0;
+        for (roster.policies.items) |pol| {
+            if (!show_all and !pol.isActive(now_sec)) continue;
+            const id_c = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ st.bold(), st.accent(), pol.id, st.reset() });
+            try owned.append(allocator, id_c);
+            const arrow = if (pol.both) "↔" else "→";
+            const rule_c = try std.fmt.allocPrint(allocator, "{s} {s} {s}", .{ pol.src, arrow, pol.dst });
+            try owned.append(allocator, rule_c);
+            const allow_j = try std.mem.join(allocator, ",", pol.allow.items);
+            defer allocator.free(allow_j);
+            const allow_c = try ui.paint(allocator, st, st.ok(), allow_j);
+            try owned.append(allocator, allow_c);
+            const exp_s = if (pol.deleted)
+                try ui.paint(allocator, st, st.bad(), "deleted")
+            else if (pol.expires_at == 0)
+                try allocator.dupe(u8, "permanent")
+            else if (pol.isExpired(now_sec))
+                try ui.paint(allocator, st, st.warn(), "expired")
+            else blk: {
+                const rem = pol.expires_at - now_sec;
+                break :blk try std.fmt.allocPrint(allocator, "in {d}s", .{rem});
+            };
+            try owned.append(allocator, exp_s);
+            var did_buf: [40]u8 = undefined;
+            const iss_s = try allocator.dupe(u8, ui.shortenDid(&did_buf, pol.issuer_did));
+            try owned.append(allocator, iss_s);
+            rows[idx] = .{ id_c, rule_c, allow_c, exp_s, iss_s };
+            try slices.append(allocator, &rows[idx]);
+            idx += 1;
+        }
+        ui.printTable(allocator, &.{ "ID", "DIRECTION", "ALLOW", "EXPIRES", "ISSUER" }, slices.items);
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "add") or std.mem.eql(u8, sub, "set")) {
+        if (parsed.positionals.items.len < 1) {
+            ui.printErr(allocator, "usage: knot m policy add <id> --from SEL --to SEL --allow CSV [--both] [--for DUR]", .{});
+            std.process.exit(2);
+        }
+        const pid = parsed.positionals.items[0];
+        if (!roster_mod.isValidPolicyId(pid)) {
+            ui.printErr(allocator, "invalid policy id: {s}", .{pid});
+            std.process.exit(2);
+        }
+        const from_raw = parsed.getValue("from") orelse {
+            ui.printErr(allocator, "missing --from selector", .{});
+            std.process.exit(2);
+        };
+        const to_raw = parsed.getValue("to") orelse {
+            ui.printErr(allocator, "missing --to selector", .{});
+            std.process.exit(2);
+        };
+        const allow_raw = parsed.getValue("allow") orelse parsed.getValue("cap") orelse {
+            ui.printErr(allocator, "missing --allow capabilities", .{});
+            std.process.exit(2);
+        };
+        const src_sel = resolveSelector(allocator, &roster, self_did, &rt.config, from_raw) catch {
+            ui.printErr(allocator, "invalid --from selector or peer: {s}", .{from_raw});
+            std.process.exit(2);
+        };
+        defer allocator.free(src_sel);
+        const dst_sel = resolveSelector(allocator, &roster, self_did, &rt.config, to_raw) catch {
+            ui.printErr(allocator, "invalid --to selector or peer: {s}", .{to_raw});
+            std.process.exit(2);
+        };
+        defer allocator.free(dst_sel);
+        var caps = try splitCsv(allocator, allow_raw);
+        defer freeSliceList(allocator, &caps);
+        for (caps.items) |c| {
+            if (!config_mod.isValidCapability(c)) {
+                ui.printErr(allocator, "invalid capability: {s}", .{c});
+                std.process.exit(2);
+            }
+        }
+        const dur_label = parsed.getValue("for") orelse parsed.getValue("expires");
+        const expires_at: i64 = if (dur_label) |dl| compat.nowSec() + try invite_mod.parseTtlSec(dl) else 0;
+        try submitPolicySet(allocator, &p, net_filter, .{
+            .id = pid,
+            .src = src_sel,
+            .dst = dst_sel,
+            .both = parsed.hasFlag("both"),
+            .allow = caps.items,
+            .expires_at = expires_at,
+        });
+        ui.printOk(allocator, "saved signed policy {s} ({s} {s} {s}: {s})", .{
+            pid,     src_sel,
+            if (parsed.hasFlag("both")) "↔" else "→",
+            dst_sel, allow_raw,
+        });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "rm") or std.mem.eql(u8, sub, "del")) {
+        if (parsed.positionals.items.len < 1) {
+            ui.printErr(allocator, "usage: knot m policy rm <id> [--net MESH]", .{});
+            std.process.exit(2);
+        }
+        try submitPolicyDel(allocator, &p, net_filter, parsed.positionals.items[0]);
+        ui.printOk(allocator, "deleted signed policy {s}", .{parsed.positionals.items[0]});
+        return;
+    }
+
+    ui.printErr(allocator, "unknown policy subcommand: {s}", .{sub});
+    ui.printHintStderr(allocator, "valid subcommands: ls, add, rm", .{});
+    std.process.exit(2);
+}
+
+pub fn handleGroup(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{ "config", "net" });
+    defer parsed.deinit();
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    const net_filter = parsed.getValue("net");
+    const self_did = try resolveSelfDid(allocator, &p);
+    defer allocator.free(self_did);
+    const rp = try resolveMeshRosterPath(allocator, &p, net_filter);
+    defer allocator.free(rp);
+    var roster = try roster_mod.Roster.loadOrInit(allocator, rp, self_did);
+    defer roster.deinit();
+    const st = ui.Style.init();
+
+    if (parsed.positionals.items.len == 0 or std.mem.eql(u8, parsed.positionals.items[0], "ls")) {
+        ui.printHeadingBadge(allocator, "knot m group", "groups", .accent, "peer group memberships");
+        compat.writeStdout("\n");
+        var shown: usize = 0;
+        for (roster.peers.items) |peer| {
+            if (!peer.isActive(compat.nowSec())) continue;
+            const g_str = if (peer.tags.items.len > 0) try std.mem.join(allocator, ", ", peer.tags.items) else try allocator.dupe(u8, "-");
+            defer allocator.free(g_str);
+            compat.printStdout(allocator, "  {s}{s:<14}{s}  {s}{s:<6}{s}  {s}\n", .{
+                st.bold(), peer.name, st.reset(), st.mute(), peer.role.asStr(), st.reset(), g_str,
+            });
+            shown += 1;
+        }
+        if (shown == 0) ui.printHint(allocator, "no active peers in roster", .{});
+        return;
+    }
+
+    if (parsed.positionals.items.len < 3) {
+        ui.printErr(allocator, "usage: knot m group <ls | <peer> <set|add|rm> <groups>>", .{});
+        std.process.exit(2);
+    }
+    const peer_q = parsed.positionals.items[0];
+    const op = parsed.positionals.items[1];
+    const csv = parsed.positionals.items[2];
+    const peer = roster.findPeer(peer_q) orelse {
+        ui.printErr(allocator, "peer not found: {s}", .{peer_q});
+        std.process.exit(1);
+    };
+
+    var input_groups = try splitCsv(allocator, csv);
+    defer freeSliceList(allocator, &input_groups);
+    var next_groups: std.ArrayList([]u8) = .empty;
+    defer freeSliceList(allocator, &next_groups);
+
+    if (std.mem.eql(u8, op, "set")) {
+        for (input_groups.items) |g| try next_groups.append(allocator, try allocator.dupe(u8, g));
+    } else if (std.mem.eql(u8, op, "add")) {
+        for (peer.tags.items) |g| try next_groups.append(allocator, try allocator.dupe(u8, g));
+        for (input_groups.items) |g| {
+            var exists = false;
+            for (next_groups.items) |eg| if (std.mem.eql(u8, eg, g)) {
+                exists = true;
+                break;
+            };
+            if (!exists) try next_groups.append(allocator, try allocator.dupe(u8, g));
+        }
+    } else if (std.mem.eql(u8, op, "rm")) {
+        for (peer.tags.items) |g| {
+            var drop = false;
+            for (input_groups.items) |rg| if (std.mem.eql(u8, rg, g)) {
+                drop = true;
+                break;
+            };
+            if (!drop) try next_groups.append(allocator, try allocator.dupe(u8, g));
+        }
+    } else {
+        ui.printErr(allocator, "unknown group operation: {s} (expected set, add, or rm)", .{op});
+        std.process.exit(2);
+    }
+
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    try req.appendSlice(allocator, "{\"call\":\"admin.group.set\",\"arg\":{\"mesh\":");
+    try wire.jsonEscapeAppend(allocator, &req, net_filter orelse "");
+    try req.appendSlice(allocator, ",\"peer\":");
+    try wire.jsonEscapeAppend(allocator, &req, peer.did);
+    try req.appendSlice(allocator, ",\"groups\":[");
+    for (next_groups.items, 0..) |g, gi| {
+        if (gi > 0) try req.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, &req, g);
+    }
+    try req.appendSlice(allocator, "]}}");
+
+    var updated_via_daemon = false;
+    if (client.callDaemon(allocator, sock, req.items)) |resp| {
+        defer allocator.free(resp);
+        if (client.daemonReplyError(allocator, resp)) |err_msg| {
+            defer allocator.free(err_msg);
+            ui.printErr(allocator, "group update failed: {s}", .{err_msg});
+            std.process.exit(1);
+        }
+        updated_via_daemon = true;
+    } else |_| {}
+
+    if (!updated_via_daemon) {
+        const lock = compat.FileLock.acquire(allocator, rp);
+        defer if (lock) |l| l.release();
+        var fresh_roster = try roster_mod.Roster.loadOrInit(allocator, rp, self_did);
+        defer fresh_roster.deinit();
+        const fresh_peer = fresh_roster.findPeer(peer_q) orelse return error.PeerNotFound;
+        var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
+        defer id.deinit();
+        const peer_did = try allocator.dupe(u8, fresh_peer.did);
+        defer allocator.free(peer_did);
+        const peer_name = try allocator.dupe(u8, fresh_peer.name);
+        defer allocator.free(peer_name);
+        var att = try fresh_roster.issue(&id, .{
+            .action = .update,
+            .subject_did = peer_did,
+            .subject_name = peer_name,
+            .role = fresh_peer.role,
+            .tags = next_groups.items,
+            .allow = fresh_peer.allow.items,
+            .overlay_ipv4 = fresh_peer.overlay_ipv4,
+            .overlay_ipv6 = fresh_peer.overlay_ipv6,
+            .endpoints = fresh_peer.endpoints.items,
+            .subnets = fresh_peer.subnets.items,
+            .exit_node = fresh_peer.exit_node,
+            .expires_at = fresh_peer.expires_at,
+            .clear_tags = true,
+        });
+        att.deinit(allocator);
+        try fresh_roster.save(rp);
+    }
+
+    const joined = if (next_groups.items.len > 0) try std.mem.join(allocator, ",", next_groups.items) else try allocator.dupe(u8, "(none)");
+    defer allocator.free(joined);
+    ui.printOk(allocator, "updated groups for {s}: {s}", .{ peer_q, joined });
 }
 
 pub fn handlePing(allocator: std.mem.Allocator, args: []const []const u8) !void {

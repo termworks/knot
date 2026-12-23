@@ -4,6 +4,7 @@ const config_mod = @import("../core/lua/config.zig");
 const identity_mod = @import("../mesh/identity.zig");
 const roster_mod = @import("../mesh/roster.zig");
 const invite_mod = @import("../mesh/invite.zig");
+const mesh_store_mod = @import("../mesh/mesh_store.zig");
 const wire = @import("../mesh/wire.zig");
 const qs = @import("../mesh/quic_session.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
@@ -12,6 +13,7 @@ const pipe = @import("../broker/pipe.zig");
 const forward = @import("../proxy/forward.zig");
 const socks5 = @import("../proxy/socks5.zig");
 const relay = @import("../mesh/relay.zig");
+const bridge_mod = @import("../mesh/bridge.zig");
 const ice_mod = @import("../mesh/ice.zig");
 const vpn_tun = @import("../vpn/tun.zig");
 
@@ -19,13 +21,14 @@ pub const ExtraStreamHandler = *const fn (ctx: ?*anyopaque, session: *qs.PeerSes
 
 pub const StreamDispatcher = struct {
     allocator: std.mem.Allocator,
-    ssh_streams: std.ArrayList(*link.ActiveSshStream) = .empty,
+    shell_streams: std.ArrayList(*link.ActiveShellStream) = .empty,
     pty_pool: link.PtySessionPool,
     pipe_streams: std.ArrayList(*pipe.ActivePipeStream) = .empty,
     proxy_streams: std.ArrayList(*forward.ActiveProxyStream) = .empty,
     reverse_pool: forward.ReverseListenerPool,
     relay_service: relay.RelayService,
     relay_client: relay.RelayClient,
+    bridge_disp: bridge_mod.BridgeDispatcher,
     ice_mgr: ice_mod.IceManager,
     vpn_engine: ?*vpn_tun.VpnEngine = null,
     mgr_ref: ?*peer_mgr.PeerManager = null,
@@ -43,14 +46,15 @@ pub const StreamDispatcher = struct {
             .reverse_pool = forward.ReverseListenerPool.init(allocator),
             .relay_service = relay.RelayService.init(allocator),
             .relay_client = relay.RelayClient.init(allocator),
+            .bridge_disp = bridge_mod.BridgeDispatcher.init(allocator),
             .ice_mgr = ice_mod.IceManager.init(allocator, 7443) catch unreachable,
         };
     }
 
-    pub const MAX_SSH_STREAMS: usize = 32;
+    pub const MAX_SHELL_STREAMS: usize = 32;
     pub const MAX_PIPE_STREAMS: usize = 32;
     pub const MAX_PROXY_STREAMS: usize = 64;
-    pub const MAX_PER_PEER_SSH: usize = 8;
+    pub const MAX_PER_PEER_SHELL: usize = 8;
     pub const MAX_PER_PEER_PIPE: usize = 8;
     pub const MAX_PER_PEER_PROXY: usize = 16;
 
@@ -66,9 +70,10 @@ pub const StreamDispatcher = struct {
             m.on_roster_changed = null;
             m.on_pump_relays = null;
             m.is_relay_local_port = null;
+            m.match_e2e_intro_tunnel = null;
         }
-        for (self.ssh_streams.items) |s| s.deinit();
-        self.ssh_streams.deinit(self.allocator);
+        for (self.shell_streams.items) |s| s.deinit();
+        self.shell_streams.deinit(self.allocator);
         self.pty_pool.deinit();
         for (self.pipe_streams.items) |p| p.deinit();
         self.pipe_streams.deinit(self.allocator);
@@ -77,6 +82,7 @@ pub const StreamDispatcher = struct {
         self.reverse_pool.deinit();
         self.relay_service.deinit();
         self.relay_client.deinit();
+        self.bridge_disp.deinit();
         self.ice_mgr.deinit();
     }
 
@@ -95,12 +101,13 @@ pub const StreamDispatcher = struct {
         mgr.on_roster_changed = onRosterChangedCallback;
         mgr.on_pump_relays = onPumpRelaysCallback;
         mgr.is_relay_local_port = isRelayLocalPortCallback;
+        mgr.match_e2e_intro_tunnel = matchE2eIntroTunnelCallback;
     }
 
     fn onRosterChangedCallback(ctx: ?*anyopaque) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
         if (self.vpn_engine) |ve| {
-            if (self.mgr_ref) |m| ve.syncRoutes(m.roster, m.identity.did) catch {};
+            if (self.mgr_ref) |m| ve.syncRoutesFromMgr(m) catch {};
         }
     }
 
@@ -112,6 +119,11 @@ pub const StreamDispatcher = struct {
     fn isRelayLocalPortCallback(ctx: ?*anyopaque, port: u16) bool {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return false));
         return self.relay_client.isTunnelLocalPort(port);
+    }
+
+    fn matchE2eIntroTunnelCallback(ctx: ?*anyopaque, port: u16, src_did: ?[]const u8, voucher_did: ?[]const u8) bool {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return false));
+        return self.relay_client.matchE2eIntroTunnel(port, src_did, voucher_did);
     }
 
     fn onSessionOpenedCallback(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
@@ -129,11 +141,12 @@ pub const StreamDispatcher = struct {
         if (self.on_peer_down) |cb| cb(self.lifecycle_ctx, dead);
         self.relay_service.dropSession(dead);
         self.relay_client.dropSession(dead);
+        self.bridge_disp.dropSession(dead);
         var i: usize = 0;
-        while (i < self.ssh_streams.items.len) {
-            if (self.ssh_streams.items[i].session == dead) {
-                self.ssh_streams.items[i].deinit();
-                _ = self.ssh_streams.orderedRemove(i);
+        while (i < self.shell_streams.items.len) {
+            if (self.shell_streams.items[i].session == dead) {
+                self.shell_streams.items[i].deinit();
+                _ = self.shell_streams.orderedRemove(i);
             } else i += 1;
         }
         i = 0;
@@ -150,9 +163,9 @@ pub const StreamDispatcher = struct {
                 _ = self.proxy_streams.orderedRemove(i);
             } else i += 1;
         }
-        // Purge detached PTYs and reverse listeners immediately if peer is revoked or expired.
+        // Purge detached PTYs and reverse listeners immediately if peer is revoked, expired, intro, or untrusted.
         if (self.mgr_ref) |m| {
-            if (m.roster.isRevokedDid(dead.peer_did) or m.roster.isExpiredDid(dead.peer_did)) {
+            if (dead.isIntroSession() or m.isRevokedDid(dead.peer_did) or m.isExpiredDid(dead.peer_did) or !m.isTrustedDid(dead.peer_did)) {
                 self.pty_pool.purgePeer(dead.peer_did);
                 self.reverse_pool.purgePeer(dead.peer_did);
             }
@@ -172,7 +185,11 @@ pub const StreamDispatcher = struct {
     fn onRawUdpCallback(ctx: ?*anyopaque, fd: std.posix.socket_t, data: []const u8, src: std.posix.sockaddr.storage) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
         if (!self.ice_mgr.handleStunPacket(fd, data, src)) {
-            self.relay_service.handleRawUdp(fd, data, src);
+            if (self.mgr_ref) |m| {
+                self.relay_service.handleRawUdpWithMgr(m, fd, data, src);
+            } else {
+                self.relay_service.handleRawUdp(fd, data, src);
+            }
         }
     }
 
@@ -183,7 +200,7 @@ pub const StreamDispatcher = struct {
             if (m.config.node_role == .relay and kind != .relay) {
                 const allow_proxy = (kind == .proxy and m.config.exposes.items.len > 0);
                 if (!allow_proxy) {
-                    if (kind == .ssh) {
+                    if (kind == .shell) {
                         link.sendAccessDenied(&session.transport, stream_id);
                     }
                     session.transport.closeStream(stream_id) catch {};
@@ -192,17 +209,17 @@ pub const StreamDispatcher = struct {
             }
         }
         switch (kind) {
-            .ssh => {
+            .shell => {
                 var per_peer: usize = 0;
-                for (self.ssh_streams.items) |it| if (it.session == session) {
+                for (self.shell_streams.items) |it| if (it.session == session) {
                     per_peer += 1;
                 };
-                if (self.ssh_streams.items.len >= MAX_SSH_STREAMS or per_peer >= MAX_PER_PEER_SSH) {
+                if (self.shell_streams.items.len >= MAX_SHELL_STREAMS or per_peer >= MAX_PER_PEER_SHELL) {
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
-                const s = link.ActiveSshStream.initWithPool(self.allocator, session, stream_id, &self.pty_pool) catch return;
-                self.ssh_streams.append(self.allocator, s) catch s.deinit();
+                const s = link.ActiveShellStream.initWithPool(self.allocator, session, stream_id, &self.pty_pool) catch return;
+                self.shell_streams.append(self.allocator, s) catch s.deinit();
             },
             .pipe => {
                 var per_peer: usize = 0;
@@ -233,17 +250,22 @@ pub const StreamDispatcher = struct {
                 if (is_relay_node) {
                     self.relay_service.acceptStream(session, stream_id);
                 } else {
-                    const from_relay = if (self.mgr_ref) |m| blk: {
-                        if (m.roster.findPeerByDid(session.peer_did)) |p| {
-                            if (p.role == .relay and p.isActive(compat.nowSec())) break :blk true;
-                        }
-                        break :blk m.findRelaySession() == session;
-                    } else false;
-                    if (!from_relay) {
+                    const from_trusted = if (self.mgr_ref) |m|
+                        m.isTrustedDid(session.peer_did) or m.findRelaySession() == session
+                    else
+                        false;
+                    if (!from_trusted) {
                         session.transport.closeStream(stream_id) catch {};
                         return;
                     }
                     self.relay_client.acceptIncomingBridge(session, stream_id);
+                }
+            },
+            .bridge => {
+                if (self.mgr_ref) |m| {
+                    self.bridge_disp.acceptStream(m, session, stream_id);
+                } else {
+                    session.transport.closeStream(stream_id) catch {};
                 }
             },
             else => {
@@ -258,11 +280,11 @@ pub const StreamDispatcher = struct {
 
     pub fn tick(self: *StreamDispatcher, mgr: *peer_mgr.PeerManager) void {
         var i: usize = 0;
-        while (i < self.ssh_streams.items.len) {
-            const s = self.ssh_streams.items[i];
+        while (i < self.shell_streams.items.len) {
+            const s = self.shell_streams.items[i];
             if (!s.tick(mgr)) {
                 s.deinit();
-                _ = self.ssh_streams.orderedRemove(i);
+                _ = self.shell_streams.orderedRemove(i);
             } else {
                 i += 1;
             }
@@ -291,6 +313,7 @@ pub const StreamDispatcher = struct {
         self.relay_service.tick(mgr);
         self.relay_client.tick(mgr, &self.ice_mgr);
         self.relay_client.pumpTunnels(mgr);
+        self.bridge_disp.tick(mgr);
 
         // Dial any newly established blind relay tunnels.
         var dial_tunnels: std.ArrayList(struct { did: []u8, port: u16 }) = .empty;
@@ -347,7 +370,7 @@ pub const StreamDispatcher = struct {
     }
 };
 
-test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUIC port" {
+test "Slice 2 gate: shell exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUIC port" {
     const allocator = std.testing.allocator;
 
     var id_srv = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x51));
@@ -453,7 +476,7 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
     defer allocator.free(srv_addr);
     const sess = try mgr_cli.dial(srv_addr, null, 2000);
 
-    // 1. Non-interactive SSH exec over QUIC stream 0x10.
+    // 1. Non-interactive shell exec over QUIC stream 0x10.
     var ex = try link.clientExec(allocator, &mgr_cli, sess, "/tmp", "echo knot-quic-exec && pwd", 4000);
     defer ex.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), ex.exit_code);
@@ -474,7 +497,7 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
     // 1c. 0x16 SIGINT signal terminates a remote exec child cleanly.
     {
         const sig_sid = try sess.transport.openStream();
-        try sess.transport.sendOnStream(sig_sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+        try sess.transport.sendOnStream(sig_sid, &[_]u8{@backingInt(wire.StreamKind.shell)});
         const sreq = try link.encodeExecReqExt(allocator, "/tmp", "echo ready; sleep 30", .{});
         defer allocator.free(sreq);
         try link.sendStreamFrame(&sess.transport, sig_sid, .req_exec, sreq);
@@ -519,7 +542,7 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
     // 2b. Resumable PTY: detach on stream close, keep running & buffering, resume with exact byte offset!
     {
         const sid1 = try sess.transport.openStream();
-        try sess.transport.sendOnStream(sid1, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+        try sess.transport.sendOnStream(sid1, &[_]u8{@backingInt(wire.StreamKind.shell)});
         const preq = try link.encodePtyReqExt(allocator, .{ .rows = 30, .cols = 100, .xpixel = 1200, .ypixel = 720 }, "xterm-256color", "/tmp", "", .{
             .xpixel = 1200,
             .ypixel = 720,
@@ -579,7 +602,7 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
 
         // Reconnect from same peer with resume_id + last_rx_seq and verify lossless replay + exit 0.
         const sid2 = try sess.transport.openStream();
-        try sess.transport.sendOnStream(sid2, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+        try sess.transport.sendOnStream(sid2, &[_]u8{@backingInt(wire.StreamKind.shell)});
         const rreq = try link.encodePtyReqExt(allocator, .{ .rows = 30, .cols = 100, .xpixel = 1200, .ypixel = 720 }, "xterm-256color", "/tmp", "", .{
             .xpixel = 1200,
             .ypixel = 720,
@@ -707,7 +730,7 @@ test "Slice 2 gate: SSH exec, PTY, 2MiB cp, and >1MiB Landlock pipe over one QUI
 
         // cp_stat_req on forbidden path returns uniform exists=false (no existence oracle).
         const stat_sid = try sess.transport.openStream();
-        try sess.transport.sendOnStream(stat_sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+        try sess.transport.sendOnStream(stat_sid, &[_]u8{@backingInt(wire.StreamKind.shell)});
         try link.sendStreamFrame(&sess.transport, stat_sid, .cp_stat_req, "/var/lib/knot/node.key");
         var stat_rx: std.ArrayList(u8) = .empty;
         defer stat_rx.deinit(allocator);
@@ -1012,22 +1035,40 @@ test "3-node relay-signaled libdice STUN + ICE hole-punch establishes direct P2P
     disp_nova.attach(&mgr_nova);
     disp_nova.ice_mgr.allow_loopback_ice = true;
 
-    // Mint invites on gate for tron and nova.
-    var tok_tron = try invite_mod.mintInvite(allocator, &id_gate, .{
-        .inviter_addr = mgr_gate.listen_addr,
-        .name = "tron",
-        .allow = &.{"*"},
+    // Admin (tron) bootstraps roster with itself (admin), gate (relay), and nova (peer) without peer endpoints.
+    var a_t = try r_tron.issue(&id_tron, .{
+        .action = .trust,
+        .subject_did = id_tron.did,
+        .subject_pq_pub = id_tron.pq_pub_bytes,
+        .subject_name = "tron",
+        .role = .admin,
     });
-    defer tok_tron.deinit(allocator);
-    try inv_gate.add(try tok_tron.clone(allocator));
-
-    var tok_nova = try invite_mod.mintInvite(allocator, &id_gate, .{
-        .inviter_addr = mgr_gate.listen_addr,
-        .name = "nova",
-        .allow = &.{"*"},
+    a_t.deinit(allocator);
+    var a_g = try r_tron.issue(&id_tron, .{
+        .action = .trust,
+        .subject_did = id_gate.did,
+        .subject_pq_pub = id_gate.pq_pub_bytes,
+        .subject_name = "gate",
+        .role = .relay,
+        .endpoints = &.{mgr_gate.listen_addr},
     });
-    defer tok_nova.deinit(allocator);
-    try inv_gate.add(try tok_nova.clone(allocator));
+    a_g.deinit(allocator);
+    var a_n = try r_tron.issue(&id_tron, .{
+        .action = .trust,
+        .subject_did = id_nova.did,
+        .subject_pq_pub = id_nova.pq_pub_bytes,
+        .subject_name = "nova",
+        .role = .peer,
+    });
+    a_n.deinit(allocator);
+    const snap_r = try r_tron.toJson(allocator);
+    defer allocator.free(snap_r);
+    var mg = try r_gate.mergeJson(snap_r, true);
+    for (mg.revoked_dids.items) |d| allocator.free(d);
+    mg.revoked_dids.deinit(allocator);
+    var mn = try r_nova.mergeJson(snap_r, true);
+    for (mn.revoked_dids.items) |d| allocator.free(d);
+    mn.revoked_dids.deinit(allocator);
 
     var stop = std.atomic.Value(bool).init(false);
     const LoopCtx = struct {
@@ -1048,9 +1089,9 @@ test "3-node relay-signaled libdice STUN + ICE hole-punch establishes direct P2P
         th_gate.join();
     }
 
-    // Both tron and nova join ONLY gate (neither dials the other directly!).
-    _ = try mgr_tron.dial(mgr_gate.listen_addr, &tok_tron, 2000);
-    _ = try mgr_nova.dial(mgr_gate.listen_addr, &tok_nova, 2000);
+    // Both tron and nova dial ONLY gate (neither dials the other directly!).
+    _ = try mgr_tron.dial(mgr_gate.listen_addr, null, 2000);
+    _ = try mgr_nova.dial(mgr_gate.listen_addr, null, 2000);
 
     // Clear any gossiped endpoints for tron/nova so they MUST discover each other via libdice STUN + ICE signaling through gate!
     if (r_tron.findPeerByDidMut(id_nova.did)) |p| {
@@ -1091,7 +1132,7 @@ test "3-node relay-signaled libdice STUN + ICE hole-punch establishes direct P2P
     try std.testing.expectEqual(@as(u8, 0), res.exit_code);
     try std.testing.expectEqualStrings("libdice-p2p-ok\n", res.stdout);
 
-    // Verify blind relay denies inbound SSH/exec even from a trusted peer!
+    // Verify blind relay denies inbound shell/exec even from a trusted peer!
     const gate_sess = mgr_tron.findSessionByDid(id_gate.did).?;
     const relay_exec_res = link.clientExec(allocator, &mgr_tron, gate_sess, "", "echo should-not-run", 1500);
     try std.testing.expect(relay_exec_res == error.RemoteExecFailed or relay_exec_res == error.ConnectionClosed);
@@ -1147,21 +1188,39 @@ test "3-node blind relay data-plane fallback bridges E2E encrypted QUIC exec whe
     defer disp_b.deinit();
     disp_b.attach(&mgr_b);
 
-    var tok_a = try invite_mod.mintInvite(allocator, &id_gate, .{
-        .inviter_addr = mgr_gate.listen_addr,
-        .name = "sym-a",
-        .allow = &.{"*"},
+    var aa = try r_a.issue(&id_a, .{
+        .action = .trust,
+        .subject_did = id_a.did,
+        .subject_pq_pub = id_a.pq_pub_bytes,
+        .subject_name = "sym-a",
+        .role = .admin,
     });
-    defer tok_a.deinit(allocator);
-    try inv_gate.add(try tok_a.clone(allocator));
-
-    var tok_b = try invite_mod.mintInvite(allocator, &id_gate, .{
-        .inviter_addr = mgr_gate.listen_addr,
-        .name = "sym-b",
-        .allow = &.{"*"},
+    aa.deinit(allocator);
+    var ag = try r_a.issue(&id_a, .{
+        .action = .trust,
+        .subject_did = id_gate.did,
+        .subject_pq_pub = id_gate.pq_pub_bytes,
+        .subject_name = "gate",
+        .role = .relay,
+        .endpoints = &.{mgr_gate.listen_addr},
     });
-    defer tok_b.deinit(allocator);
-    try inv_gate.add(try tok_b.clone(allocator));
+    ag.deinit(allocator);
+    var ab = try r_a.issue(&id_a, .{
+        .action = .trust,
+        .subject_did = id_b.did,
+        .subject_pq_pub = id_b.pq_pub_bytes,
+        .subject_name = "sym-b",
+        .role = .peer,
+    });
+    ab.deinit(allocator);
+    const snap_ab = try r_a.toJson(allocator);
+    defer allocator.free(snap_ab);
+    var mg2 = try r_gate.mergeJson(snap_ab, true);
+    for (mg2.revoked_dids.items) |d| allocator.free(d);
+    mg2.revoked_dids.deinit(allocator);
+    var mb2 = try r_b.mergeJson(snap_ab, true);
+    for (mb2.revoked_dids.items) |d| allocator.free(d);
+    mb2.revoked_dids.deinit(allocator);
 
     var stop = std.atomic.Value(bool).init(false);
     const LoopCtx = struct {
@@ -1182,8 +1241,8 @@ test "3-node blind relay data-plane fallback bridges E2E encrypted QUIC exec whe
         th_gate.join();
     }
 
-    _ = try mgr_a.dial(mgr_gate.listen_addr, &tok_a, 2000);
-    _ = try mgr_b.dial(mgr_gate.listen_addr, &tok_b, 2000);
+    _ = try mgr_a.dial(mgr_gate.listen_addr, null, 2000);
+    _ = try mgr_b.dial(mgr_gate.listen_addr, null, 2000);
 
     // Prevent auto direct ICE punching in this test so we isolate pure blind relay data-plane tunneling.
     disp_a.relay_client.last_auto_punch_ms = compat.monoMs() + 60_000;
@@ -1217,4 +1276,1027 @@ test "3-node blind relay data-plane fallback bridges E2E encrypted QUIC exec whe
     defer res.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), res.exit_code);
     try std.testing.expectEqualStrings("blind-relay-ok\n", res.stdout);
+}
+
+test "directional policy enforcement: inviter admin can exec invitee; invitee denied until allowed and denied again on revoke" {
+    const allocator = std.testing.allocator;
+
+    var id_pc = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x91));
+    defer id_pc.deinit();
+    var id_lap = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x92));
+    defer id_lap.deinit();
+
+    var cfg_pc = try makeSlice2Config(allocator, "my-pc");
+    defer cfg_pc.deinit();
+    cfg_pc.node_role = .admin;
+    var cfg_lap = try makeSlice2Config(allocator, "laptop");
+    defer cfg_lap.deinit();
+    cfg_lap.node_role = .peer;
+
+    var r_pc = try roster_mod.Roster.init(allocator, id_pc.did);
+    defer r_pc.deinit();
+    var r_lap = try roster_mod.Roster.init(allocator, id_lap.did);
+    defer r_lap.deinit();
+
+    var inv_pc = invite_mod.InviteStore.init(allocator);
+    defer inv_pc.deinit();
+    var inv_lap = invite_mod.InviteStore.init(allocator);
+    defer inv_lap.deinit();
+
+    var mgr_pc = try peer_mgr.PeerManager.init(allocator, &id_pc, &cfg_pc, &r_pc, &inv_pc, "127.0.0.1:0");
+    defer mgr_pc.deinit();
+    var disp_pc = StreamDispatcher.init(allocator);
+    defer disp_pc.deinit();
+    disp_pc.attach(&mgr_pc);
+
+    var mgr_lap = try peer_mgr.PeerManager.init(allocator, &id_lap, &cfg_lap, &r_lap, &inv_lap, "127.0.0.1:0");
+    defer mgr_lap.deinit();
+    var disp_lap = StreamDispatcher.init(allocator);
+    defer disp_lap.deinit();
+    disp_lap.attach(&mgr_lap);
+
+    var tok = try invite_mod.mintInvite(allocator, &id_pc, .{
+        .inviter_addr = mgr_pc.listen_addr,
+        .name = "laptop",
+        .role = .peer,
+        .ttl_sec = 300,
+    });
+    defer tok.deinit(allocator);
+    try inv_pc.add(try tok.clone(allocator));
+
+    var stop = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+    var pc_ctx = LoopCtx{ .mgr = &mgr_pc, .disp = &disp_pc, .stop = &stop };
+    var th_pc: ?std.Thread = try std.Thread.spawn(.{}, LoopCtx.run, .{&pc_ctx});
+    defer if (th_pc) |t| {
+        stop.store(true, .release);
+        t.join();
+    };
+
+    // Laptop joins my-pc (my-pc auto-seeds `admin-all`: role:admin -> *).
+    var jres = try mgr_lap.joinWithInvite(&tok, 3000);
+    defer jres.deinit(allocator);
+    try std.testing.expect(!jres.via_relay);
+    try std.testing.expect(r_lap.policies.items.len >= 1);
+
+    // 1. Invitee (laptop) -> Inviter (my-pc) MUST be denied by default!
+    const sess_lap_to_pc = mgr_lap.findSessionByDid(id_pc.did).?;
+    try std.testing.expectError(
+        error.RemoteExecFailed,
+        link.clientExec(allocator, &mgr_lap, sess_lap_to_pc, "", "echo should-deny", 2000),
+    );
+
+    // 2. Inviter (my-pc) -> Invitee (laptop) MUST succeed!
+    stop.store(true, .release);
+    th_pc.?.join();
+    th_pc = null;
+
+    var lap_stop = std.atomic.Value(bool).init(false);
+    var lap_ctx = LoopCtx{ .mgr = &mgr_lap, .disp = &disp_lap, .stop = &lap_stop };
+    var th_lap: ?std.Thread = try std.Thread.spawn(.{}, LoopCtx.run, .{&lap_ctx});
+    defer if (th_lap) |t| {
+        lap_stop.store(true, .release);
+        t.join();
+    };
+
+    const sess_pc_to_lap = mgr_pc.findSessionByDid(id_lap.did).?;
+    var ok_down = try link.clientExec(allocator, &mgr_pc, sess_pc_to_lap, "", "echo admin-down-ok", 3000);
+    defer ok_down.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), ok_down.exit_code);
+    try std.testing.expectEqualStrings("admin-down-ok\n", ok_down.stdout);
+
+    // 3. Admin grants temporary access laptop -> my-pc, then revokes it.
+    const src_sel = try std.fmt.allocPrint(allocator, "peer:{s}", .{id_lap.did});
+    defer allocator.free(src_sel);
+    const dst_sel = try std.fmt.allocPrint(allocator, "peer:{s}", .{id_pc.did});
+    defer allocator.free(dst_sel);
+    try mgr_pc.setPolicy(.{
+        .id = "allow:laptop->my-pc",
+        .src = src_sel,
+        .dst = dst_sel,
+        .allow = &.{ "shell", "exec", "cp" },
+        .expires_at = compat.nowSec() + 600,
+    });
+
+    lap_stop.store(true, .release);
+    th_lap.?.join();
+    th_lap = null;
+
+    stop.store(false, .release);
+    th_pc = try std.Thread.spawn(.{}, LoopCtx.run, .{&pc_ctx});
+
+    var ok_up = try link.clientExec(allocator, &mgr_lap, sess_lap_to_pc, "", "echo allowed-up-ok", 3000);
+    defer ok_up.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), ok_up.exit_code);
+    try std.testing.expectEqualStrings("allowed-up-ok\n", ok_up.stdout);
+
+    // 4. Admin deletes the policy -> immediately denied again!
+    stop.store(true, .release);
+    th_pc.?.join();
+    th_pc = null;
+    try mgr_pc.delPolicy("allow:laptop->my-pc");
+    stop.store(false, .release);
+    th_pc = try std.Thread.spawn(.{}, LoopCtx.run, .{&pc_ctx});
+
+    try std.testing.expectError(
+        error.RemoteExecFailed,
+        link.clientExec(allocator, &mgr_lap, sess_lap_to_pc, "", "echo denied-again", 2000),
+    );
+}
+
+test "3-node NAT-to-NAT blind rendezvous join through gate works when direct UDP is unreachable" {
+    const allocator = std.testing.allocator;
+
+    var id_gate = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xA4));
+    defer id_gate.deinit();
+    var id_inv = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xA5));
+    defer id_inv.deinit();
+    var id_join = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xA6));
+    defer id_join.deinit();
+
+    var cfg_gate = try makeSlice2Config(allocator, "gate");
+    defer cfg_gate.deinit();
+    cfg_gate.node_role = .relay;
+    var cfg_inv = try makeSlice2Config(allocator, "inviter");
+    defer cfg_inv.deinit();
+    cfg_inv.node_role = .admin;
+    var cfg_join = try makeSlice2Config(allocator, "joiner");
+    defer cfg_join.deinit();
+    cfg_join.node_role = .peer;
+
+    var r_gate = try roster_mod.Roster.init(allocator, id_gate.did);
+    defer r_gate.deinit();
+    var r_inv = try roster_mod.Roster.init(allocator, id_inv.did);
+    defer r_inv.deinit();
+    var r_join = try roster_mod.Roster.init(allocator, id_join.did);
+    defer r_join.deinit();
+
+    // Admin (inviter) trusts itself and gate (relay); sync roster to gate.
+    var a1 = try r_inv.issue(&id_inv, .{
+        .action = .trust,
+        .subject_did = id_inv.did,
+        .subject_pq_pub = id_inv.pq_pub_bytes,
+        .subject_name = "inviter",
+        .role = .admin,
+    });
+    a1.deinit(allocator);
+
+    var inv_gate = invite_mod.InviteStore.init(allocator);
+    defer inv_gate.deinit();
+    var inv_inv = invite_mod.InviteStore.init(allocator);
+    defer inv_inv.deinit();
+    var inv_join = invite_mod.InviteStore.init(allocator);
+    defer inv_join.deinit();
+
+    var mgr_gate = try peer_mgr.PeerManager.init(allocator, &id_gate, &cfg_gate, &r_gate, &inv_gate, "127.0.0.1:0");
+    defer mgr_gate.deinit();
+    var disp_gate = StreamDispatcher.init(allocator);
+    defer disp_gate.deinit();
+    disp_gate.attach(&mgr_gate);
+
+    var a2 = try r_inv.issue(&id_inv, .{
+        .action = .trust,
+        .subject_did = id_gate.did,
+        .subject_pq_pub = id_gate.pq_pub_bytes,
+        .subject_name = "gate",
+        .role = .relay,
+        .endpoints = &.{mgr_gate.listen_addr},
+    });
+    a2.deinit(allocator);
+    const snap_init = try r_inv.toJson(allocator);
+    defer allocator.free(snap_init);
+    var mg = try r_gate.mergeJson(snap_init, true);
+    for (mg.revoked_dids.items) |d| allocator.free(d);
+    mg.revoked_dids.deinit(allocator);
+
+    var mgr_inv = try peer_mgr.PeerManager.init(allocator, &id_inv, &cfg_inv, &r_inv, &inv_inv, "127.0.0.1:0");
+    defer mgr_inv.deinit();
+    var disp_inv = StreamDispatcher.init(allocator);
+    defer disp_inv.deinit();
+    disp_inv.attach(&mgr_inv);
+
+    var mgr_join = try peer_mgr.PeerManager.init(allocator, &id_join, &cfg_join, &r_join, &inv_join, "127.0.0.1:0");
+    defer mgr_join.deinit();
+    var disp_join = StreamDispatcher.init(allocator);
+    defer disp_join.deinit();
+    disp_join.attach(&mgr_join);
+
+    // Mint invite with UNREACHABLE inviter_addr (port 1) + relay_addr pointing to gate.
+    var tok = try invite_mod.mintInvite(allocator, &id_inv, .{
+        .inviter_addr = "127.0.0.1:1",
+        .relay_addr = mgr_gate.listen_addr,
+        .name = "joiner",
+        .role = .peer,
+        .ttl_sec = 300,
+    });
+    defer tok.deinit(allocator);
+    try inv_inv.add(try tok.clone(allocator));
+
+    // Inviter connects to gate and registers its pending invite hash via 0x50 invite_ready (race-free pre-spawn).
+    var stop = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+    var gate_ctx = LoopCtx{ .mgr = &mgr_gate, .disp = &disp_gate, .stop = &stop };
+    const th_gate = try std.Thread.spawn(.{}, LoopCtx.run, .{&gate_ctx});
+    defer {
+        stop.store(true, .release);
+        th_gate.join();
+    }
+
+    _ = try mgr_inv.dial(mgr_gate.listen_addr, null, 2000);
+    disp_inv.relay_client.syncInvitesNow();
+    for (0..30) |_| {
+        try mgr_inv.tick(5);
+        disp_inv.tick(&mgr_inv);
+    }
+
+    var inv_ctx = LoopCtx{ .mgr = &mgr_inv, .disp = &disp_inv, .stop = &stop };
+    const th_inv = try std.Thread.spawn(.{}, LoopCtx.run, .{&inv_ctx});
+    defer {
+        stop.store(true, .release);
+        th_inv.join();
+    }
+
+    // Joiner (zero prior roster, direct addr unreachable) joins via blind relay rendezvous!
+    var jres = try mgr_join.joinWithInvite(&tok, 5000);
+    defer jres.deinit(allocator);
+    try std.testing.expect(jres.via_relay);
+    try std.testing.expectEqualStrings(id_inv.did, jres.peer_did);
+    try std.testing.expect(r_join.isTrustedDid(id_inv.did));
+    try std.testing.expect(r_join.isTrustedDid(id_gate.did));
+
+    // Joiner dials gate directly once inviter's roster broadcast reaches gate.
+    var gate_sess: ?*qs.PeerSession = null;
+    const dial_dl = compat.monoMs() + 3000;
+    while (compat.monoMs() < dial_dl) {
+        if (mgr_join.dial(mgr_gate.listen_addr, null, 400)) |s| {
+            gate_sess = s;
+            break;
+        } else |_| {}
+    }
+    try std.testing.expect(gate_sess != null);
+    try std.testing.expectEqualStrings(id_gate.did, gate_sess.?.peer_did);
+}
+
+test "multi-relay failover automatically switches to backup relay when primary drops" {
+    const allocator = std.testing.allocator;
+
+    var id_g1 = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xB1));
+    defer id_g1.deinit();
+    var id_g2 = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xB2));
+    defer id_g2.deinit();
+    var id_node = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xB3));
+    defer id_node.deinit();
+
+    var cfg_g1 = try makeSlice2Config(allocator, "gate1");
+    defer cfg_g1.deinit();
+    cfg_g1.node_role = .relay;
+    var cfg_g2 = try makeSlice2Config(allocator, "gate2");
+    defer cfg_g2.deinit();
+    cfg_g2.node_role = .relay;
+    var cfg_node = try makeSlice2Config(allocator, "node");
+    defer cfg_node.deinit();
+    cfg_node.node_role = .admin;
+
+    var r_g1 = try roster_mod.Roster.init(allocator, id_g1.did);
+    defer r_g1.deinit();
+    var r_g2 = try roster_mod.Roster.init(allocator, id_g2.did);
+    defer r_g2.deinit();
+    var r_node = try roster_mod.Roster.init(allocator, id_node.did);
+    defer r_node.deinit();
+
+    var inv_g1 = invite_mod.InviteStore.init(allocator);
+    defer inv_g1.deinit();
+    var inv_g2 = invite_mod.InviteStore.init(allocator);
+    defer inv_g2.deinit();
+    var inv_node = invite_mod.InviteStore.init(allocator);
+    defer inv_node.deinit();
+
+    var mgr_g1 = try peer_mgr.PeerManager.init(allocator, &id_g1, &cfg_g1, &r_g1, &inv_g1, "127.0.0.1:0");
+    defer mgr_g1.deinit();
+    var disp_g1 = StreamDispatcher.init(allocator);
+    defer disp_g1.deinit();
+    disp_g1.attach(&mgr_g1);
+
+    var mgr_g2 = try peer_mgr.PeerManager.init(allocator, &id_g2, &cfg_g2, &r_g2, &inv_g2, "127.0.0.1:0");
+    defer mgr_g2.deinit();
+    var disp_g2 = StreamDispatcher.init(allocator);
+    defer disp_g2.deinit();
+    disp_g2.attach(&mgr_g2);
+
+    var a0 = try r_node.issue(&id_node, .{ .action = .trust, .subject_did = id_node.did, .subject_pq_pub = id_node.pq_pub_bytes, .subject_name = "node", .role = .admin });
+    a0.deinit(allocator);
+    var a1 = try r_node.issue(&id_node, .{ .action = .trust, .subject_did = id_g1.did, .subject_pq_pub = id_g1.pq_pub_bytes, .subject_name = "gate1", .role = .relay, .endpoints = &.{mgr_g1.listen_addr} });
+    a1.deinit(allocator);
+    var a2 = try r_node.issue(&id_node, .{ .action = .trust, .subject_did = id_g2.did, .subject_pq_pub = id_g2.pq_pub_bytes, .subject_name = "gate2", .role = .relay, .endpoints = &.{mgr_g2.listen_addr} });
+    a2.deinit(allocator);
+
+    const snap = try r_node.toJson(allocator);
+    defer allocator.free(snap);
+    var m1 = try r_g1.mergeJson(snap, true);
+    for (m1.revoked_dids.items) |d| allocator.free(d);
+    m1.revoked_dids.deinit(allocator);
+    var m2 = try r_g2.mergeJson(snap, true);
+    for (m2.revoked_dids.items) |d| allocator.free(d);
+    m2.revoked_dids.deinit(allocator);
+
+    var mgr_node = try peer_mgr.PeerManager.init(allocator, &id_node, &cfg_node, &r_node, &inv_node, "127.0.0.1:0");
+    defer mgr_node.deinit();
+    var disp_node = StreamDispatcher.init(allocator);
+    defer disp_node.deinit();
+    disp_node.attach(&mgr_node);
+
+    var stop_g1 = std.atomic.Value(bool).init(false);
+    var stop_g2 = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+    var g1_ctx = LoopCtx{ .mgr = &mgr_g1, .disp = &disp_g1, .stop = &stop_g1 };
+    var th_g1: ?std.Thread = try std.Thread.spawn(.{}, LoopCtx.run, .{&g1_ctx});
+    defer if (th_g1) |t| {
+        stop_g1.store(true, .release);
+        t.join();
+    };
+    var g2_ctx = LoopCtx{ .mgr = &mgr_g2, .disp = &disp_g2, .stop = &stop_g2 };
+    const th_g2 = try std.Thread.spawn(.{}, LoopCtx.run, .{&g2_ctx});
+    defer {
+        stop_g2.store(true, .release);
+        th_g2.join();
+    }
+
+    // Connect initially to primary relay gate1.
+    _ = try mgr_node.dial(mgr_g1.listen_addr, null, 2000);
+    try std.testing.expectEqualStrings(id_g1.did, mgr_node.findRelaySession().?.peer_did);
+
+    // Primary relay gate1 goes down and disconnects.
+    stop_g1.store(true, .release);
+    th_g1.?.join();
+    th_g1 = null;
+    mgr_node.disconnectDid(id_g1.did);
+    try std.testing.expect(mgr_node.findRelaySession() == null);
+
+    // Pump node: RelayClient automatically fails over to gate2!
+    const dl = compat.monoMs() + 5000;
+    while (compat.monoMs() < dl) {
+        try mgr_node.tick(10);
+        disp_node.tick(&mgr_node);
+        if (mgr_node.findRelaySession()) |rs| {
+            if (std.mem.eql(u8, rs.peer_did, id_g2.did)) break;
+        }
+    }
+    const active_relay = mgr_node.findRelaySession();
+    try std.testing.expect(active_relay != null);
+    try std.testing.expectEqualStrings(id_g2.did, active_relay.?.peer_did);
+}
+
+test "multi-mesh isolation and sovereign host_cap enforcement" {
+    const allocator = std.testing.allocator;
+
+    var id_core = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x51));
+    defer id_core.deinit();
+    var id_tron = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x52));
+    defer id_tron.deinit();
+    var id_bob = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x53));
+    defer id_bob.deinit();
+
+    var cfg_core = try makeSlice2Config(allocator, "core");
+    defer cfg_core.deinit();
+    var cfg_tron = try makeSlice2Config(allocator, "tron");
+    defer cfg_tron.deinit();
+    var cfg_bob = try makeSlice2Config(allocator, "bob");
+    defer cfg_bob.deinit();
+
+    var ms_core = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_core, "self");
+    defer ms_core.deinit();
+    var ms_tron = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_tron, "self");
+    defer ms_tron.deinit();
+    var ms_bob = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_bob, "self");
+    defer ms_bob.deinit();
+
+    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.defaultMesh().roster, &ms_core.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_core.deinit();
+    mgr_core.mesh_store = &ms_core;
+    var disp_core = StreamDispatcher.init(allocator);
+    defer disp_core.deinit();
+    disp_core.attach(&mgr_core);
+
+    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.defaultMesh().roster, &ms_tron.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_tron.deinit();
+    mgr_tron.mesh_store = &ms_tron;
+    var disp_tron = StreamDispatcher.init(allocator);
+    defer disp_tron.deinit();
+    disp_tron.attach(&mgr_tron);
+
+    var mgr_bob = try peer_mgr.PeerManager.init(allocator, &id_bob, &cfg_bob, &ms_bob.defaultMesh().roster, &ms_bob.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_bob.deinit();
+    mgr_bob.mesh_store = &ms_bob;
+    var disp_bob = StreamDispatcher.init(allocator);
+    defer disp_bob.deinit();
+    disp_bob.attach(&mgr_bob);
+
+    // Mint core -> tron invite (into core's personal mesh).
+    var tok_ct = try invite_mod.mintInvite(allocator, &id_core, .{
+        .mesh_id = ms_core.personalMesh().id,
+        .mesh_name = "core",
+        .inviter_addr = mgr_core.listen_addr,
+        .name = "tron",
+        .role = .peer,
+        .ttl_sec = 300,
+    });
+    defer tok_ct.deinit(allocator);
+    try ms_core.personalMesh().invites.add(try tok_ct.clone(allocator));
+
+    // Mint tron -> bob invite (into tron's personal mesh).
+    var tok_tb = try invite_mod.mintInvite(allocator, &id_tron, .{
+        .mesh_id = ms_tron.personalMesh().id,
+        .mesh_name = "tron",
+        .inviter_addr = mgr_tron.listen_addr,
+        .name = "bob",
+        .role = .peer,
+        .ttl_sec = 300,
+    });
+    defer tok_tb.deinit(allocator);
+    try ms_tron.personalMesh().invites.add(try tok_tb.clone(allocator));
+
+    const NodeCtx = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+    var stop_core = std.atomic.Value(bool).init(false);
+    var core_ctx = NodeCtx{ .mgr = &mgr_core, .disp = &disp_core, .stop = &stop_core };
+    var th_core: ?std.Thread = try std.Thread.spawn(.{}, NodeCtx.run, .{&core_ctx});
+    defer if (th_core) |t| {
+        stop_core.store(true, .release);
+        t.join();
+    };
+
+    // tron joins core's mesh with sovereign host_cap = ["cp"] only (blocks exec/shell!).
+    var j_ct = try mgr_tron.joinWithInviteHostCap(&tok_ct, "core", &.{"cp"}, 4000);
+    defer j_ct.deinit(allocator);
+
+    var stop_tron = std.atomic.Value(bool).init(false);
+    var tron_ctx = NodeCtx{ .mgr = &mgr_tron, .disp = &disp_tron, .stop = &stop_tron };
+    var th_tron: ?std.Thread = try std.Thread.spawn(.{}, NodeCtx.run, .{&tron_ctx});
+    defer if (th_tron) |t| {
+        stop_tron.store(true, .release);
+        t.join();
+    };
+
+    // bob joins tron's personal mesh.
+    var j_tb = try mgr_bob.joinWithInviteHostCap(&tok_tb, "tron", &.{"*"}, 4000);
+    defer j_tb.deinit(allocator);
+
+    compat.sleepMs(100);
+
+    // Pause core loop to inspect & execute from core cleanly.
+    stop_core.store(true, .release);
+    th_core.?.join();
+    th_core = null;
+
+    // Strict mesh isolation: core has ZERO visibility of bob, bob has ZERO visibility of core.
+    try std.testing.expect(ms_core.findPeerByDidAnyMesh(id_bob.did) == null);
+    try std.testing.expect(ms_bob.findPeerByDidAnyMesh(id_core.did) == null);
+    try std.testing.expectEqual(@as(usize, 2), ms_tron.meshes.items.len);
+
+    // core attempting exec on tron MUST be denied by tron's local host_cap = ["cp"]!
+    const sess_ct = mgr_core.findSessionByDid(id_tron.did).?;
+    try std.testing.expectError(error.RemoteExecFailed, link.clientExec(allocator, &mgr_core, sess_ct, "", "echo blocked", 2000));
+
+    // tron expands local host_cap for `core` to include `exec` -> core can now exec on tron!
+    stop_tron.store(true, .release);
+    th_tron.?.join();
+    th_tron = null;
+    try ms_tron.setHostCap("core", &.{ "cp", "exec" });
+    stop_tron.store(false, .release);
+    th_tron = try std.Thread.spawn(.{}, NodeCtx.run, .{&tron_ctx});
+
+    var ok_out = try link.clientExec(allocator, &mgr_core, sess_ct, "", "echo cap-allowed", 3000);
+    defer ok_out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), ok_out.exit_code);
+    try std.testing.expectEqualStrings("cap-allowed\n", ok_out.stdout);
+}
+
+test "4-node invisible bastion proxy chain (core -> tron -> bob -> pi) with pinning and instant kill" {
+    const allocator = std.testing.allocator;
+
+    var id_core = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x61));
+    defer id_core.deinit();
+    var id_tron = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x62));
+    defer id_tron.deinit();
+    var id_bob = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x63));
+    defer id_bob.deinit();
+    var id_pi = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x64));
+    defer id_pi.deinit();
+
+    var cfg_core = try makeSlice2Config(allocator, "core");
+    defer cfg_core.deinit();
+    var cfg_tron = try makeSlice2Config(allocator, "tron");
+    defer cfg_tron.deinit();
+    var cfg_bob = try makeSlice2Config(allocator, "bob");
+    defer cfg_bob.deinit();
+    var cfg_pi = try makeSlice2Config(allocator, "pi");
+    defer cfg_pi.deinit();
+
+    var ms_core = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_core, "self");
+    defer ms_core.deinit();
+    var ms_tron = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_tron, "self");
+    defer ms_tron.deinit();
+    var ms_bob = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_bob, "self");
+    defer ms_bob.deinit();
+    var ms_pi = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_pi, "self");
+    defer ms_pi.deinit();
+
+    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.defaultMesh().roster, &ms_core.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_core.deinit();
+    mgr_core.mesh_store = &ms_core;
+    var disp_core = StreamDispatcher.init(allocator);
+    defer disp_core.deinit();
+    disp_core.attach(&mgr_core);
+
+    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.defaultMesh().roster, &ms_tron.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_tron.deinit();
+    mgr_tron.mesh_store = &ms_tron;
+    var disp_tron = StreamDispatcher.init(allocator);
+    defer disp_tron.deinit();
+    disp_tron.attach(&mgr_tron);
+
+    var mgr_bob = try peer_mgr.PeerManager.init(allocator, &id_bob, &cfg_bob, &ms_bob.defaultMesh().roster, &ms_bob.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_bob.deinit();
+    mgr_bob.mesh_store = &ms_bob;
+    var disp_bob = StreamDispatcher.init(allocator);
+    defer disp_bob.deinit();
+    disp_bob.attach(&mgr_bob);
+
+    var mgr_pi = try peer_mgr.PeerManager.init(allocator, &id_pi, &cfg_pi, &ms_pi.defaultMesh().roster, &ms_pi.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_pi.deinit();
+    mgr_pi.mesh_store = &ms_pi;
+    var disp_pi = StreamDispatcher.init(allocator);
+    defer disp_pi.deinit();
+    disp_pi.attach(&mgr_pi);
+
+    // Pair linear chain of 3 independent meshes: core->tron, tron->bob, bob->pi.
+    var tok_ct = try invite_mod.mintInvite(allocator, &id_core, .{
+        .mesh_id = ms_core.personalMesh().id,
+        .mesh_name = "core",
+        .inviter_addr = mgr_core.listen_addr,
+        .name = "tron",
+        .role = .peer,
+        .ttl_sec = 300,
+    });
+    defer tok_ct.deinit(allocator);
+    try ms_core.personalMesh().invites.add(try tok_ct.clone(allocator));
+
+    var tok_tb = try invite_mod.mintInvite(allocator, &id_tron, .{
+        .mesh_id = ms_tron.personalMesh().id,
+        .mesh_name = "tron",
+        .inviter_addr = mgr_tron.listen_addr,
+        .name = "bob",
+        .role = .peer,
+        .ttl_sec = 300,
+    });
+    defer tok_tb.deinit(allocator);
+    try ms_tron.personalMesh().invites.add(try tok_tb.clone(allocator));
+
+    var tok_bp = try invite_mod.mintInvite(allocator, &id_bob, .{
+        .mesh_id = ms_bob.personalMesh().id,
+        .mesh_name = "bob",
+        .inviter_addr = mgr_bob.listen_addr,
+        .name = "pi",
+        .role = .peer,
+        .ttl_sec = 300,
+    });
+    defer tok_bp.deinit(allocator);
+    try ms_bob.personalMesh().invites.add(try tok_bp.clone(allocator));
+
+    const NodeCtx = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+
+    var stop_core = std.atomic.Value(bool).init(false);
+    var core_ctx = NodeCtx{ .mgr = &mgr_core, .disp = &disp_core, .stop = &stop_core };
+    var th_core: ?std.Thread = try std.Thread.spawn(.{}, NodeCtx.run, .{&core_ctx});
+    defer if (th_core) |t| {
+        stop_core.store(true, .release);
+        t.join();
+    };
+
+    var j1 = try mgr_tron.joinWithInviteHostCap(&tok_ct, "core", &.{"*"}, 4000);
+    defer j1.deinit(allocator);
+
+    var stop_tron = std.atomic.Value(bool).init(false);
+    var tron_ctx = NodeCtx{ .mgr = &mgr_tron, .disp = &disp_tron, .stop = &stop_tron };
+    var th_tron: ?std.Thread = try std.Thread.spawn(.{}, NodeCtx.run, .{&tron_ctx});
+    defer if (th_tron) |t| {
+        stop_tron.store(true, .release);
+        t.join();
+    };
+
+    var j2 = try mgr_bob.joinWithInviteHostCap(&tok_tb, "tron", &.{"*"}, 4000);
+    defer j2.deinit(allocator);
+
+    var stop_bob = std.atomic.Value(bool).init(false);
+    var bob_ctx = NodeCtx{ .mgr = &mgr_bob, .disp = &disp_bob, .stop = &stop_bob };
+    var th_bob: ?std.Thread = try std.Thread.spawn(.{}, NodeCtx.run, .{&bob_ctx});
+    defer if (th_bob) |t| {
+        stop_bob.store(true, .release);
+        t.join();
+    };
+
+    var j3 = try mgr_pi.joinWithInviteHostCap(&tok_bp, "bob", &.{"*"}, 4000);
+    defer j3.deinit(allocator);
+
+    var stop_pi = std.atomic.Value(bool).init(false);
+    var pi_ctx = NodeCtx{ .mgr = &mgr_pi, .disp = &disp_pi, .stop = &stop_pi };
+    const th_pi = try std.Thread.spawn(.{}, NodeCtx.run, .{&pi_ctx});
+    defer {
+        stop_pi.store(true, .release);
+        th_pi.join();
+    }
+
+    // Pause bob to add bridge: bob bridges pi (bob's personal mesh) -> tron's mesh.
+    stop_bob.store(true, .release);
+    th_bob.?.join();
+    th_bob = null;
+    try ms_bob.addBridge(.{
+        .id = "b-pi-to-tron",
+        .upstream_mesh_id = ms_tron.personalMesh().id,
+        .upstream_src = "*",
+        .target_mesh_id = ms_bob.personalMesh().id,
+        .target_selector = "pi",
+        .allow = &.{"exec"},
+        .mode = .hop,
+    });
+    mgr_bob.broadcastBridgeAds();
+    stop_bob.store(false, .release);
+    th_bob = try std.Thread.spawn(.{}, NodeCtx.run, .{&bob_ctx});
+
+    // Wait briefly for tron to receive bob's bridge_ads for pi, then configure tron's bridges to core.
+    compat.sleepMs(200);
+    stop_tron.store(true, .release);
+    th_tron.?.join();
+    th_tron = null;
+    try ms_tron.addBridge(.{
+        .id = "b-pi-to-core",
+        .upstream_mesh_id = ms_core.personalMesh().id,
+        .upstream_src = "*",
+        .target_mesh_id = ms_tron.personalMesh().id,
+        .target_selector = "pi",
+        .allow = &.{"exec"},
+        .mode = .hop,
+    });
+    try ms_tron.addBridge(.{
+        .id = "b-bob-cp-only",
+        .upstream_mesh_id = ms_core.personalMesh().id,
+        .upstream_src = "*",
+        .target_mesh_id = ms_tron.personalMesh().id,
+        .target_selector = "bob",
+        .allow = &.{"cp"},
+        .mode = .hop,
+    });
+    mgr_tron.broadcastBridgeAds();
+    stop_tron.store(false, .release);
+    th_tron = try std.Thread.spawn(.{}, NodeCtx.run, .{&tron_ctx});
+
+    // Pause core so test thread drives core directly.
+    compat.sleepMs(200);
+    stop_core.store(true, .release);
+    th_core.?.join();
+    th_core = null;
+
+    // Pump core until it learns advertised bridged peer "pi" (hops == 2, via tron).
+    const ad_dl = compat.monoMs() + 2000;
+    while (compat.monoMs() < ad_dl) {
+        try mgr_core.tick(10);
+        disp_core.tick(&mgr_core);
+        if (ms_core.resolvePeerTarget("pi") == .bridged) break;
+    }
+    const res_pi = ms_core.resolvePeerTarget("pi");
+    try std.testing.expect(res_pi == .bridged);
+    try std.testing.expectEqual(@as(u8, 2), res_pi.bridged.ad.hops);
+    try std.testing.expect(ms_core.findPeerByDidAnyMesh(id_pi.did) == null); // Zero roster leakage!
+
+    // 1. Multi-hop bastion exec: core -> tron -> bob -> pi!
+    const hop_sess = mgr_core.findSessionByDid(id_tron.did).?;
+    const opened = try bridge_mod.openBastionHopStream(allocator, &mgr_core, hop_sess, .{
+        .op = "hop",
+        .mesh_id = ms_core.personalMesh().id,
+        .target = "pi",
+        .kind = @backingInt(wire.StreamKind.shell),
+        .cap = "exec",
+        .ttl = 4,
+        .visited = &.{id_core.did},
+    }, 4000);
+    try std.testing.expectEqual(@as(u8, 2), opened.hops);
+    var exec_out = try link.clientExecOnStream(allocator, &mgr_core, hop_sess, opened.sid, "", "echo four-node-chain-ok", .{}, 4000);
+    defer exec_out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), exec_out.exit_code);
+    try std.testing.expectEqualStrings("four-node-chain-ok\n", exec_out.stdout);
+
+    // 2. Loop immunity: visited containing tron.did MUST be rejected by tron.
+    try std.testing.expectError(error.AccessDenied, bridge_mod.openBastionHopStream(allocator, &mgr_core, hop_sess, .{
+        .op = "hop",
+        .mesh_id = ms_core.personalMesh().id,
+        .target = "pi",
+        .kind = @backingInt(wire.StreamKind.shell),
+        .cap = "exec",
+        .ttl = 4,
+        .visited = &.{ id_core.did, id_tron.did },
+    }, 2000));
+
+    // 3. First-frame capability pinning: cp-only bridge to bob MUST kill req_exec!
+    const cp_hop = try bridge_mod.openBastionHopStream(allocator, &mgr_core, hop_sess, .{
+        .op = "hop",
+        .mesh_id = ms_core.personalMesh().id,
+        .target = "bob",
+        .kind = @backingInt(wire.StreamKind.shell),
+        .cap = "cp",
+        .ttl = 4,
+        .visited = &.{id_core.did},
+    }, 3000);
+    try std.testing.expectError(error.ConnectionClosed, link.clientExecOnStream(allocator, &mgr_core, hop_sess, cp_hop.sid, "", "echo escalate", .{}, 2000));
+
+    // 4. Instant bridge removal: tron removes b-pi-to-core -> core immediately blocked while tron -> bob -> pi still works!
+    stop_tron.store(true, .release);
+    th_tron.?.join();
+    th_tron = null;
+    try std.testing.expect(try ms_tron.removeBridge("b-pi-to-core"));
+    mgr_tron.broadcastBridgeAds();
+    stop_tron.store(false, .release);
+    th_tron = try std.Thread.spawn(.{}, NodeCtx.run, .{&tron_ctx});
+
+    try std.testing.expectError(error.AccessDenied, bridge_mod.openBastionHopStream(allocator, &mgr_core, hop_sess, .{
+        .op = "hop",
+        .mesh_id = ms_core.personalMesh().id,
+        .target = "pi",
+        .kind = @backingInt(wire.StreamKind.shell),
+        .cap = "exec",
+        .ttl = 4,
+        .visited = &.{id_core.did},
+    }, 2000));
+}
+
+test "blind E2E chained hop (--mode e2e) via dual-signed IntroToken" {
+    const allocator = std.testing.allocator;
+
+    var id_core = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x71));
+    defer id_core.deinit();
+    var id_tron = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x72));
+    defer id_tron.deinit();
+    var id_bob = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x73));
+    defer id_bob.deinit();
+
+    var cfg_core = try makeSlice2Config(allocator, "core");
+    defer cfg_core.deinit();
+    var cfg_tron = try makeSlice2Config(allocator, "tron");
+    defer cfg_tron.deinit();
+    var cfg_bob = try makeSlice2Config(allocator, "bob");
+    defer cfg_bob.deinit();
+
+    var ms_core = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_core, "self");
+    defer ms_core.deinit();
+    var ms_tron = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_tron, "self");
+    defer ms_tron.deinit();
+    var ms_bob = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_bob, "self");
+    defer ms_bob.deinit();
+
+    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.defaultMesh().roster, &ms_core.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_core.deinit();
+    mgr_core.mesh_store = &ms_core;
+    var disp_core = StreamDispatcher.init(allocator);
+    defer disp_core.deinit();
+    disp_core.attach(&mgr_core);
+
+    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.defaultMesh().roster, &ms_tron.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_tron.deinit();
+    mgr_tron.mesh_store = &ms_tron;
+    var disp_tron = StreamDispatcher.init(allocator);
+    defer disp_tron.deinit();
+    disp_tron.attach(&mgr_tron);
+
+    var mgr_bob = try peer_mgr.PeerManager.init(allocator, &id_bob, &cfg_bob, &ms_bob.defaultMesh().roster, &ms_bob.defaultMesh().invites, "127.0.0.1:0");
+    defer mgr_bob.deinit();
+    mgr_bob.mesh_store = &ms_bob;
+    var disp_bob = StreamDispatcher.init(allocator);
+    defer disp_bob.deinit();
+    disp_bob.attach(&mgr_bob);
+
+    var tok_ct = try invite_mod.mintInvite(allocator, &id_core, .{
+        .mesh_id = ms_core.personalMesh().id,
+        .mesh_name = "core",
+        .inviter_addr = mgr_core.listen_addr,
+        .name = "tron",
+        .role = .peer,
+        .ttl_sec = 300,
+    });
+    defer tok_ct.deinit(allocator);
+    try ms_core.personalMesh().invites.add(try tok_ct.clone(allocator));
+
+    var tok_tb = try invite_mod.mintInvite(allocator, &id_tron, .{
+        .mesh_id = ms_tron.personalMesh().id,
+        .mesh_name = "tron",
+        .inviter_addr = mgr_tron.listen_addr,
+        .name = "bob",
+        .role = .peer,
+        .ttl_sec = 300,
+    });
+    defer tok_tb.deinit(allocator);
+    try ms_tron.personalMesh().invites.add(try tok_tb.clone(allocator));
+
+    const NodeCtx = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+
+    var stop_core = std.atomic.Value(bool).init(false);
+    var core_ctx = NodeCtx{ .mgr = &mgr_core, .disp = &disp_core, .stop = &stop_core };
+    var th_core: ?std.Thread = try std.Thread.spawn(.{}, NodeCtx.run, .{&core_ctx});
+    defer if (th_core) |t| {
+        stop_core.store(true, .release);
+        t.join();
+    };
+
+    var j1 = try mgr_tron.joinWithInviteHostCap(&tok_ct, "core", &.{"*"}, 4000);
+    defer j1.deinit(allocator);
+
+    var stop_tron = std.atomic.Value(bool).init(false);
+    var tron_ctx = NodeCtx{ .mgr = &mgr_tron, .disp = &disp_tron, .stop = &stop_tron };
+    var th_tron: ?std.Thread = try std.Thread.spawn(.{}, NodeCtx.run, .{&tron_ctx});
+    defer if (th_tron) |t| {
+        stop_tron.store(true, .release);
+        t.join();
+    };
+
+    var j2 = try mgr_bob.joinWithInviteHostCap(&tok_tb, "tron", &.{"*"}, 4000);
+    defer j2.deinit(allocator);
+
+    var stop_bob = std.atomic.Value(bool).init(false);
+    var bob_ctx = NodeCtx{ .mgr = &mgr_bob, .disp = &disp_bob, .stop = &stop_bob };
+    var th_bob: ?std.Thread = try std.Thread.spawn(.{}, NodeCtx.run, .{&bob_ctx});
+    defer if (th_bob) |t| {
+        stop_bob.store(true, .release);
+        t.join();
+    };
+
+    // tron adds a blind --mode e2e bridge exposing bob to core for exec only.
+    stop_tron.store(true, .release);
+    th_tron.?.join();
+    th_tron = null;
+    try ms_tron.addBridge(.{
+        .id = "b-bob-e2e",
+        .upstream_mesh_id = ms_core.personalMesh().id,
+        .upstream_src = "*",
+        .target_mesh_id = ms_tron.personalMesh().id,
+        .target_selector = "bob",
+        .allow = &.{"exec"},
+        .mode = .e2e,
+    });
+    mgr_tron.broadcastBridgeAds();
+    stop_tron.store(false, .release);
+    th_tron = try std.Thread.spawn(.{}, NodeCtx.run, .{&tron_ctx});
+
+    stop_core.store(true, .release);
+    th_core.?.join();
+    th_core = null;
+
+    // Wait for core to learn e2e bridged peer "bob".
+    const ad_dl = compat.monoMs() + 2000;
+    while (compat.monoMs() < ad_dl) {
+        try mgr_core.tick(10);
+        disp_core.tick(&mgr_core);
+        if (ms_core.resolvePeerTarget("bob") == .bridged) break;
+    }
+    const res_bob = ms_core.resolvePeerTarget("bob");
+    try std.testing.expect(res_bob == .bridged);
+    try std.testing.expectEqual(mesh_store_mod.BridgeMode.e2e, res_bob.bridged.ad.mode);
+
+    // Request IntroToken + paired blind 0x50 tunnel through tron.
+    const hop_sess = mgr_core.findSessionByDid(id_tron.did).?;
+    var e2e = try bridge_mod.openE2eIntroStream(allocator, &mgr_core, hop_sess, ms_core.personalMesh().id, "bob", "exec", 4000);
+    defer e2e.deinit(allocator);
+    try std.testing.expectEqualStrings(id_bob.did, e2e.target_did);
+
+    const local_port = try disp_core.relay_client.attachExternalBridgeStream(hop_sess, e2e.sid, e2e.target_did);
+    var lbuf: [32]u8 = undefined;
+    const laddr = try std.fmt.bufPrint(&lbuf, "127.0.0.1:{d}", .{local_port});
+    const intro_json = try e2e.intro.toJson(allocator);
+    defer allocator.free(intro_json);
+
+    // Complete full E2E X-Wing + ML-DSA-65 PQ handshake directly with bob through tron's blind splice!
+    const e2e_sess = try mgr_core.dialWithIntro(laddr, e2e.target_did, intro_json, 5000);
+    try std.testing.expectEqual(wire.PathKind.relay, e2e_sess.path);
+
+    // Run exec directly over the E2E-encrypted session to bob.
+    var out = try link.clientExec(allocator, &mgr_core, e2e_sess, "", "echo e2e-blind-hop-ok", 4000);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+    try std.testing.expectEqualStrings("e2e-blind-hop-ok\n", out.stdout);
+
+    // Strict zero roster leakage: bob STILL has zero entries for core in its roster!
+    try std.testing.expect(ms_bob.findPeerByDidAnyMesh(id_core.did) == null);
+
+    // Security regression 1: --mode e2e bridge rejects bastion op:"hop" downgrade.
+    try std.testing.expectError(error.AccessDenied, bridge_mod.openBastionHopStream(allocator, &mgr_core, hop_sess, .{
+        .op = "hop",
+        .mesh_id = ms_core.personalMesh().id,
+        .target = "bob",
+        .kind = @backingInt(wire.StreamKind.shell),
+        .cap = "exec",
+        .ttl = 2,
+        .visited = &.{id_core.did},
+    }, 2000));
+
+    // Security regression 2: Intro guest Stream 0 roster injection into bob's personal mesh is rejected.
+    var evil_roster = try roster_mod.Roster.init(allocator, id_core.did);
+    defer evil_roster.deinit();
+    var evil_att = try evil_roster.issue(&id_core, .{
+        .action = .trust,
+        .subject_did = id_core.did,
+        .subject_pq_pub = id_core.pq_pub_bytes,
+        .subject_name = "core-evil",
+        .role = .admin,
+    });
+    evil_att.deinit(allocator);
+    const evil_rjson = try evil_roster.toJson(allocator);
+    defer allocator.free(evil_rjson);
+    const inject_self = try std.fmt.allocPrint(allocator, "{{\"type\":\"roster\",\"mesh_id\":\"self\",\"roster\":{s}}}", .{evil_rjson});
+    defer allocator.free(inject_self);
+    const inject_omit = try std.fmt.allocPrint(allocator, "{{\"type\":\"roster\",\"roster\":{s}}}", .{evil_rjson});
+    defer allocator.free(inject_omit);
+    e2e_sess.sendCtrlJson(inject_self) catch {};
+    e2e_sess.sendCtrlJson(inject_omit) catch {};
+    for (0..10) |_| {
+        try mgr_core.tick(10);
+        disp_core.tick(&mgr_core);
+    }
+    try std.testing.expect(ms_bob.findPeerByDidAnyMesh(id_core.did) == null);
+
+    // Security regression 3: Direct UDP IntroToken bypass & single-use replay are rejected by bob.
+    const bob_direct = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_bob.bound_port});
+    defer allocator.free(bob_direct);
+    try std.testing.expectError(error.DialTimeout, mgr_core.dialWithIntro(bob_direct, e2e.target_did, intro_json, 400));
+    try std.testing.expectError(error.DialTimeout, mgr_core.dialWithIntro(laddr, e2e.target_did, intro_json, 400));
+
+    // Security regression 4: Live host_cap revocation on bob terminates E2E intro session immediately.
+    stop_bob.store(true, .release);
+    th_bob.?.join();
+    th_bob = null;
+    try ms_bob.setHostCap(ms_tron.personalMesh().id, &.{});
+    stop_bob.store(false, .release);
+    th_bob = try std.Thread.spawn(.{}, NodeCtx.run, .{&bob_ctx});
+    const kill_dl = compat.monoMs() + 3000;
+    while (compat.monoMs() < kill_dl) {
+        try mgr_core.tick(15);
+        disp_core.tick(&mgr_core);
+        if (mgr_core.findSessionByDid(id_bob.did) == null) break;
+    }
+    try std.testing.expect(mgr_core.findSessionByDid(id_bob.did) == null);
 }

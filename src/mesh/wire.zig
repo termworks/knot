@@ -8,10 +8,11 @@ pub const QuicTransport = libfast.quic_transport.QuicTransport;
 
 pub const StreamKind = enum(u8) {
     ctrl = 0x00,
-    ssh = 0x10,
+    shell = 0x10,
     pipe = 0x20,
     proxy = 0x40,
     relay = 0x50,
+    bridge = 0x60,
 
     pub fn fromByte(b: u8) ?StreamKind {
         return std.enums.fromInt(StreamKind, b);
@@ -36,6 +37,10 @@ pub const PACKET_CLIENT_HELLO: u8 = 0xC1;
 pub const PACKET_SERVER_HELLO: u8 = 0xC2;
 pub const PACKET_HANDSHAKE_FRAG: u8 = 0xC3;
 pub const PACKET_MESH_SIGNAL: u8 = 0xD1;
+pub const PACKET_RENDEZVOUS: u8 = 0xD2;
+pub const RENDEZVOUS_REQ: u8 = 0x01;
+pub const RENDEZVOUS_REP: u8 = 0x02;
+pub const RENDEZVOUS_HDR_LEN: usize = 34;
 pub const HANDSHAKE_MAGIC = [3]u8{ 'K', 'N', 'T' };
 pub const HANDSHAKE_FRAG_HDR_LEN: usize = 10;
 pub const HANDSHAKE_FRAG_MAX: usize = 1150;
@@ -518,7 +523,7 @@ pub fn isDisallowedIceIpv4(ip: [4]u8) bool {
 pub const HandshakeReassembler = struct {
     const MAX_SLOTS = 64;
     const MAX_SLOTS_PER_IP = 2;
-    const MAX_ACTIVE_FRAGS = 8;
+    const MAX_ACTIVE_FRAGS = 20;
 
     const Slot = struct {
         src: SrcKey,

@@ -97,6 +97,34 @@ pub const Paths = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/roster.lock", .{self.state_dir});
     }
 
+    pub fn meshesIndexFile(self: *const Paths) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}/meshes.json", .{self.state_dir});
+    }
+
+    pub fn meshesDir(self: *const Paths) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}/meshes", .{self.state_dir});
+    }
+
+    pub fn meshDir(self: *const Paths, mesh_id: []const u8) ![]u8 {
+        if (!isStrictHex16(mesh_id)) return error.InvalidMeshId;
+        return std.fmt.allocPrint(self.allocator, "{s}/meshes/{s}", .{ self.state_dir, mesh_id });
+    }
+
+    pub fn meshRosterFile(self: *const Paths, mesh_id: []const u8) ![]u8 {
+        if (!isStrictHex16(mesh_id)) return error.InvalidMeshId;
+        return std.fmt.allocPrint(self.allocator, "{s}/meshes/{s}/roster.lock", .{ self.state_dir, mesh_id });
+    }
+
+    pub fn meshInvitesFile(self: *const Paths, mesh_id: []const u8) ![]u8 {
+        if (!isStrictHex16(mesh_id)) return error.InvalidMeshId;
+        return std.fmt.allocPrint(self.allocator, "{s}/meshes/{s}/invites.json", .{ self.state_dir, mesh_id });
+    }
+
+    pub fn meshBridgesFile(self: *const Paths, mesh_id: []const u8) ![]u8 {
+        if (!isStrictHex16(mesh_id)) return error.InvalidMeshId;
+        return std.fmt.allocPrint(self.allocator, "{s}/meshes/{s}/bridges.json", .{ self.state_dir, mesh_id });
+    }
+
     pub fn trustStoreFile(self: *const Paths) ![]u8 {
         return std.fmt.allocPrint(self.allocator, "{s}/trust.store", .{self.state_dir});
     }
@@ -108,7 +136,7 @@ pub const Paths = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/knot.sock", .{self.runtime_dir});
     }
 
-    fn verifyOwnedDir(path: []const u8) !void {
+    pub fn verifyOwnedDir(path: []const u8) !void {
         const st = compat.lstatPath(path) orelse return error.InvalidDirectory;
         if (!st.isDir() or st.isLink()) return error.InvalidDirectory;
         const my_uid = compat.getUid();
@@ -129,6 +157,14 @@ pub const Paths = struct {
     }
 };
 
+pub fn isStrictHex16(s: []const u8) bool {
+    if (s.len != 16) return false;
+    for (s) |ch| {
+        if (!std.ascii.isHex(ch)) return false;
+    }
+    return true;
+}
+
 pub fn validateSafeName(name: []const u8) bool {
     if (name.len == 0 or name.len > 128) return false;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
@@ -145,4 +181,23 @@ test "paths validateSafeName rejects traversal and control chars" {
     try std.testing.expect(!validateSafeName(".."));
     try std.testing.expect(!validateSafeName("../etc"));
     try std.testing.expect(!validateSafeName("a/b"));
+
+    const allocator = std.testing.allocator;
+    var p = Paths{
+        .allocator = allocator,
+        .config_dir = try allocator.dupe(u8, "/tmp/knot-test-cfg"),
+        .state_dir = try allocator.dupe(u8, "/tmp/knot-test-st"),
+        .data_dir = try allocator.dupe(u8, "/tmp/knot-test-dt"),
+        .runtime_dir = try allocator.dupe(u8, "/tmp/knot-test-rt"),
+        .system_mode = false,
+    };
+    defer p.deinit();
+
+    const ok_p = try p.meshRosterFile("0123456789abcdef");
+    defer allocator.free(ok_p);
+    try std.testing.expectEqualStrings("/tmp/knot-test-st/meshes/0123456789abcdef/roster.lock", ok_p);
+    try std.testing.expectError(error.InvalidMeshId, p.meshRosterFile("../../etc/passwd"));
+    try std.testing.expectError(error.InvalidMeshId, p.meshDir("self"));
+    try std.testing.expectError(error.InvalidMeshId, p.meshInvitesFile("0123456789abcde/"));
+    try std.testing.expectError(error.InvalidMeshId, p.meshBridgesFile("01234567"));
 }
