@@ -20,6 +20,8 @@ fn applyChildIsolation(allocator: std.mem.Allocator) void {
     _ = linux.setrlimit(linux.rlimit_resource.CORE, &zero_lim);
     const fsize_lim = linux.rlimit{ .cur = 64 * 1024 * 1024, .max = 64 * 1024 * 1024 };
     _ = linux.setrlimit(linux.rlimit_resource.FSIZE, &fsize_lim);
+    const nofile_lim = linux.rlimit{ .cur = 256, .max = 256 };
+    _ = linux.setrlimit(linux.rlimit_resource.NOFILE, &nofile_lim);
     sanitizeChildEnv(allocator);
     compat.dropAllCaps();
     _ = linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
@@ -148,7 +150,7 @@ const LL_FS_V1_ALL: u64 = LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | L
 
 const LL_FS_RO_DIR: u64 = LL_FS_EXECUTE | LL_FS_READ_FILE | LL_FS_READ_DIR;
 const LL_FS_RO_FILE: u64 = LL_FS_EXECUTE | LL_FS_READ_FILE;
-const LL_FS_RW_DIR: u64 = LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_READ_DIR |
+const LL_FS_RW_DIR: u64 = LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_READ_DIR |
     LL_FS_REMOVE_DIR | LL_FS_REMOVE_FILE | LL_FS_MAKE_DIR | LL_FS_MAKE_REG | LL_FS_MAKE_SYM | LL_FS_REFER | LL_FS_TRUNCATE;
 const LL_FS_RW_FILE: u64 = LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_TRUNCATE;
 
@@ -273,18 +275,27 @@ pub fn spawnPiped(
     const pid: posix.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
-        if (in_pipe[0] != 0) _ = linux.dup2(in_pipe[0], 0);
-        if (out_pipe[1] != 1) _ = linux.dup2(out_pipe[1], 1);
-        if (err_pipe[1] != 2) _ = linux.dup2(err_pipe[1], 2);
+        var in_r = in_pipe[0];
+        var out_w = out_pipe[1];
+        var err_w = err_pipe[1];
+        if (in_r <= 2) {
+            const moved = linux.fcntl(in_r, linux.F.DUPFD_CLOEXEC, @as(usize, 3));
+            if (linux.errno(moved) == .SUCCESS) in_r = @intCast(moved);
+        }
+        if (out_w <= 2) {
+            const moved = linux.fcntl(out_w, linux.F.DUPFD_CLOEXEC, @as(usize, 3));
+            if (linux.errno(moved) == .SUCCESS) out_w = @intCast(moved);
+        }
+        if (err_w <= 2) {
+            const moved = linux.fcntl(err_w, linux.F.DUPFD_CLOEXEC, @as(usize, 3));
+            if (linux.errno(moved) == .SUCCESS) err_w = @intCast(moved);
+        }
+        _ = linux.dup2(in_r, 0);
+        _ = linux.dup2(out_w, 1);
+        _ = linux.dup2(err_w, 2);
         _ = linux.fcntl(0, posix.F.SETFD, @as(usize, 0));
         _ = linux.fcntl(1, posix.F.SETFD, @as(usize, 0));
         _ = linux.fcntl(2, posix.F.SETFD, @as(usize, 0));
-        if (in_pipe[0] > 2) compat.closeFd(in_pipe[0]);
-        if (in_pipe[1] > 2) compat.closeFd(in_pipe[1]);
-        if (out_pipe[0] > 2) compat.closeFd(out_pipe[0]);
-        if (out_pipe[1] > 2) compat.closeFd(out_pipe[1]);
-        if (err_pipe[0] > 2) compat.closeFd(err_pipe[0]);
-        if (err_pipe[1] > 2) compat.closeFd(err_pipe[1]);
         closeFdsFrom(3);
 
         if (sandbox != null) {

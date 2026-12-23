@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.1] - 2026-12-23
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Two-round hardening across knot
+
+### <!-- 3 -->📚 Documentation
+
+- Overhaul docs for v0.7.0 & hardening
+
+## [0.7.0] - 2026-12-23
+
 ## [0.7.0] - 2026-12-23
 
 ### <!-- 0 -->⛰️  Features

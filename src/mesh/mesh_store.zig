@@ -228,6 +228,9 @@ pub const MeshContext = struct {
     roster_path: ?[]u8 = null,
     invites_path: ?[]u8 = null,
     bridges_path: ?[]u8 = null,
+    invites_mtime_sec: i64 = 0,
+    invites_mtime_nsec: i64 = 0,
+    invites_size: u64 = 0,
 
     pub fn deinit(self: *MeshContext, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -820,8 +823,22 @@ pub const MeshStore = struct {
         src_did: []const u8,
         cap: []const u8,
     ) roster_mod.AccessDecision {
+        return self.evaluateInboundInMeshForPq(cfg, m, src_did, null, cap);
+    }
+
+    pub fn evaluateInboundInMeshForPq(
+        self: *const MeshStore,
+        cfg: *const config_mod.Config,
+        m: *const MeshContext,
+        src_did: []const u8,
+        peer_pq_pub: ?[identity_mod.PQ_PUB_LEN]u8,
+        cap: []const u8,
+    ) roster_mod.AccessDecision {
         const peer = m.roster.findPeerByDid(src_did) orelse return .{ .allowed = false, .reason = "not-in-mesh" };
         if (!peer.isActive(compat.nowSec())) return .{ .allowed = false, .reason = "inactive-peer" };
+        if (peer_pq_pub) |pq| {
+            if (!peer.matchesPqPub(pq)) return .{ .allowed = false, .reason = "pq-key-mismatch" };
+        }
         const dec = m.roster.evaluateAccess(cfg, src_did, self.self_did, cap);
         if (!dec.allowed) return dec;
         if (!m.hostCapAllows(cap)) return .{ .allowed = false, .reason = "host-cap-deny" };
@@ -834,10 +851,20 @@ pub const MeshStore = struct {
         src_did: []const u8,
         cap: []const u8,
     ) roster_mod.AccessDecision {
+        return self.evaluateInboundAnyMeshForPq(cfg, src_did, null, cap);
+    }
+
+    pub fn evaluateInboundAnyMeshForPq(
+        self: *const MeshStore,
+        cfg: *const config_mod.Config,
+        src_did: []const u8,
+        peer_pq_pub: ?[identity_mod.PQ_PUB_LEN]u8,
+        cap: []const u8,
+    ) roster_mod.AccessDecision {
         var last_deny = roster_mod.AccessDecision{ .allowed = false, .reason = "unknown-peer" };
         for (self.meshes.items) |m| {
             if (m.roster.findPeerByDid(src_did) == null) continue;
-            const dec = self.evaluateInboundInMesh(cfg, m, src_did, cap);
+            const dec = self.evaluateInboundInMeshForPq(cfg, m, src_did, peer_pq_pub, cap);
             if (dec.allowed) return dec;
             last_deny = dec;
         }

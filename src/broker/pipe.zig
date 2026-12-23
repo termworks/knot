@@ -28,6 +28,7 @@ pub const ActivePipeStream = struct {
     last_active_ms: i64,
     transport: config_mod.PipeTransport = .stdio,
     rx_buf: std.ArrayList(u8) = .empty,
+    pending_in: std.ArrayList(u8) = .empty,
     child: ?sandbox_mod.ChildProcess = null,
     remote_eof_sent: bool = false,
 
@@ -47,8 +48,47 @@ pub const ActivePipeStream = struct {
     pub fn deinit(self: *ActivePipeStream) void {
         if (self.auth_cap) |c| self.allocator.free(c);
         self.rx_buf.deinit(self.allocator);
+        self.pending_in.deinit(self.allocator);
         if (self.child) |*c| c.terminateAndClose();
         self.allocator.destroy(self);
+    }
+
+    fn flushPendingIn(self: *ActivePipeStream, wr_fd: posix.fd_t) bool {
+        if (self.pending_in.items.len == 0) return true;
+        const rc = linux.write(wr_fd, self.pending_in.items.ptr, self.pending_in.items.len);
+        const e = linux.errno(rc);
+        if (e == .AGAIN or e == .INTR) return true;
+        if (e != .SUCCESS or rc == 0) return false;
+        const written: usize = @intCast(rc);
+        if (written >= self.pending_in.items.len) {
+            self.pending_in.clearRetainingCapacity();
+        } else {
+            const rem = self.pending_in.items.len - written;
+            std.mem.copyForwards(u8, self.pending_in.items[0..rem], self.pending_in.items[written..]);
+            self.pending_in.items.len = rem;
+        }
+        return true;
+    }
+
+    fn writeOrBufferIn(self: *ActivePipeStream, wr_fd: posix.fd_t, data: []const u8) bool {
+        if (data.len == 0) return true;
+        if (!self.flushPendingIn(wr_fd)) return false;
+        if (self.pending_in.items.len > 0) {
+            self.pending_in.appendSlice(self.allocator, data) catch return false;
+            return true;
+        }
+        const rc = linux.write(wr_fd, data.ptr, data.len);
+        const e = linux.errno(rc);
+        if (e == .AGAIN or e == .INTR) {
+            self.pending_in.appendSlice(self.allocator, data) catch return false;
+            return true;
+        }
+        if (e != .SUCCESS or rc == 0) return false;
+        const written: usize = @intCast(rc);
+        if (written < data.len) {
+            self.pending_in.appendSlice(self.allocator, data[written..]) catch return false;
+        }
+        return true;
     }
 
     pub fn tick(self: *ActivePipeStream, mgr: *peer_mgr.PeerManager) bool {
@@ -74,10 +114,22 @@ pub const ActivePipeStream = struct {
             }
         }
 
+        if (self.state == .streaming) {
+            if (self.child) |*c| {
+                const wr_fd = if (self.transport == .fd) c.pipe_fd else c.stdin_fd;
+                if (wr_fd >= 0 and !self.flushPendingIn(wr_fd)) {
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.state = .done;
+                    return false;
+                }
+            }
+        }
+
         var tmp: [16384]u8 = undefined;
         var stream_eof = false;
         var rounds: usize = 0;
         while (rounds < 16) : (rounds += 1) {
+            if (self.state == .streaming and self.pending_in.items.len > 0) break;
             const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
                 if (err == error.StreamClosed) stream_eof = true;
                 break;
@@ -91,16 +143,18 @@ pub const ActivePipeStream = struct {
                     return false;
                 }
                 self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                    self.session.transport.closeStream(self.stream_id) catch {};
                     self.state = .done;
                     return false;
                 };
             } else if (self.state == .streaming) {
                 if (self.child) |*c| {
                     const wr_fd = if (self.transport == .fd) c.pipe_fd else c.stdin_fd;
-                    if (wr_fd >= 0) writePipeWithRetry(wr_fd, tmp[0..n]) catch {
+                    if (wr_fd >= 0 and !self.writeOrBufferIn(wr_fd, tmp[0..n])) {
+                        self.session.transport.closeStream(self.stream_id) catch {};
                         self.state = .done;
                         break;
-                    };
+                    }
                 }
             }
         }
@@ -116,7 +170,7 @@ pub const ActivePipeStream = struct {
                 self.handleHeader(mgr, hdr_json) catch |err| {
                     const emsg = std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
                     defer if (emsg.len > 12) self.allocator.free(emsg);
-                    wire.writeFrameQuic(&self.session.transport, self.stream_id, emsg) catch {};
+                    self.session.writeFrameNonblock(self.stream_id, emsg) catch {};
                     self.session.transport.closeStream(self.stream_id) catch {};
                     self.state = .done;
                     return false;
@@ -125,18 +179,19 @@ pub const ActivePipeStream = struct {
                 if (self.rx_buf.items.len > 0) {
                     if (self.child) |*c| {
                         const wr_fd = if (self.transport == .fd) c.pipe_fd else c.stdin_fd;
-                        if (wr_fd >= 0) writePipeWithRetry(wr_fd, self.rx_buf.items) catch {};
+                        if (wr_fd >= 0) _ = self.writeOrBufferIn(wr_fd, self.rx_buf.items);
                     }
                     self.rx_buf.clearRetainingCapacity();
                 }
             } else if (stream_eof) {
+                self.session.transport.closeStream(self.stream_id) catch {};
                 self.state = .done;
                 return false;
             }
         }
 
         if (self.state == .streaming) {
-            if (stream_eof and !self.remote_eof_sent) {
+            if (stream_eof and self.pending_in.items.len == 0 and !self.remote_eof_sent) {
                 self.remote_eof_sent = true;
                 if (self.child) |*c| {
                     if (self.transport == .fd) {
@@ -277,7 +332,7 @@ pub const ActivePipeStream = struct {
             try sandbox_mod.spawnSocketPair(self.allocator, argv.items, &env, &tool.sandbox, false)
         else
             try sandbox_mod.spawnPiped(self.allocator, argv.items, &env, &tool.sandbox);
-        try wire.writeFrameQuic(&self.session.transport, self.stream_id, "{\"ok\":true}");
+        try self.session.writeFrameNonblock(self.stream_id, "{\"ok\":true}");
         self.state = .streaming;
     }
 };

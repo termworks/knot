@@ -25,11 +25,14 @@ pub fn bindUnixSocketMode(path: []const u8, allow_group: bool) !posix.socket_t {
         if (!st.isDir() or st.isLink()) return error.InvalidRuntimeDir;
         if (!isSharedDir(parent)) {
             const my_uid = compat.getUid();
-            if (st.uid != my_uid and my_uid != 0) return error.InvalidRuntimeDir;
+            if (st.uid != my_uid) return error.InvalidRuntimeDir;
             compat.chmod(parent, if (allow_group) 0o750 else 0o700);
         }
     }
-    compat.deleteFile(path);
+    if (compat.lstatPath(path)) |existing| {
+        if (!existing.isSock()) return error.InvalidPath;
+        compat.deleteFile(path);
+    }
 
     const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
@@ -65,7 +68,7 @@ pub fn acceptUnixVerifiedMode(listen_fd: posix.socket_t, allow_root: bool, allow
 pub fn acceptUnixVerifiedCred(listen_fd: posix.socket_t, allow_root: bool, allow_group: bool) !?AcceptedIpc {
     var addr: posix.sockaddr.un = undefined;
     var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.un);
-    const rc = linux.accept4(listen_fd, @ptrCast(&addr), &addr_len, posix.SOCK.CLOEXEC);
+    const rc = linux.accept4(listen_fd, @ptrCast(&addr), &addr_len, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
         .AGAIN => return null,
@@ -228,6 +231,7 @@ test "unix socket SO_PEERCRED framed round-trip" {
     defer compat.closeFd(accepted);
 
     try wire.writeFrameFd(cli, "{\"call\":\"id\"}");
+    _ = wire.pollFdReadable(accepted, 100);
     const req = try wire.readFrameFd(allocator, accepted, 4096);
     defer allocator.free(req);
     try std.testing.expectEqualStrings("{\"call\":\"id\"}", req);

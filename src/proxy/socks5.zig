@@ -75,6 +75,10 @@ pub fn handshakeServer(allocator: std.mem.Allocator, fd: posix.socket_t) !Socks5
     var port_b: [2]u8 = undefined;
     try readBlockingExact(fd, &port_b);
     const port = std.mem.readInt(u16, &port_b, .big);
+    if (port == 0) {
+        try sendReply(fd, 0x05);
+        return error.InvalidPort;
+    }
 
     return .{ .host = host, .port = port };
 }
@@ -96,6 +100,11 @@ pub const Socks5Server = struct {
     conns: std.ArrayList(ActiveSocksConn) = .empty,
 
     pub fn bind(allocator: std.mem.Allocator, host: []const u8, port: u16) !Socks5Server {
+        const ip = if (std.mem.eql(u8, host, "localhost"))
+            [4]u8{ 127, 0, 0, 1 }
+        else
+            wire.parseIpv4Literal(host) orelse return error.AccessDenied;
+        if (ip[0] != 127) return error.AccessDenied;
         const b = try forward.bindTcpListener(host, port);
         return .{
             .allocator = allocator,

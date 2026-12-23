@@ -87,6 +87,51 @@ pub const StarterInitLua =
     \\
 ;
 
+const LUA_SANDBOX_INIT: [:0]const u8 =
+    \\debug = nil
+    \\io = nil
+    \\dofile = nil
+    \\loadfile = nil
+    \\coroutine = nil
+    \\if os then
+    \\  os = {
+    \\    getenv = os.getenv,
+    \\    time = os.time,
+    \\    date = os.date,
+    \\    clock = os.clock,
+    \\    difftime = os.difftime,
+    \\  }
+    \\end
+    \\if load then
+    \\  local _raw_load = load
+    \\  load = function(chunk, chunkname, _, env)
+    \\    if env ~= nil then return _raw_load(chunk, chunkname, "t", env) end
+    \\    return _raw_load(chunk, chunkname, "t")
+    \\  end
+    \\end
+    \\if package then
+    \\  package.loadlib = nil
+    \\  package.path = ""
+    \\  package.cpath = ""
+    \\  if package.loaded then
+    \\    package.loaded.debug = nil
+    \\    package.loaded.io = nil
+    \\    package.loaded.coroutine = nil
+    \\    package.loaded.os = os
+    \\  end
+    \\  if package.preload then
+    \\    package.preload.debug = nil
+    \\    package.preload.io = nil
+    \\    package.preload.coroutine = nil
+    \\    package.preload.os = nil
+    \\  end
+    \\  if package.searchers then
+    \\    package.searchers[3] = nil
+    \\    package.searchers[4] = nil
+    \\  end
+    \\end
+;
+
 pub const LuaRuntime = struct {
     allocator: std.mem.Allocator,
     lua: *Lua,
@@ -98,8 +143,8 @@ pub const LuaRuntime = struct {
         lua.openLibs();
 
         try lua.doString(KnotPrelude);
-        // Disable debug library and native module loading so hooks cannot disarm instruction limits.
-        try lua.doString("debug = nil; if package then package.loadlib = nil end");
+        // Disable debug library (including package.loaded["debug"]) and native C loaders.
+        try lua.doString(LUA_SANDBOX_INIT);
 
         var loaded_files: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -148,7 +193,7 @@ pub const LuaRuntime = struct {
         errdefer lua.deinit();
         lua.openLibs();
         try lua.doString(KnotPrelude);
-        try lua.doString("debug = nil; if package then package.loadlib = nil end");
+        try lua.doString(LUA_SANDBOX_INIT);
 
         const z = try allocator.dupeSentinel(u8, source, 0);
         defer allocator.free(z);
@@ -213,31 +258,49 @@ pub const LuaRuntime = struct {
     }
 };
 
-fn verifyLuaFilePerms(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+fn readVerifiedLuaFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const lst = compat.lstatPath(path) orelse return error.FileNotFound;
     const my_uid = compat.getUid();
-    if (lst.isLink()) {
+    const target_path = if (lst.isLink()) blk: {
         const real = compat.realpathAlloc(allocator, path) orelse return error.InvalidConfigPath;
-        errdefer allocator.free(real);
         if (!std.mem.startsWith(u8, real, "/nix/store/") and !std.mem.startsWith(u8, real, "/etc/static/")) {
+            allocator.free(real);
             return error.UnsafeConfigPermissions;
         }
-        const rst = compat.lstatPath(real) orelse return error.InvalidConfigPath;
-        if (!rst.isReg() or (rst.uid != my_uid and rst.uid != 0) or (rst.perm() & 0o022) != 0) {
-            return error.UnsafeConfigPermissions;
-        }
-        return real;
+        break :blk real;
+    } else try allocator.dupe(u8, path);
+    defer allocator.free(target_path);
+
+    var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (target_path.len == 0 or target_path.len >= stack_buf.len or std.mem.indexOfScalar(u8, target_path, 0) != null) {
+        return error.InvalidConfigPath;
     }
-    if (!lst.isReg() or (lst.uid != my_uid and lst.uid != 0) or (lst.perm() & 0o022) != 0) {
+    @memcpy(stack_buf[0..target_path.len], target_path);
+    stack_buf[target_path.len] = 0;
+    const rc = std.os.linux.open(stack_buf[0..target_path.len :0], .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.UnsafeConfigPermissions;
+    const fd: std.posix.fd_t = @intCast(rc);
+    defer compat.closeFd(fd);
+
+    // Verify ownership, permissions, and file type on the opened fd to eliminate TOCTOU races.
+    const st = compat.fstatFd(fd) orelse return error.UnsafeConfigPermissions;
+    if (!st.isReg() or (st.uid != my_uid and st.uid != 0) or (st.perm() & 0o022) != 0) {
         return error.UnsafeConfigPermissions;
     }
-    return allocator.dupe(u8, path);
+    if (st.size > 2 * 1024 * 1024) return error.FileTooLarge;
+    return compat.readAllFd(allocator, fd, 2 * 1024 * 1024);
+}
+
+fn verifyLuaDirPerms(dir_path: []const u8) !void {
+    const st = compat.lstatPath(dir_path) orelse return error.InvalidLuaPath;
+    const my_uid = compat.getUid();
+    if (!st.isDir() or st.isLink() or (st.uid != my_uid and st.uid != 0) or (st.perm() & 0o022) != 0) {
+        return error.UnsafeConfigPermissions;
+    }
 }
 
 fn execLuaFile(allocator: std.mem.Allocator, lua: *Lua, path: []const u8) !void {
-    const safe_path = try verifyLuaFilePerms(allocator, path);
-    defer allocator.free(safe_path);
-    const raw = try compat.readRegularFileNoFollow(allocator, safe_path, 2 * 1024 * 1024);
+    const raw = try readVerifiedLuaFile(allocator, path);
     defer allocator.free(raw);
     const z = try allocator.dupeSentinel(u8, raw, 0);
     defer allocator.free(z);
@@ -250,6 +313,7 @@ fn execLuaFile(allocator: std.mem.Allocator, lua: *Lua, path: []const u8) !void 
 }
 
 fn prependPackagePath(allocator: std.mem.Allocator, lua: *Lua, lua_dir: []const u8) !void {
+    try verifyLuaDirPerms(lua_dir);
     for (lua_dir) |ch| {
         if (ch == ';' or ch == '?' or ch == 0 or ch == '\n' or ch == '\r') return error.InvalidLuaPath;
     }
@@ -257,16 +321,14 @@ fn prependPackagePath(allocator: std.mem.Allocator, lua: *Lua, lua_dir: []const 
     defer lua.setTop(base);
     _ = lua.getGlobal("package");
     if (lua.typeOf(-1) != .table) return;
-    _ = lua.getField(-1, "path");
-    const cur = if (lua.typeOf(-1) == .string) (lua.toString(-1) catch "") else "";
-    const next_path = try std.fmt.allocPrint(allocator, "{s}/?.lua;{s}/?/init.lua;{s}", .{ lua_dir, lua_dir, cur });
+    const next_path = try std.fmt.allocPrint(allocator, "{s}/?.lua;{s}/?/init.lua", .{ lua_dir, lua_dir });
     defer allocator.free(next_path);
-    lua.pop(1);
     _ = lua.pushString(next_path);
     lua.setField(-2, "path");
 }
 
 fn loadPluginDir(allocator: std.mem.Allocator, lua: *Lua, plugin_dir: []const u8, loaded: *std.ArrayList([]u8)) !void {
+    try verifyLuaDirPerms(plugin_dir);
     var dir = std.Io.Dir.cwd().openDir(compat.io(), plugin_dir, .{ .iterate = true }) catch return;
     defer dir.close(compat.io());
 
@@ -913,4 +975,32 @@ test "lua runtime loads registration-style init.lua and hooks" {
         \\local knot = require("knot")
         \\knot.host.nova = { resume = "false" }
     ));
+
+    // Sandbox hardening: debug, io, coroutine, dofile, loadfile, os.execute, package.loadlib, CWD package.path, and bytecode load are blocked.
+    var rt_sb = try LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\assert(debug == nil)
+        \\assert(io == nil)
+        \\assert(coroutine == nil)
+        \\assert(dofile == nil)
+        \\assert(loadfile == nil)
+        \\assert(os.execute == nil)
+        \\assert(os.exit == nil)
+        \\assert(os.remove == nil)
+        \\assert(type(os.getenv) == "function")
+        \\assert(type(os.time) == "function")
+        \\assert(package.loadlib == nil)
+        \\assert(package.path == "")
+        \\assert(package.cpath == "")
+        \\assert(package.loaded.debug == nil)
+        \\assert(package.loaded.io == nil)
+        \\assert(package.loaded.coroutine == nil)
+        \\local ok_dbg = pcall(require, "debug")
+        \\assert(not ok_dbg)
+        \\local fn_bc, err_bc = load("\27Lua\84\0", "bc", "b")
+        \\assert(fn_bc == nil and err_bc ~= nil)
+        \\local fn_txt = load("return 42", "txt", "bt")
+        \\assert(fn_txt() == 42)
+    );
+    defer rt_sb.deinit();
 }

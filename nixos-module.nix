@@ -135,7 +135,7 @@ in
     extraLuaConfig = lib.mkOption {
       type = lib.types.lines;
       default = "";
-      description = "Additional Lua registration statements appended to /etc/knot/init.lua.";
+      description = "Additional Lua registration statements appended to /etc/knot/init.lua (stored in world-readable /nix/store; never put secrets here).";
     };
   };
 
@@ -163,7 +163,7 @@ in
     users.users.knot = {
       isSystemUser = true;
       group = "knot";
-      home = "/var/lib/knot";
+      home = "/var/empty";
       description = "knot zero-trust mesh daemon";
     };
 

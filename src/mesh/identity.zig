@@ -355,7 +355,7 @@ pub fn decryptSeedFromJson(allocator: std.mem.Allocator, raw: []const u8, passph
     const m_i = if (obj.get("m")) |v| (if (v == .integer) v.integer else return error.CorruptNodeKey) else return error.CorruptNodeKey;
     const t_i = if (obj.get("t")) |v| (if (v == .integer) v.integer else return error.CorruptNodeKey) else return error.CorruptNodeKey;
     const p_i = if (obj.get("p")) |v| (if (v == .integer) v.integer else return error.CorruptNodeKey) else return error.CorruptNodeKey;
-    if (m_i < 8 or m_i > 1024 * 1024 or t_i < 1 or t_i > 32 or p_i < 1 or p_i > 16) return error.CorruptNodeKey;
+    if (m_i < 8 or m_i > 1024 * 1024 or t_i < 1 or t_i > 32 or p_i < 1 or p_i > 16 or m_i < 8 * p_i) return error.CorruptNodeKey;
 
     const salt_s = if (obj.get("salt")) |v| (if (v == .string) v.string else return error.CorruptNodeKey) else return error.CorruptNodeKey;
     const nonce_s = if (obj.get("nonce")) |v| (if (v == .string) v.string else return error.CorruptNodeKey) else return error.CorruptNodeKey;

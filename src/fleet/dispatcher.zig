@@ -218,8 +218,14 @@ pub const StreamDispatcher = struct {
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
-                const s = link.ActiveShellStream.initWithPool(self.allocator, session, stream_id, &self.pty_pool) catch return;
-                self.shell_streams.append(self.allocator, s) catch s.deinit();
+                const s = link.ActiveShellStream.initWithPool(self.allocator, session, stream_id, &self.pty_pool) catch {
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                };
+                self.shell_streams.append(self.allocator, s) catch {
+                    session.transport.closeStream(stream_id) catch {};
+                    s.deinit();
+                };
             },
             .pipe => {
                 var per_peer: usize = 0;
@@ -230,8 +236,14 @@ pub const StreamDispatcher = struct {
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
-                const p = pipe.ActivePipeStream.init(self.allocator, session, stream_id) catch return;
-                self.pipe_streams.append(self.allocator, p) catch p.deinit();
+                const p = pipe.ActivePipeStream.init(self.allocator, session, stream_id) catch {
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                };
+                self.pipe_streams.append(self.allocator, p) catch {
+                    session.transport.closeStream(stream_id) catch {};
+                    p.deinit();
+                };
             },
             .proxy => {
                 var per_peer: usize = 0;
@@ -242,8 +254,14 @@ pub const StreamDispatcher = struct {
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
-                const px = forward.ActiveProxyStream.initWithReversePool(self.allocator, session, stream_id, &self.reverse_pool) catch return;
-                self.proxy_streams.append(self.allocator, px) catch px.deinit();
+                const px = forward.ActiveProxyStream.initWithReversePool(self.allocator, session, stream_id, &self.reverse_pool) catch {
+                    session.transport.closeStream(stream_id) catch {};
+                    return;
+                };
+                self.proxy_streams.append(self.allocator, px) catch {
+                    session.transport.closeStream(stream_id) catch {};
+                    px.deinit();
+                };
             },
             .relay => {
                 const is_relay_node = if (self.mgr_ref) |m| m.config.node_role == .relay else true;
@@ -2231,7 +2249,7 @@ test "blind E2E chained hop (--mode e2e) via dual-signed IntroToken" {
     defer allocator.free(intro_json);
 
     // Complete full E2E X-Wing + ML-DSA-65 PQ handshake directly with bob through tron's blind splice!
-    const e2e_sess = try mgr_core.dialWithIntro(laddr, e2e.target_did, intro_json, 5000);
+    const e2e_sess = try mgr_core.dialWithIntro(laddr, e2e.target_did, e2e.intro.dst_pq_pin, intro_json, 5000);
     try std.testing.expectEqual(wire.PathKind.relay, e2e_sess.path);
 
     // Run exec directly over the E2E-encrypted session to bob.
@@ -2282,8 +2300,8 @@ test "blind E2E chained hop (--mode e2e) via dual-signed IntroToken" {
     // Security regression 3: Direct UDP IntroToken bypass & single-use replay are rejected by bob.
     const bob_direct = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_bob.bound_port});
     defer allocator.free(bob_direct);
-    try std.testing.expectError(error.DialTimeout, mgr_core.dialWithIntro(bob_direct, e2e.target_did, intro_json, 400));
-    try std.testing.expectError(error.DialTimeout, mgr_core.dialWithIntro(laddr, e2e.target_did, intro_json, 400));
+    try std.testing.expectError(error.DialTimeout, mgr_core.dialWithIntro(bob_direct, e2e.target_did, e2e.intro.dst_pq_pin, intro_json, 400));
+    try std.testing.expectError(error.DialTimeout, mgr_core.dialWithIntro(laddr, e2e.target_did, e2e.intro.dst_pq_pin, intro_json, 400));
 
     // Security regression 4: Live host_cap revocation on bob terminates E2E intro session immediately.
     stop_bob.store(true, .release);

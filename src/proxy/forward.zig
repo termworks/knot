@@ -226,6 +226,7 @@ pub fn parseTunnelSpec(allocator: std.mem.Allocator, raw: []const u8) !TunnelMap
 
 const ProxyState = enum {
     awaiting_header,
+    connecting,
     streaming,
     reverse_control,
     done,
@@ -396,7 +397,9 @@ pub const ReverseListenerPool = struct {
 
 pub const ActiveProxyStream = struct {
     pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_PENDING_OUT: usize = 64 * 1024;
     const HEADER_TIMEOUT_MS: i64 = 10_000;
+    const CONNECT_TIMEOUT_MS: i64 = 5_000;
     const IDLE_TIMEOUT_MS: i64 = 300_000;
 
     allocator: std.mem.Allocator,
@@ -408,8 +411,10 @@ pub const ActiveProxyStream = struct {
     auth_cap: ?[]u8 = null,
     auth_fallback_proxy: bool = false,
     created_ms: i64,
+    connect_started_ms: i64 = 0,
     last_active_ms: i64,
     rx_buf: std.ArrayList(u8) = .empty,
+    pending_out: std.ArrayList(u8) = .empty,
     local_fd: posix.socket_t = -1,
     quic_eof: bool = false,
     local_eof: bool = false,
@@ -445,8 +450,56 @@ pub const ActiveProxyStream = struct {
         }
         if (self.auth_cap) |c| self.allocator.free(c);
         self.rx_buf.deinit(self.allocator);
+        self.pending_out.deinit(self.allocator);
         if (self.local_fd >= 0) compat.closeFd(self.local_fd);
         self.allocator.destroy(self);
+    }
+
+    fn flushPendingOut(self: *ActiveProxyStream) bool {
+        if (self.pending_out.items.len == 0 or self.local_fd < 0) return true;
+        const rc = linux.write(self.local_fd, self.pending_out.items.ptr, self.pending_out.items.len);
+        const e = linux.errno(rc);
+        if (e == .AGAIN or e == .INTR) return true;
+        if (e != .SUCCESS or rc == 0) return false;
+        const written: usize = @intCast(rc);
+        if (written >= self.pending_out.items.len) {
+            self.pending_out.clearRetainingCapacity();
+        } else {
+            const rem = self.pending_out.items.len - written;
+            std.mem.copyForwards(u8, self.pending_out.items[0..rem], self.pending_out.items[written..]);
+            self.pending_out.items.len = rem;
+        }
+        return true;
+    }
+
+    fn writeOrBufferOut(self: *ActiveProxyStream, data: []const u8) bool {
+        if (data.len == 0) return true;
+        if (!self.flushPendingOut()) return false;
+        if (self.pending_out.items.len > 0) {
+            if (self.pending_out.items.len + data.len > MAX_PENDING_OUT) return false;
+            self.pending_out.appendSlice(self.allocator, data) catch return false;
+            return true;
+        }
+        const rc = linux.write(self.local_fd, data.ptr, data.len);
+        const e = linux.errno(rc);
+        if (e == .AGAIN or e == .INTR) {
+            if (data.len > MAX_PENDING_OUT) return false;
+            self.pending_out.appendSlice(self.allocator, data) catch return false;
+            return true;
+        }
+        if (e != .SUCCESS or rc == 0) return false;
+        const written: usize = @intCast(rc);
+        if (written < data.len) {
+            if (data.len - written > MAX_PENDING_OUT) return false;
+            self.pending_out.appendSlice(self.allocator, data[written..]) catch return false;
+        }
+        return true;
+    }
+
+    fn failAndClose(self: *ActiveProxyStream) bool {
+        self.session.transport.closeStream(self.stream_id) catch {};
+        self.state = .done;
+        return false;
     }
 
     fn isStillAuthorized(self: *const ActiveProxyStream, mgr: *const peer_mgr.PeerManager) bool {
@@ -469,16 +522,43 @@ pub const ActiveProxyStream = struct {
             self.state = .done;
             return false;
         }
+        if (self.state == .connecting) {
+            if (!self.isStillAuthorized(mgr) or (now - self.connect_started_ms) > CONNECT_TIMEOUT_MS) {
+                self.session.writeFrameNonblock(self.stream_id, "{\"ok\":false,\"error\":\"ConnectFailed\"}") catch {};
+                return self.failAndClose();
+            }
+            var fds = [_]posix.pollfd{.{ .fd = self.local_fd, .events = posix.POLL.OUT, .revents = 0 }};
+            const prc = linux.poll(&fds, 1, 0);
+            if (linux.errno(prc) == .SUCCESS and prc > 0) {
+                var so_err: c_int = 0;
+                var optlen: posix.socklen_t = @sizeOf(c_int);
+                const grc = linux.getsockopt(self.local_fd, posix.SOL.SOCKET, posix.SO.ERROR, std.mem.asBytes(&so_err).ptr, &optlen);
+                if (linux.errno(grc) != .SUCCESS or so_err != 0) {
+                    self.session.writeFrameNonblock(self.stream_id, "{\"ok\":false,\"error\":\"ConnectFailed\"}") catch {};
+                    return self.failAndClose();
+                }
+                self.session.writeFrameNonblock(self.stream_id, "{\"ok\":true}") catch return self.failAndClose();
+                self.state = .streaming;
+                self.last_active_ms = now;
+                if (self.rx_buf.items.len > 0) {
+                    if (!self.writeOrBufferOut(self.rx_buf.items)) return self.failAndClose();
+                    self.rx_buf.clearRetainingCapacity();
+                }
+            }
+            return true;
+        }
         if ((self.state == .streaming or self.state == .reverse_control) and !self.isStillAuthorized(mgr)) {
-            self.session.transport.closeStream(self.stream_id) catch {};
-            self.state = .done;
-            return false;
+            return self.failAndClose();
+        }
+        if (self.state == .streaming and !self.flushPendingOut()) {
+            return self.failAndClose();
         }
 
         var tmp: [16384]u8 = undefined;
         if (!self.quic_eof) {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
+                if (self.state == .streaming and self.pending_out.items.len > 0) break;
                 const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
                     if (err == error.StreamClosed) self.quic_eof = true;
                     break;
@@ -487,49 +567,33 @@ pub const ActiveProxyStream = struct {
                 self.last_active_ms = now;
                 if (self.state == .awaiting_header) {
                     if (self.rx_buf.items.len + n > MAX_HEADER_BYTES + 4) {
-                        self.session.transport.closeStream(self.stream_id) catch {};
-                        self.state = .done;
-                        return false;
+                        return self.failAndClose();
                     }
-                    self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch {
-                        self.state = .done;
-                        return false;
-                    };
+                    self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch return self.failAndClose();
                 } else if (self.state == .streaming and self.local_fd >= 0) {
-                    writeNonblockWithRetry(self.local_fd, tmp[0..n]) catch {
-                        self.state = .done;
-                        break;
-                    };
+                    if (!self.writeOrBufferOut(tmp[0..n])) return self.failAndClose();
                 }
             }
         }
 
         if (self.state == .awaiting_header) {
             const maybe_hdr = wire.tryPopFrameFromBuffer(self.allocator, &self.rx_buf, MAX_HEADER_BYTES) catch {
-                self.session.transport.closeStream(self.stream_id) catch {};
-                self.state = .done;
-                return false;
+                return self.failAndClose();
             };
             if (maybe_hdr) |hdr| {
                 defer self.allocator.free(hdr);
                 self.handleHeader(mgr, hdr) catch |err| {
                     const emsg = std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{\"ok\":false}";
                     defer if (emsg.len > 12) self.allocator.free(emsg);
-                    wire.writeFrameQuic(&self.session.transport, self.stream_id, emsg) catch {};
-                    self.session.transport.closeStream(self.stream_id) catch {};
-                    self.state = .done;
-                    return false;
+                    self.session.writeFrameNonblock(self.stream_id, emsg) catch {};
+                    return self.failAndClose();
                 };
-                if (self.rx_buf.items.len > 0 and self.local_fd >= 0) {
-                    writeNonblockWithRetry(self.local_fd, self.rx_buf.items) catch {
-                        self.state = .done;
-                        return false;
-                    };
+                if (self.state == .streaming and self.rx_buf.items.len > 0 and self.local_fd >= 0) {
+                    if (!self.writeOrBufferOut(self.rx_buf.items)) return self.failAndClose();
                     self.rx_buf.clearRetainingCapacity();
                 }
             } else if (self.quic_eof) {
-                self.state = .done;
-                return false;
+                return self.failAndClose();
             }
         }
 
@@ -576,7 +640,7 @@ pub const ActiveProxyStream = struct {
         }
 
         if (self.state == .streaming and self.local_fd >= 0) {
-            if (self.quic_eof and !self.local_shutdown_sent) {
+            if (self.quic_eof and self.pending_out.items.len == 0 and !self.local_shutdown_sent) {
                 self.local_shutdown_sent = true;
                 _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
             }
@@ -596,12 +660,11 @@ pub const ActiveProxyStream = struct {
                     }
                     self.last_active_ms = now;
                     self.session.sendOnStreamNonblock(self.stream_id, tmp[0..rc]) catch {
-                        self.state = .done;
-                        break;
+                        return self.failAndClose();
                     };
                 }
             }
-            if (self.local_eof and self.quic_eof) {
+            if (self.local_eof and self.quic_eof and self.pending_out.items.len == 0) {
                 self.state = .done;
             }
         }
@@ -657,9 +720,26 @@ pub const ActiveProxyStream = struct {
             if (ex.local_socket) |sock_path| {
                 const canon = try resolveSafeUnixTarget(self.allocator, sock_path);
                 defer self.allocator.free(canon);
-                self.local_fd = try connectUnixSocket(self.allocator, canon);
+                const started = try startConnectUnixNonblock(self.allocator, canon);
+                self.local_fd = started.fd;
+                if (started.in_progress) {
+                    self.connect_started_ms = compat.monoMs();
+                    self.state = .connecting;
+                    return;
+                }
             } else if (ex.local_port > 0) {
-                self.local_fd = try connectTcpIpv4("127.0.0.1", ex.local_port);
+                const sin = posix.sockaddr.in{
+                    .family = posix.AF.INET,
+                    .port = std.mem.nativeToBig(u16, ex.local_port),
+                    .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+                };
+                const started = try startConnectTcpNonblock(sin);
+                self.local_fd = started.fd;
+                if (started.in_progress) {
+                    self.connect_started_ms = compat.monoMs();
+                    self.state = .connecting;
+                    return;
+                }
             } else {
                 return error.ServiceNotExposed;
             }
@@ -672,7 +752,19 @@ pub const ActiveProxyStream = struct {
             const stripped = stripUnixPrefix(target);
             const canon = try resolveSafeUnixTarget(self.allocator, stripped);
             defer self.allocator.free(canon);
-            self.local_fd = try connectUnixSocket(self.allocator, canon);
+            // Force peers through `kind: "expose"` tag ACLs for any socket registered in knot.expose.
+            for (mgr.config.exposes.items) |*ex| {
+                if (ex.local_socket) |es| {
+                    if (isPathPrefixOrReal(self.allocator, canon, es)) return error.AccessDenied;
+                }
+            }
+            const started = try startConnectUnixNonblock(self.allocator, canon);
+            self.local_fd = started.fd;
+            if (started.in_progress) {
+                self.connect_started_ms = compat.monoMs();
+                self.state = .connecting;
+                return;
+            }
         } else if (std.mem.eql(u8, kind, "tcp")) {
             if (!mgr.allowsInbound(peer_did, "proxy")) return error.AccessDenied;
             if (self.auth_cap) |old| self.allocator.free(old);
@@ -680,9 +772,24 @@ pub const ActiveProxyStream = struct {
             self.auth_fallback_proxy = false;
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const hp = try wire.parseHostPort(target, 80);
-            const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
+            // Require IPv4 literals or "localhost" to prevent blocking getaddrinfo() on the single-threaded event loop.
+            const ip = if (std.mem.eql(u8, hp.host, "localhost"))
+                [4]u8{ 127, 0, 0, 1 }
+            else
+                wire.parseIpv4Literal(hp.host) orelse return error.InvalidProxyTarget;
+            const sin = posix.sockaddr.in{
+                .family = posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, hp.port),
+                .addr = @bitCast(ip),
+            };
             if (isBlockedProxyIpv4(sin.addr)) return error.AccessDenied;
-            self.local_fd = try connectTcpSockaddr(sin);
+            const started = try startConnectTcpNonblock(sin);
+            self.local_fd = started.fd;
+            if (started.in_progress) {
+                self.connect_started_ms = compat.monoMs();
+                self.state = .connecting;
+                return;
+            }
         } else if (std.mem.eql(u8, kind, "reverse_listen")) {
             if (!mgr.allowsInbound(peer_did, "proxy")) return error.AccessDenied;
             if (self.auth_cap) |old| self.allocator.free(old);
@@ -748,7 +855,7 @@ pub const ActiveProxyStream = struct {
             try resp.appendSlice(self.allocator, ",\"bound\":");
             try wire.jsonEscapeAppend(self.allocator, &resp, bound_disp);
             try resp.append(self.allocator, '}');
-            try wire.writeFrameQuic(&self.session.transport, self.stream_id, resp.items);
+            try self.session.writeFrameNonblock(self.stream_id, resp.items);
             self.state = .reverse_control;
             return;
         } else if (std.mem.eql(u8, kind, "reverse_claim")) {
@@ -765,7 +872,7 @@ pub const ActiveProxyStream = struct {
             return error.InvalidProxyHeader;
         }
 
-        try wire.writeFrameQuic(&self.session.transport, self.stream_id, "{\"ok\":true}");
+        try self.session.writeFrameNonblock(self.stream_id, "{\"ok\":true}");
         self.state = .streaming;
     }
 };
@@ -815,7 +922,7 @@ pub fn bindUnixListener(allocator: std.mem.Allocator, raw_path: []const u8) !str
         if (!st.isDir() or st.isLink()) return error.InvalidRuntimeDir;
         if (!isSharedDir(parent)) {
             const my_uid = compat.getUid();
-            if (st.uid != my_uid and my_uid != 0) return error.InvalidRuntimeDir;
+            if (st.uid != my_uid) return error.InvalidRuntimeDir;
         }
     }
     if (compat.lstatPath(path)) |existing| {
@@ -847,7 +954,7 @@ fn bindUnixListenerRemote(allocator: std.mem.Allocator, canon_path: []const u8) 
     if (!pst.isDir() or pst.isLink()) return error.InvalidRuntimeDir;
     if (!isSharedDir(parent)) {
         const my_uid = compat.getUid();
-        if (pst.uid != my_uid and my_uid != 0) return error.AccessDenied;
+        if (pst.uid != my_uid) return error.AccessDenied;
     }
     if (compat.lstatPath(path) != null) return error.PathExists;
 
@@ -879,9 +986,10 @@ pub fn acceptTcpNonblock(listen_fd: posix.socket_t) ?posix.socket_t {
 
 pub fn isBlockedProxyIpv4(addr_be: u32) bool {
     const ip: [4]u8 = @bitCast(addr_be);
-    // Block cloud metadata / link-local (169.254.0.0/16, 100.100.100.200), unspecified (0/8), and multicast/broadcast.
+    // Block cloud metadata / link-local (169.254.0.0/16, 100.100.100.200, 192.0.0.0/24), unspecified (0/8), and multicast/broadcast.
     if (ip[0] == 169 and ip[1] == 254) return true;
     if (ip[0] == 100 and ip[1] == 100 and ip[2] == 100 and ip[3] == 200) return true;
+    if (ip[0] == 192 and ip[1] == 0 and ip[2] == 0) return true;
     if (ip[0] == 0 or ip[0] >= 224) return true;
     return false;
 }
@@ -893,7 +1001,39 @@ fn isPathPrefix(path: []const u8, root: []const u8) bool {
     return path.len > clean.len and std.mem.startsWith(u8, path, clean) and path[clean.len] == '/';
 }
 
-fn isForbiddenUnixPath(path: []const u8) bool {
+fn isPathPrefixOrReal(allocator: std.mem.Allocator, path: []const u8, root: []const u8) bool {
+    if (isPathPrefix(path, root)) return true;
+    if (compat.realpathAlloc(allocator, root)) |real_root| {
+        defer allocator.free(real_root);
+        if (isPathPrefix(path, real_root)) return true;
+    }
+    return false;
+}
+
+fn isForbiddenRuntimeSubpath(sub: []const u8) bool {
+    return isPathPrefix(sub, "/knot") or
+        std.mem.eql(u8, sub, "/bus") or
+        isPathPrefix(sub, "/keyring") or
+        isPathPrefix(sub, "/gcr") or
+        isPathPrefix(sub, "/hypr") or
+        isPathPrefix(sub, "/hexe") or
+        isPathPrefix(sub, "/pulse") or
+        isPathPrefix(sub, "/at-spi") or
+        isPathPrefix(sub, "/podman") or
+        isPathPrefix(sub, "/systemd") or
+        isPathPrefix(sub, "/gnupg") or
+        std.mem.eql(u8, sub, "/docker.sock") or
+        std.mem.startsWith(u8, sub, "/sway-ipc") or
+        std.mem.startsWith(u8, sub, "/pipewire-") or
+        std.mem.startsWith(u8, sub, "/wayland-") or
+        std.mem.startsWith(u8, sub, "/tmux-") or
+        std.mem.startsWith(u8, sub, "/nvim.") or
+        std.mem.startsWith(u8, sub, "/emacs") or
+        std.mem.startsWith(u8, sub, "/kitty") or
+        std.mem.startsWith(u8, sub, "/wezterm");
+}
+
+fn isForbiddenUnixPath(allocator: std.mem.Allocator, path: []const u8) bool {
     if (std.mem.endsWith(u8, path, "/knot.sock") or std.mem.eql(u8, path, "knot.sock")) return true;
     if (isPathPrefix(path, "/run/knot") or std.mem.indexOf(u8, path, "/run/knot/") != null) return true;
     if (std.mem.indexOf(u8, path, "/knot/knot.sock") != null) return true;
@@ -901,34 +1041,70 @@ fn isForbiddenUnixPath(path: []const u8) bool {
     if (std.fmt.bufPrint(&tmp_rt_buf, "/tmp/knot-{d}", .{compat.getUid()})) |tmp_rt| {
         if (isPathPrefix(path, tmp_rt)) return true;
     } else |_| {}
-    if (std.mem.eql(u8, path, "/var/run/docker.sock") or std.mem.eql(u8, path, "/run/docker.sock")) return true;
-    if (isPathPrefix(path, "/run/containerd") or isPathPrefix(path, "/var/run/containerd")) return true;
-    if (isPathPrefix(path, "/run/systemd") or isPathPrefix(path, "/var/run/systemd")) return true;
-    if (isPathPrefix(path, "/run/dbus") or isPathPrefix(path, "/var/run/dbus")) return true;
-    if (isPathPrefix(path, "/proc") or isPathPrefix(path, "/sys")) return true;
+    const sys_socks = [_][]const u8{
+        "/var/run/docker.sock", "/run/docker.sock",
+        "/run/docker",          "/var/run/docker",
+        "/run/snapd.socket",    "/run/tailscale",
+        "/run/containerd",      "/var/run/containerd",
+        "/run/podman",          "/var/run/podman",
+        "/run/libvirt",         "/var/run/libvirt",
+        "/run/lxd",             "/var/lib/lxd",
+        "/run/incus",           "/var/lib/incus",
+        "/run/crio",            "/var/run/crio",
+        "/run/k3s",             "/run/systemd",
+        "/var/run/systemd",     "/run/dbus",
+        "/var/run/dbus",        "/proc",
+        "/sys",                 "/tmp/.X11-unix",
+    };
+    for (sys_socks) |sp| {
+        if (isPathPrefix(path, sp)) return true;
+    }
+    if (std.mem.startsWith(u8, path, "/tmp/tmux-") or
+        std.mem.startsWith(u8, path, "/tmp/ssh-") or
+        std.mem.startsWith(u8, path, "/tmp/screen-") or
+        std.mem.startsWith(u8, path, "/tmp/nvim"))
+    {
+        return true;
+    }
+    const base = std.fs.path.basename(path);
+    if (std.mem.startsWith(u8, base, "S.gpg-agent") or
+        std.mem.startsWith(u8, base, "gpg-agent") or
+        std.mem.startsWith(u8, base, "ssh-agent") or
+        std.mem.startsWith(u8, base, "wayland-") or
+        std.mem.startsWith(u8, base, "kitty") or
+        std.mem.startsWith(u8, base, "wezterm") or
+        std.mem.startsWith(u8, base, "nvim."))
+    {
+        return true;
+    }
     if (std.mem.startsWith(u8, path, "/run/user/")) {
         const rest = path["/run/user/".len..];
         if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
-            const sub = rest[slash..];
-            if (isPathPrefix(sub, "/knot") or std.mem.eql(u8, sub, "/bus") or isPathPrefix(sub, "/keyring") or isPathPrefix(sub, "/podman") or isPathPrefix(sub, "/systemd")) {
-                return true;
-            }
+            if (isForbiddenRuntimeSubpath(rest[slash..])) return true;
         }
     }
     if (compat.getenv("KNOT_RUNTIME_DIR")) |rd| {
-        if (rd.len > 0 and isPathPrefix(path, rd)) return true;
+        if (rd.len > 0 and isPathPrefixOrReal(allocator, path, rd)) return true;
     }
     if (compat.getenv("KNOT_SOCKET")) |ks| {
-        if (ks.len > 0 and std.mem.eql(u8, path, ks)) return true;
+        if (ks.len > 0 and isPathPrefixOrReal(allocator, path, ks)) return true;
     }
     if (compat.getenv("SSH_AUTH_SOCK")) |sa| {
-        if (sa.len > 0 and std.mem.eql(u8, path, sa)) return true;
+        if (sa.len > 0 and isPathPrefixOrReal(allocator, path, sa)) return true;
     }
     if (compat.getenv("XDG_RUNTIME_DIR")) |xr| {
         const clean_xr = std.mem.trimEnd(u8, xr, "/");
         if (clean_xr.len > 0 and isPathPrefix(path, clean_xr)) {
-            const rel = path[clean_xr.len..];
-            if (isPathPrefix(rel, "/knot") or std.mem.eql(u8, rel, "/bus") or isPathPrefix(rel, "/keyring") or isPathPrefix(rel, "/podman") or isPathPrefix(rel, "/systemd")) return true;
+            if (isForbiddenRuntimeSubpath(path[clean_xr.len..])) return true;
+        }
+        if (clean_xr.len > 0) {
+            if (compat.realpathAlloc(allocator, clean_xr)) |rxr| {
+                defer allocator.free(rxr);
+                const clean_rxr = std.mem.trimEnd(u8, rxr, "/");
+                if (clean_rxr.len > 0 and isPathPrefix(path, clean_rxr)) {
+                    if (isForbiddenRuntimeSubpath(path[clean_rxr.len..])) return true;
+                }
+            }
         }
     }
     return false;
@@ -938,13 +1114,13 @@ fn resolveSafeUnixTarget(allocator: std.mem.Allocator, raw_path: []const u8) ![]
     if (raw_path.len == 0 or std.mem.indexOfScalar(u8, raw_path, 0) != null) return error.AccessDenied;
     const expanded = compat.expandTilde(allocator, raw_path) catch return error.AccessDenied;
     defer allocator.free(expanded);
-    if (isForbiddenUnixPath(expanded) or link.isProtectedKnotPath(allocator, expanded)) return error.AccessDenied;
+    if (isForbiddenUnixPath(allocator, expanded) or link.isProtectedKnotPath(allocator, expanded)) return error.AccessDenied;
     if (compat.lstatPath(expanded)) |lst| {
         if (lst.isLink()) return error.AccessDenied;
     }
     const canon = link.canonicalizePathWithAncestor(allocator, expanded) catch return error.AccessDenied;
     errdefer allocator.free(canon);
-    if (isForbiddenUnixPath(canon) or link.isProtectedKnotPath(allocator, canon)) return error.AccessDenied;
+    if (isForbiddenUnixPath(allocator, canon) or link.isProtectedKnotPath(allocator, canon)) return error.AccessDenied;
     if (compat.lstatPath(canon)) |lst| {
         if (lst.isLink()) return error.AccessDenied;
     }
@@ -955,6 +1131,35 @@ pub fn isForbiddenUnixTarget(allocator: std.mem.Allocator, raw_path: []const u8)
     const canon = resolveSafeUnixTarget(allocator, raw_path) catch return true;
     allocator.free(canon);
     return false;
+}
+
+fn startConnectTcpNonblock(sin: posix.sockaddr.in) !struct { fd: posix.socket_t, in_progress: bool } {
+    const rc = linux.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    errdefer compat.closeFd(fd);
+
+    const crc = linux.connect(fd, @ptrCast(&sin), @sizeOf(posix.sockaddr.in));
+    const err = linux.errno(crc);
+    if (err == .SUCCESS) return .{ .fd = fd, .in_progress = false };
+    if (err == .INPROGRESS) return .{ .fd = fd, .in_progress = true };
+    return error.ConnectFailed;
+}
+
+fn startConnectUnixNonblock(allocator: std.mem.Allocator, raw_path: []const u8) !struct { fd: posix.socket_t, in_progress: bool } {
+    const path = try compat.expandTilde(allocator, stripUnixPrefix(raw_path));
+    defer allocator.free(path);
+    const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    errdefer compat.closeFd(fd);
+
+    var addr = try makeUnixAddr(path);
+    const crc = linux.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    const err = linux.errno(crc);
+    if (err == .SUCCESS) return .{ .fd = fd, .in_progress = false };
+    if (err == .INPROGRESS or err == .AGAIN) return .{ .fd = fd, .in_progress = true };
+    return error.ConnectFailed;
 }
 
 fn connectTcpSockaddr(sin: posix.sockaddr.in) !posix.socket_t {
@@ -1078,12 +1283,25 @@ pub fn openProxyStream(
 }
 
 pub const QuicBridge = struct {
+    const HALF_CLOSE_TIMEOUT_MS: i64 = 10_000;
+    const IDLE_TIMEOUT_MS: i64 = 300_000;
+
     local_fd: posix.socket_t,
     sid: u64,
     local_eof: bool = false,
     quic_eof: bool = false,
+    half_closed_ms: i64 = 0,
+    last_active_ms: i64 = 0,
 
     pub fn pumpOnce(self: *QuicBridge, sess: *qs.PeerSession) bool {
+        const now = compat.monoMs();
+        if (self.last_active_ms == 0) self.last_active_ms = now;
+        if ((self.half_closed_ms > 0 and (now - self.half_closed_ms) > HALF_CLOSE_TIMEOUT_MS) or
+            (now - self.last_active_ms) > IDLE_TIMEOUT_MS)
+        {
+            sess.transport.closeStream(self.sid) catch {};
+            return false;
+        }
         var tmp: [16384]u8 = undefined;
         if (!self.local_eof) {
             var rounds: usize = 0;
@@ -1096,10 +1314,15 @@ pub const QuicBridge = struct {
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
                     self.local_eof = true;
+                    if (self.half_closed_ms == 0) self.half_closed_ms = now;
                     sess.transport.closeStream(self.sid) catch {};
                     break;
                 }
-                sess.sendOnStreamNonblock(self.sid, tmp[0..rc]) catch return false;
+                self.last_active_ms = now;
+                sess.sendOnStreamNonblock(self.sid, tmp[0..rc]) catch {
+                    sess.transport.closeStream(self.sid) catch {};
+                    return false;
+                };
             }
         }
         if (!self.quic_eof) {
@@ -1108,12 +1331,17 @@ pub const QuicBridge = struct {
                 const n = sess.transport.receiveFromStream(self.sid, &tmp) catch |err| {
                     if (err == error.StreamClosed) {
                         self.quic_eof = true;
+                        if (self.half_closed_ms == 0) self.half_closed_ms = now;
                         _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
                     }
                     break;
                 };
                 if (n == 0) break;
-                writeNonblockWithRetry(self.local_fd, tmp[0..n]) catch return false;
+                self.last_active_ms = now;
+                writeNonblockWithRetry(self.local_fd, tmp[0..n]) catch {
+                    sess.transport.closeStream(self.sid) catch {};
+                    return false;
+                };
             }
         }
         return !(self.local_eof and self.quic_eof);
@@ -1676,4 +1904,23 @@ test "isForbiddenUnixTarget blocks symlinks, knot.sock, docker.sock, and dbus" {
     defer compat.deleteFile(sym);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink("/run/knot/knot.sock", sym)));
     try std.testing.expect(isForbiddenUnixTarget(allocator, sym));
+
+    // Expanded Unix denylist (multiplexers, WMs, agents, container runtimes) and cloud IMDS IPv4 ranges.
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/tmp/tmux-1000/default"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/podman/podman.sock"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/docker/containerd/containerd.sock"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/user/1000/wayland-0"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/user/1000/gcr/ssh"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/user/1000/hypr/sig/.socket.sock"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/user/1000/hexe/daemon.sock"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/snapd.socket"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/run/tailscale/tailscaled.sock"));
+    try std.testing.expect(isForbiddenUnixTarget(allocator, "/tmp/S.gpg-agent"));
+
+    try std.testing.expect(isBlockedProxyIpv4(@bitCast([4]u8{ 192, 0, 0, 192 })));
+    try std.testing.expect(isBlockedProxyIpv4(@bitCast([4]u8{ 169, 254, 169, 254 })));
+    try std.testing.expect(isBlockedProxyIpv4(@bitCast([4]u8{ 100, 100, 100, 200 })));
+    try std.testing.expect(isBlockedProxyIpv4(@bitCast([4]u8{ 0, 0, 0, 0 })));
+    try std.testing.expect(isBlockedProxyIpv4(@bitCast([4]u8{ 224, 0, 0, 1 })));
+    try std.testing.expect(!isBlockedProxyIpv4(@bitCast([4]u8{ 127, 0, 0, 1 })));
 }
