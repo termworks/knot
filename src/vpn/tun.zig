@@ -84,6 +84,7 @@ pub const VpnEngine = struct {
         compat.dropAllCaps();
 
         var routes = routes_mod.RouteTable.init(allocator);
+        routes.local_ipv4 = local_ipv4;
         routes.local_overlay_net = local_ipv4;
         routes.local_overlay_prefix = prefix_len;
 
@@ -111,17 +112,35 @@ pub const VpnEngine = struct {
         try self.routes.rebuildFromRoster(roster, self_did);
     }
 
+    pub fn syncRoutesFromMgr(self: *VpnEngine, mgr: *const peer_mgr.PeerManager) !void {
+        if (self.routes.local_ipv4 == null) {
+            self.routes.local_ipv4 = self.local_ipv4 orelse mgr.identity.overlay_ipv4;
+        }
+        if (mgr.mesh_store) |ms| {
+            try self.routes.rebuildFromMeshStore(ms, mgr.identity.did);
+        } else {
+            try self.routes.rebuildFromRoster(mgr.roster, mgr.identity.did);
+        }
+    }
+
     /// Encapsulate an IPv4 packet into QUIC DATAGRAM 0x01 and send to the matching peer.
     pub fn routeOutboundPacket(self: *VpnEngine, mgr: *peer_mgr.PeerManager, ip_packet: []const u8) !bool {
         if (!self.active) return false;
         const valid = libvine.data.packet_codec.decode(ip_packet) catch return false;
         if (valid.len < 20 or (valid[0] >> 4) != 4) return false;
         const dst_ip: [4]u8 = valid[16..20].*;
-        const target_did = self.routes.lookupIpv4(dst_ip) orelse return false;
-        const sess = mgr.findSessionByDid(target_did) orelse return false;
+        const route = self.routes.lookupRoute(dst_ip) orelse return false;
+        const sess = mgr.findSessionByDid(route.peer_did) orelse return false;
+        if (sess.isIntroSession()) return false;
 
-        const peer = mgr.roster.findPeerByDid(target_did) orelse return false;
-        if (!peer.allowsCapability(mgr.config, "vpn")) return false;
+        if (mgr.mesh_store) |ms| {
+            const mid = route.mesh_id orelse return false;
+            const m = ms.findMeshById(mid) orelse return false;
+            if (!m.hostCapAllows("vpn")) return false;
+            if (!m.roster.evaluateAccess(mgr.config, mgr.identity.did, route.peer_did, "vpn").allowed) return false;
+        } else {
+            if (!mgr.allowsOutbound(route.peer_did, "vpn")) return false;
+        }
 
         var dgram_buf: [1420]u8 = undefined;
         if (1 + valid.len > dgram_buf.len) return error.PacketTooLarge;
@@ -148,8 +167,7 @@ pub const VpnEngine = struct {
     /// Deliver an inbound QUIC DATAGRAM 0x01 IPv4 packet after cryptokey source-IP verification.
     pub fn handleInboundPacket(self: *VpnEngine, mgr: *peer_mgr.PeerManager, session: *qs.PeerSession, ip_packet: []const u8) void {
         if (!self.active) return;
-        const peer = mgr.roster.findPeerByDid(session.peer_did) orelse return;
-        if (!peer.allowsCapability(mgr.config, "vpn")) return;
+        if (session.isIntroSession()) return;
         const valid = libvine.data.packet_codec.decode(ip_packet) catch return;
         if (valid.len < 20 or (valid[0] >> 4) != 4 or (valid[0] & 0x0F) != 5) return;
         const total_len: usize = std.mem.readInt(u16, valid[2..4], .big);
@@ -162,7 +180,7 @@ pub const VpnEngine = struct {
         if (isMartianIpv4(src_ip) or isMartianIpv4(dst_ip)) return;
 
         const local_ip: [4]u8 = self.local_ipv4 orelse blk: {
-            if (mgr.roster.findPeerByDid(mgr.identity.did)) |me| {
+            if (mgr.findPeerByDid(mgr.identity.did)) |me| {
                 if (wire.parseIpv4Literal(me.overlay_ipv4)) |lip| break :blk lip;
             }
             break :blk mgr.identity.overlay_ipv4;
@@ -175,8 +193,16 @@ pub const VpnEngine = struct {
             }
         }
 
-        // Verify source IP owns the longest-prefix-match route for this authenticated peer.
-        if (!self.routes.isAllowedSourceForPeer(src_ip, session.peer_did)) return;
+        // Verify source IP owns the longest-prefix-match route for this authenticated peer and its owning mesh allows vpn.
+        const src_route = self.routes.lookupRoute(src_ip) orelse return;
+        if (!std.mem.eql(u8, src_route.peer_did, session.peer_did)) return;
+        if (mgr.mesh_store) |ms| {
+            const mid = src_route.mesh_id orelse return;
+            const m = ms.findMeshById(mid) orelse return;
+            if (!ms.evaluateInboundInMesh(mgr.config, m, session.peer_did, "vpn").allowed) return;
+        } else {
+            if (!mgr.allowsInbound(session.peer_did, "vpn")) return;
+        }
 
         if (self.tun.live and self.tun.fd >= 0) {
             _ = linux.write(self.tun.fd, pkt.ptr, pkt.len);

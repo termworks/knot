@@ -231,8 +231,8 @@ pub fn handleTop(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 const target = try allocator.dupe(u8, rows.items[selected].name);
                 defer allocator.free(target);
                 guard.leave();
-                const ssh_args = [_][]const u8{target};
-                fleet_cmd.handleSsh(allocator, &ssh_args) catch {};
+                const shell_args = [_][]const u8{target};
+                fleet_cmd.handleShell(allocator, &shell_args) catch {};
                 guard.enter();
                 last_poll_ms = 0;
             }
@@ -423,7 +423,7 @@ fn renderDashboard(
 
     compat.writeStdout("\n");
     ui.printRule(allocator, 88);
-    compat.printStdout(allocator, "  {s}j/k{s} select  ·  {s}Enter/s{s} ssh  ·  {s}p{s} ping/punch  ·  {s}a{s} {s}  ·  {s}r{s} refresh  ·  {s}q{s} quit\n", .{
+    compat.printStdout(allocator, "  {s}j/k{s} select  ·  {s}Enter/s{s} shell  ·  {s}p{s} ping/punch  ·  {s}a{s} {s}  ·  {s}r{s} refresh  ·  {s}q{s} quit\n", .{
         st.accent(), st.reset(), st.ok(),                                      st.reset(), st.info(),  st.reset(),
         st.warn(),   st.reset(), if (show_all) "hide expired" else "show all", st.pink(),  st.reset(), st.bad(),
         st.reset(),

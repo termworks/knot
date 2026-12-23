@@ -41,10 +41,10 @@ knot.vpn.dns = { enable = false, domain = "knot", port = 5354 }
 knot.vpn.exit_node = false
 knot.vpn.subnets = { "192.168.1.0/24" }
 
--- Zero-trust capability ACLs (keyed by rule name; default-deny once any rule exists)
+-- Local host ACL cap (tighten-only; signed tw-roster/3 policies enforce mesh-wide rules)
 knot.acl["dev-mesh"] = {
   match = { tag = "dev" },
-  allow = { "ssh", "exec", "sftp", "vpn", "proxy", "pipe:*" },
+  allow = { "shell", "exec", "cp", "vpn", "proxy", "pipe:*" },
 }
 
 -- Named L4 TCP/Unix forwards (`knot w tun up postgres`)
@@ -60,8 +60,8 @@ knot.expose.api = {
   allow = { "dev" },
 }
 
--- Roaming SSH settings & per-host presets (defaults overridden by CLI flags)
-knot.ssh.detach_ttl = "30m"
+-- Roaming shell settings & per-host presets (defaults overridden by CLI flags)
+knot.shell.detach_ttl = "30m"
 knot.host.nova = {
   cd = "/srv/app",
   shell = "oslo",

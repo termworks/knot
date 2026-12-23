@@ -48,7 +48,7 @@ services.knot = {
   extraLuaConfig = ''
     knot.acl["dev"] = {
       match = { tag = "dev" },
-      allow = { "ssh", "exec", "sftp", "vpn", "proxy", "pipe:*" },
+      allow = { "shell", "exec", "cp", "vpn", "proxy", "pipe:*" },
     }
   '';
 };

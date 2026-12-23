@@ -23,6 +23,8 @@ pub const identity = @import("mesh/identity.zig");
 pub const wire = @import("mesh/wire.zig");
 pub const roster = @import("mesh/roster.zig");
 pub const invite = @import("mesh/invite.zig");
+pub const mesh_store = @import("mesh/mesh_store.zig");
+pub const bridge = @import("mesh/bridge.zig");
 pub const quic_session = @import("mesh/quic_session.zig");
 pub const peer_mgr = @import("mesh/peer_mgr.zig");
 pub const client = @import("cli/client.zig");
@@ -153,11 +155,11 @@ fn dispatchRoot(
     // Direct peer connection: `knot <peer>` (interactive PTY) or `knot <peer> -- <cmd...>`.
     if (tryResolveDirectPeer(allocator, first)) |peer_name| {
         defer allocator.free(peer_name);
-        var ssh_args: std.ArrayList([]const u8) = .empty;
-        defer ssh_args.deinit(allocator);
-        try ssh_args.append(allocator, peer_name);
-        for (rest) |a| try ssh_args.append(allocator, a);
-        return fleet_cmd.handleSsh(allocator, ssh_args.items);
+        var shell_args: std.ArrayList([]const u8) = .empty;
+        defer shell_args.deinit(allocator);
+        try shell_args.append(allocator, peer_name);
+        for (rest) |a| try shell_args.append(allocator, a);
+        return fleet_cmd.handleShell(allocator, shell_args.items);
     }
 
     ui.printErr(allocator, "unknown peer or command: {s}", .{first});
@@ -175,6 +177,7 @@ fn dispatchRoot(
 fn dispatchNode(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, sub: []const u8, rest: []const []const u8) !void {
     if (std.mem.eql(u8, sub, "run")) return daemon_cmd.handleDaemon(allocator, rest);
     if (std.mem.eql(u8, sub, "status")) return daemon_cmd.handleStatus(allocator, rest);
+    if (std.mem.eql(u8, sub, "key")) return daemon_cmd.handleKey(allocator, rest);
     if (std.mem.eql(u8, sub, "doctor")) return handleDoctor(allocator, rest);
     if (std.mem.eql(u8, sub, "logs")) return top_cmd.handleEvents(allocator, rest);
     if (std.mem.eql(u8, sub, "config")) return handleConfig(allocator, rest);
@@ -183,10 +186,17 @@ fn dispatchNode(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, s
 
 fn dispatchMesh(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, sub: []const u8, rest: []const []const u8) !void {
     if (std.mem.eql(u8, sub, "ls")) return mesh_cmd.handlePeers(allocator, rest);
+    if (std.mem.eql(u8, sub, "net")) return mesh_cmd.handleNet(allocator, rest);
+    if (std.mem.eql(u8, sub, "cap")) return mesh_cmd.handleCap(allocator, rest);
+    if (std.mem.eql(u8, sub, "bridge")) return mesh_cmd.handleBridge(allocator, rest);
     if (std.mem.eql(u8, sub, "top")) return top_cmd.handleTop(allocator, rest);
     if (std.mem.eql(u8, sub, "invite")) return mesh_cmd.handleInvite(allocator, rest);
     if (std.mem.eql(u8, sub, "join")) return mesh_cmd.handleJoin(allocator, rest);
     if (std.mem.eql(u8, sub, "revoke")) return mesh_cmd.handleRevoke(allocator, rest);
+    if (std.mem.eql(u8, sub, "allow")) return mesh_cmd.handleAllow(allocator, rest);
+    if (std.mem.eql(u8, sub, "deny")) return mesh_cmd.handleDeny(allocator, rest);
+    if (std.mem.eql(u8, sub, "policy")) return mesh_cmd.handlePolicy(allocator, rest);
+    if (std.mem.eql(u8, sub, "group")) return mesh_cmd.handleGroup(allocator, rest);
     if (std.mem.eql(u8, sub, "ping")) return mesh_cmd.handlePing(allocator, rest);
     if (std.mem.eql(u8, sub, "facts")) return fleet_cmd.handleFacts(allocator, rest);
     if (std.mem.eql(u8, sub, "acl")) return mesh_cmd.handleAcl(allocator, rest);
@@ -259,17 +269,21 @@ fn tryResolveDirectPeer(allocator: std.mem.Allocator, query: []const u8) ?[]u8 {
         if (j.value == .object) if (j.value.object.get("result")) |rv| if (rv == .array and rv.array.items.len > 0 and rv.array.items[0] == .object) {
             const obj = rv.array.items[0].object;
             if (obj.get("is_self")) |sv| if (sv == .bool and sv.bool) return null;
+            if (std.mem.indexOfScalar(u8, query, '@') != null or std.mem.indexOfScalar(u8, query, '/') != null) {
+                return allocator.dupe(u8, query) catch null;
+            }
             if (obj.get("name")) |nv| if (nv == .string) return allocator.dupe(u8, nv.string) catch null;
         };
     } else |_| {}
 
     const rp = p.rosterLockFile() catch return null;
     defer allocator.free(rp);
-    if (!compat.fileExists(rp)) return null;
-    var r = roster.Roster.loadOrInit(allocator, rp, "") catch return null;
-    defer r.deinit();
-    if (r.findPeer(query)) |peer| {
-        if (peer.isActive(compat.nowSec())) return allocator.dupe(u8, peer.name) catch null;
+    if (compat.fileExists(rp)) {
+        var r = roster.Roster.loadOrInit(allocator, rp, "") catch return null;
+        defer r.deinit();
+        if (r.findPeer(query)) |peer| {
+            if (peer.isActive(compat.nowSec())) return allocator.dupe(u8, peer.name) catch null;
+        }
     }
     return null;
 }

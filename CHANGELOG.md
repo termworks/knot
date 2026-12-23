@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.0] - 2026-12-23
+
+### <!-- 0 -->⛰️  Features
+
+- Multi-mesh, bridges, e2e & hardening
+
+### <!-- 3 -->📚 Documentation
+
+- Update docs for multi-mesh & bridges
+
+## [0.6.4] - 2026-12-22
+
 ## [0.6.4] - 2026-12-22
 
 ### <!-- 0 -->⛰️  Features

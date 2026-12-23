@@ -4,7 +4,7 @@
 
 Completions call the built-in `knot _complete` helper (which queries the live daemon socket or local `roster.lock` in ~1 ms) to complete:
 
-- **Top-level groups (`n`, `m`, `w`, `p`) AND live peer names** (for direct `knot <peer>` SSH).
+- **Top-level groups (`n`, `m`, `w`, `p`) AND live peer names** (for direct `knot <peer>` shells).
 - **Group subcommands** for `knot n <TAB>`, `knot m <TAB>`, `knot w <TAB>`, and `knot p <TAB>`.
 - **Peer names** for `m ls`, `m revoke`, `m ping`, `m facts`, `m acl check`, `w vpn exit`, `w proxy`, `p open`, `p nc`.
 - **`<peer>:` targets** for `knot p cp`.

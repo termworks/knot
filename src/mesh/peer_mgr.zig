@@ -5,6 +5,7 @@ const config_mod = @import("../core/lua/config.zig");
 const identity_mod = @import("identity.zig");
 const roster_mod = @import("roster.zig");
 const invite_mod = @import("invite.zig");
+const mesh_store_mod = @import("mesh_store.zig");
 const wire = @import("wire.zig");
 const qs = @import("quic_session.zig");
 
@@ -17,6 +18,7 @@ pub const PendingDial = struct {
     expected_did: ?[]u8 = null,
     expected_pq_pin: ?[identity_mod.PQ_PIN_LEN]u8 = null,
     is_join: bool = false,
+    is_intro: bool = false,
     started_ms: i64,
     completed_session: ?*qs.PeerSession = null,
     rejected_status: ?qs.HandshakeStatus = null,
@@ -44,6 +46,9 @@ pub const PeerManager = struct {
     config: *const config_mod.Config,
     roster: *roster_mod.Roster,
     invites: *invite_mod.InviteStore,
+    mesh_store: ?*mesh_store_mod.MeshStore = null,
+    active_join_mesh_id: ?[]const u8 = null,
+    active_join_inviter_did: ?[]const u8 = null,
     roster_path: ?[]const u8 = null,
     invites_path: ?[]const u8 = null,
     invites_mtime_sec: i64 = 0,
@@ -63,6 +68,7 @@ pub const PeerManager = struct {
     join_rl: wire.RateLimiter = wire.RateLimiter.init(4, 1500),
     reject_rl: wire.RateLimiter = wire.RateLimiter.init(3, 1000),
     replay_cache: wire.ReplayCache = .{},
+    intro_replay_cache: wire.ReplayCache = .{},
     last_keepalive_ms: i64 = 0,
 
     // Extension hooks for streams, datagrams, STUN/relay, and lifecycle events.
@@ -76,6 +82,9 @@ pub const PeerManager = struct {
     on_roster_changed: ?*const fn (ctx: ?*anyopaque) void = null,
     on_pump_relays: ?PumpRelaysFn = null,
     is_relay_local_port: ?*const fn (ctx: ?*anyopaque, port: u16) bool = null,
+    match_e2e_intro_tunnel: ?*const fn (ctx: ?*anyopaque, port: u16, src_did: ?[]const u8, voucher_did: ?[]const u8) bool = null,
+    rendezvous_ctx: ?*anyopaque = null,
+    rendezvous_pump: ?PumpRelaysFn = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -131,6 +140,126 @@ pub const PeerManager = struct {
         self.allocator.free(self.listen_addr);
     }
 
+    pub fn syncDefaultMeshPointers(self: *PeerManager) void {
+        const ms = self.mesh_store orelse return;
+        const def = ms.defaultMesh();
+        self.roster = &def.roster;
+        self.invites = &def.invites;
+        self.roster_path = def.roster_path;
+        self.invites_path = def.invites_path;
+        self.invites_mtime_sec = 0;
+        self.invites_mtime_nsec = 0;
+        self.invites_size = 0;
+    }
+
+    pub fn isTrustedDid(self: *const PeerManager, did: []const u8) bool {
+        if (self.mesh_store) |ms| return ms.isTrustedDidAnyMesh(did);
+        return self.roster.isTrustedDid(did);
+    }
+
+    pub fn isRevokedDid(self: *const PeerManager, did: []const u8) bool {
+        if (self.mesh_store) |ms| return ms.isRevokedAllMeshes(did);
+        return self.roster.isRevokedDid(did);
+    }
+
+    pub fn isRevokedInAnyMesh(self: *const PeerManager, did: []const u8) bool {
+        if (self.mesh_store) |ms| {
+            for (ms.meshes.items) |m| {
+                if (m.roster.findPeerByDid(did)) |p| {
+                    if (p.status == .revoked) return true;
+                }
+            }
+            return false;
+        }
+        return self.roster.isRevokedDid(did);
+    }
+
+    pub fn isExpiredDid(self: *const PeerManager, did: []const u8) bool {
+        if (self.mesh_store) |ms| return ms.isExpiredAllMeshes(did);
+        return self.roster.isExpiredDid(did);
+    }
+
+    fn isVoucherActiveAdminInMesh(self: *const PeerManager, mesh_id: []const u8, voucher_did: []const u8) bool {
+        const ms = self.mesh_store orelse return false;
+        const m = ms.findMeshById(mesh_id) orelse return false;
+        if (m.host_cap.items.len == 0) return false;
+        const vp = m.roster.findPeerByDid(voucher_did) orelse return false;
+        return vp.isActive(compat.nowSec()) and vp.role == .admin;
+    }
+
+    pub fn matchesPqPub(self: *const PeerManager, did: []const u8, pq_pub: [identity_mod.PQ_PUB_LEN]u8) bool {
+        if (self.mesh_store) |ms| return ms.matchesPqPubAnyMesh(did, pq_pub);
+        if (self.roster.findPeerByDid(did)) |peer| return peer.matchesPqPub(pq_pub);
+        return true;
+    }
+
+    pub fn findPeerByDid(self: *const PeerManager, did: []const u8) ?*const roster_mod.PeerEntry {
+        if (self.mesh_store) |ms| return ms.findPeerByDidAnyMesh(did);
+        return self.roster.findPeerByDid(did);
+    }
+
+    pub fn findPeer(self: *const PeerManager, query: []const u8) ?*const roster_mod.PeerEntry {
+        if (self.mesh_store) |ms| {
+            switch (ms.resolvePeerTarget(query)) {
+                .direct => |d| return d.peer,
+                else => return null,
+            }
+        }
+        return self.roster.findPeer(query);
+    }
+
+    pub fn evaluateInbound(self: *const PeerManager, src_did: []const u8, capability: []const u8) roster_mod.AccessDecision {
+        // Check ephemeral E2E IntroToken sessions first (never present in local roster).
+        var it = self.sessions.valueIterator();
+        while (it.next()) |sp| {
+            const s = sp.*;
+            if (std.mem.eql(u8, s.peer_did, src_did) and s.intro_allow.items.len > 0) {
+                if (self.isRevokedInAnyMesh(src_did)) {
+                    return .{ .allowed = false, .reason = "peer revoked" };
+                }
+                const now_sec = compat.nowSec();
+                if (s.intro_expires_at > 0 and now_sec >= s.intro_expires_at) {
+                    return .{ .allowed = false, .reason = "intro expired" };
+                }
+                if (!s.introAllows(capability)) {
+                    return .{ .allowed = false, .reason = "denied by intro token scope" };
+                }
+                const vdid = s.intro_voucher_did orelse return .{ .allowed = false, .reason = "intro voucher missing" };
+                const mid = s.intro_mesh_id orelse return .{ .allowed = false, .reason = "intro mesh missing" };
+                const ms = self.mesh_store orelse return .{ .allowed = false, .reason = "multi-mesh unavailable" };
+                const m = ms.findMeshById(mid) orelse return .{ .allowed = false, .reason = "intro mesh missing" };
+                if (!self.isVoucherActiveAdminInMesh(mid, vdid)) {
+                    return .{ .allowed = false, .reason = "intro voucher untrusted" };
+                }
+                // Voucher cannot delegate capabilities it does not itself hold in this mesh (also enforces host_cap).
+                const vdec = ms.evaluateInboundInMesh(self.config, m, vdid, capability);
+                if (!vdec.allowed) return vdec;
+                if (self.config.acls.items.len > 0 and !self.config.allowsCapability(src_did, .peer, &.{}, capability)) {
+                    return .{ .allowed = false, .reason = "denied by local knot.acl" };
+                }
+                return .{ .allowed = true, .reason = "allowed by dual-signed intro token" };
+            }
+        }
+        if (self.mesh_store) |ms| return ms.evaluateInboundAnyMesh(self.config, src_did, capability);
+        return self.roster.evaluateAccess(self.config, src_did, self.identity.did, capability);
+    }
+
+    pub fn allowsInbound(self: *const PeerManager, src_did: []const u8, capability: []const u8) bool {
+        return self.evaluateInbound(src_did, capability).allowed;
+    }
+
+    pub fn allowsOutbound(self: *const PeerManager, dst_did: []const u8, capability: []const u8) bool {
+        if (self.mesh_store) |ms| {
+            for (ms.meshes.items) |m| {
+                if (m.roster.findPeerByDid(dst_did) != null) {
+                    if (m.roster.evaluateAccess(self.config, self.identity.did, dst_did, capability).allowed) return true;
+                }
+            }
+            return false;
+        }
+        return self.roster.evaluateAccess(self.config, self.identity.did, dst_did, capability).allowed;
+    }
+
     pub fn findSessionByDid(self: *PeerManager, did: []const u8) ?*qs.PeerSession {
         var it = self.sessions.valueIterator();
         while (it.next()) |s| {
@@ -141,32 +270,36 @@ pub const PeerManager = struct {
 
     pub fn findSessionByNameOrDid(self: *PeerManager, query: []const u8) ?*qs.PeerSession {
         if (self.findSessionByDid(query)) |s| return s;
-        if (self.roster.findPeer(query)) |p| {
+        if (self.findPeer(query)) |p| {
             if (self.findSessionByDid(p.did)) |s| return s;
-        }
-        var it = self.sessions.valueIterator();
-        while (it.next()) |s| {
-            if (std.mem.eql(u8, s.*.peer_name, query)) return s.*;
         }
         return null;
     }
 
-    // Return a live QUIC session to a relay peer (role == .relay or matching configured relays).
+    // Return the lowest-RTT live QUIC session to a relay peer across all meshes.
     pub fn findRelaySession(self: *PeerManager) ?*qs.PeerSession {
+        var best: ?*qs.PeerSession = null;
         var it = self.sessions.valueIterator();
         while (it.next()) |s| {
-            if (self.roster.findPeerByDid(s.*.peer_did)) |p| {
-                if (p.role == .relay) return s.*;
+            const sess = s.*;
+            if (sess.transport.isRemoteClosed()) continue;
+            const is_rel = if (self.findPeerByDid(sess.peer_did)) |p| p.role == .relay else false;
+            if (!is_rel) continue;
+            if (best == null or (sess.rtt_ms > 0 and (best.?.rtt_ms == 0 or sess.rtt_ms < best.?.rtt_ms))) {
+                best = sess;
             }
         }
+        if (best != null) return best;
         if (self.config.relays.items.len > 0) {
             var it2 = self.sessions.valueIterator();
             while (it2.next()) |s| {
-                if (s.*.transport.peer_address) |pa| {
+                const sess = s.*;
+                if (sess.transport.isRemoteClosed()) continue;
+                if (sess.transport.peer_address) |pa| {
                     const fmt = wire.formatStorage(self.allocator, pa) catch continue;
                     defer self.allocator.free(fmt);
                     for (self.config.relays.items) |rel| {
-                        if (std.mem.eql(u8, rel, fmt)) return s.*;
+                        if (std.mem.eql(u8, rel, fmt)) return sess;
                     }
                 }
             }
@@ -174,10 +307,18 @@ pub const PeerManager = struct {
         return null;
     }
 
-    // Update a peer's preferred endpoint in the in-memory roster after hole-punching or reconnect.
+    // Update a peer's preferred endpoint in all meshes containing that DID.
     pub fn updatePeerEndpoint(self: *PeerManager, did: []const u8, endpoint: []const u8) void {
         if (endpoint.len == 0) return;
-        const p = self.roster.findPeerByDidMut(did) orelse return;
+        if (self.mesh_store) |ms| {
+            for (ms.meshes.items) |m| updatePeerEndpointInRoster(self.allocator, &m.roster, did, endpoint);
+            return;
+        }
+        updatePeerEndpointInRoster(self.allocator, self.roster, did, endpoint);
+    }
+
+    fn updatePeerEndpointInRoster(allocator: std.mem.Allocator, r: *roster_mod.Roster, did: []const u8, endpoint: []const u8) void {
+        const p = r.findPeerByDidMut(did) orelse return;
         for (p.endpoints.items, 0..) |ep, i| {
             if (std.mem.eql(u8, ep, endpoint)) {
                 if (i != 0) {
@@ -188,13 +329,13 @@ pub const PeerManager = struct {
                 return;
             }
         }
-        const dup = self.allocator.dupe(u8, endpoint) catch return;
-        p.endpoints.insert(self.allocator, 0, dup) catch {
-            self.allocator.free(dup);
+        const dup = allocator.dupe(u8, endpoint) catch return;
+        p.endpoints.insert(allocator, 0, dup) catch {
+            allocator.free(dup);
             return;
         };
         while (p.endpoints.items.len > MAX_PEER_ENDPOINTS) {
-            if (p.endpoints.pop()) |old| self.allocator.free(old);
+            if (p.endpoints.pop()) |old| allocator.free(old);
         }
     }
 
@@ -208,13 +349,276 @@ pub const PeerManager = struct {
                 to_remove.append(self.allocator, entry.key_ptr.*) catch {};
             }
         }
+        var removed_any = false;
         for (to_remove.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
+                removed_any = true;
                 if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
                 kv.value.transport.sendClose() catch {};
                 kv.value.deinit();
             }
         }
+        if (removed_any) {
+            if (self.mesh_store) |ms| {
+                ms.dropAdvertisedFromPeer(did);
+                self.broadcastBridgeAds();
+            }
+        }
+    }
+
+    pub const JoinResult = struct {
+        peer_did: []u8,
+        peer_name: []u8,
+        via_relay: bool,
+
+        pub fn deinit(self: *JoinResult, allocator: std.mem.Allocator) void {
+            allocator.free(self.peer_did);
+            allocator.free(self.peer_name);
+        }
+    };
+
+    /// Join via invite token: try direct UDP first, then fall back to blind relay rendezvous.
+    pub fn joinWithInvite(self: *PeerManager, tok: *const invite_mod.InviteToken, timeout_ms: u32) !JoinResult {
+        return self.joinWithInviteHostCap(tok, if (tok.mesh_name.len > 0) tok.mesh_name else "", &.{"*"}, timeout_ms);
+    }
+
+    pub fn joinWithInviteHostCap(
+        self: *PeerManager,
+        tok: *const invite_mod.InviteToken,
+        desired_alias: []const u8,
+        host_cap: []const []const u8,
+        timeout_ms: u32,
+    ) !JoinResult {
+        var created_mesh = false;
+        var existing_joined_mesh = false;
+        if (self.mesh_store) |ms| {
+            if (!wire.isStrictHex(tok.mesh_id, 16, 16)) return error.InvalidMeshId;
+            if (ms.findMeshById(tok.mesh_id)) |existing| {
+                if (existing.owned) return error.CannotJoinOwnedMesh;
+                existing_joined_mesh = true;
+            } else {
+                const alias = if (desired_alias.len > 0) desired_alias else if (tok.mesh_name.len > 0) tok.mesh_name else "mesh";
+                _ = try ms.ensureJoinedMesh(tok.mesh_id, alias, host_cap);
+                created_mesh = true;
+            }
+            self.active_join_mesh_id = tok.mesh_id;
+            self.active_join_inviter_did = tok.inviter_did;
+        }
+        defer {
+            self.active_join_mesh_id = null;
+            self.active_join_inviter_did = null;
+        }
+        errdefer {
+            if (created_mesh) {
+                if (self.mesh_store) |ms| {
+                    if (ms.leaveMesh(tok.mesh_id)) |rid| self.allocator.free(rid) else |_| {}
+                    self.syncDefaultMeshPointers();
+                }
+            }
+        }
+
+        if (tok.inviter_addr.len > 0) {
+            const direct_ms: u32 = if (tok.relay_addr.len > 0) @min(timeout_ms, 1500) else timeout_ms;
+            if (self.dialExpected(tok.inviter_addr, tok.inviter_did, tok, direct_ms)) |sess| {
+                if (!sess.roster_synced) {
+                    self.disconnectDid(sess.peer_did);
+                    return error.DialTimeout;
+                }
+                if (existing_joined_mesh) {
+                    if (self.mesh_store) |ms| try ms.setHostCap(tok.mesh_id, host_cap);
+                }
+                return .{
+                    .peer_did = try self.allocator.dupe(u8, sess.peer_did),
+                    .peer_name = try self.allocator.dupe(u8, sess.peer_name),
+                    .via_relay = false,
+                };
+            } else |err| switch (err) {
+                error.PeerRevoked, error.PeerUntrusted, error.InviteRejected, error.HandshakeRejected => return err,
+                else => {
+                    if (tok.relay_addr.len == 0) return err;
+                },
+            }
+        }
+        if (tok.relay_addr.len > 0) {
+            const res = try self.dialViaRelayRendezvous(tok, timeout_ms);
+            if (existing_joined_mesh) {
+                if (self.mesh_store) |ms| ms.setHostCap(tok.mesh_id, host_cap) catch {};
+            }
+            return res;
+        }
+        return error.DialTimeout;
+    }
+
+    fn dialViaRelayRendezvous(self: *PeerManager, tok: *const invite_mod.InviteToken, timeout_ms: u32) !JoinResult {
+        const relay_hp = try wire.parseHostPort(tok.relay_addr, 7443);
+        const relay_sin = try wire.parseIpv4Sockaddr(relay_hp.host, relay_hp.port);
+        const relay_dest = wire.sockaddrToStorage(relay_sin);
+        const relay_key = wire.SrcKey.fromStorage(relay_dest);
+
+        const local_mgr_sin = try wire.parseIpv4Sockaddr("127.0.0.1", self.bound_port);
+        const local_mgr_dest = wire.sockaddrToStorage(local_mgr_sin);
+        const local_mgr_key = wire.SrcKey.fromStorage(local_mgr_dest);
+
+        const proxy_bound = try wire.bindUdpSocket("0.0.0.0", 0);
+        defer compat.closeFd(proxy_bound.fd);
+
+        const ProxyCtx = struct {
+            proxy_fd: posix.socket_t,
+            local_mgr_dest: posix.sockaddr.storage,
+            local_mgr_key: wire.SrcKey,
+            relay_dest: posix.sockaddr.storage,
+            relay_key: wire.SrcKey,
+            token_hash: [32]u8,
+
+            fn pump(raw_ctx: ?*anyopaque, _: *PeerManager) void {
+                const self_ctx: *@This() = @ptrCast(@alignCast(raw_ctx orelse return));
+
+                var rx: [wire.RENDEZVOUS_HDR_LEN + 2048]u8 = undefined;
+                var tx: [wire.RENDEZVOUS_HDR_LEN + 2048]u8 = undefined;
+                var rounds: usize = 0;
+                while (rounds < 64 and wire.pollFdReadable(self_ctx.proxy_fd, 0)) : (rounds += 1) {
+                    const pkt = wire.recvfromStorage(self_ctx.proxy_fd, &rx, true) catch break;
+                    if (pkt.len == 0) continue;
+                    const sk = wire.SrcKey.fromStorage(pkt.src);
+                    if (sk.eql(self_ctx.local_mgr_key)) {
+                        if (pkt.len > 2048) continue;
+                        tx[0] = wire.PACKET_RENDEZVOUS;
+                        tx[1] = wire.RENDEZVOUS_REQ;
+                        @memcpy(tx[2..34], &self_ctx.token_hash);
+                        @memcpy(tx[34 .. 34 + pkt.len], rx[0..pkt.len]);
+                        _ = wire.sendtoStorage(self_ctx.proxy_fd, tx[0 .. 34 + pkt.len], self_ctx.relay_dest) catch {};
+                    } else if (sk.eql(self_ctx.relay_key)) {
+                        if (pkt.len <= wire.RENDEZVOUS_HDR_LEN) continue;
+                        if (rx[0] != wire.PACKET_RENDEZVOUS or rx[1] != wire.RENDEZVOUS_REP) continue;
+                        if (!std.mem.eql(u8, rx[2..34], &self_ctx.token_hash)) continue;
+                        _ = wire.sendtoStorage(self_ctx.proxy_fd, rx[wire.RENDEZVOUS_HDR_LEN..pkt.len], self_ctx.local_mgr_dest) catch {};
+                    }
+                }
+            }
+        };
+
+        var pctx = ProxyCtx{
+            .proxy_fd = proxy_bound.fd,
+            .local_mgr_dest = local_mgr_dest,
+            .local_mgr_key = local_mgr_key,
+            .relay_dest = relay_dest,
+            .relay_key = relay_key,
+            .token_hash = tok.tokenHash(),
+        };
+
+        const saved_pump = self.rendezvous_pump;
+        const saved_ctx = self.rendezvous_ctx;
+        self.rendezvous_pump = ProxyCtx.pump;
+        self.rendezvous_ctx = &pctx;
+        defer {
+            self.rendezvous_pump = saved_pump;
+            self.rendezvous_ctx = saved_ctx;
+        }
+
+        const proxy_addr = try std.fmt.allocPrint(self.allocator, "127.0.0.1:{d}", .{proxy_bound.bound_port});
+        defer self.allocator.free(proxy_addr);
+
+        const sess = try self.dialExpected(proxy_addr, tok.inviter_did, tok, timeout_ms);
+        if (!sess.roster_synced) {
+            self.disconnectDid(sess.peer_did);
+            return error.DialTimeout;
+        }
+        const peer_did = try self.allocator.dupe(u8, sess.peer_did);
+        errdefer self.allocator.free(peer_did);
+        const peer_name = try self.allocator.dupe(u8, sess.peer_name);
+        errdefer self.allocator.free(peer_name);
+
+        // Close the temporary rendezvous session and flush CONNECTION_CLOSE reliably before tearing down the proxy.
+        for (0..3) |_| {
+            sess.transport.sendClose() catch {};
+            sess.transport.flush() catch {};
+            compat.sleepMs(15);
+            ProxyCtx.pump(&pctx, self);
+        }
+        self.disconnectDid(peer_did);
+
+        return .{
+            .peer_did = peer_did,
+            .peer_name = peer_name,
+            .via_relay = true,
+        };
+    }
+
+    pub fn dialWithIntro(
+        self: *PeerManager,
+        addr_spec: []const u8,
+        expected_did: []const u8,
+        intro_json: []const u8,
+        timeout_ms: u32,
+    ) !*qs.PeerSession {
+        const hp = try wire.parseHostPort(addr_spec, 7443);
+        const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
+        const target_storage = wire.sockaddrToStorage(sin);
+
+        const kp = try qs.generateKemKeyPair();
+        const kem_pub_bytes = kp.public_key.toBytes();
+        const cid = qs.randomCid();
+        const cid_key = qs.cidToU64(cid);
+        var nonce: [16]u8 = undefined;
+        compat.randomBytes(&nonce);
+        var msg_id_bytes: [4]u8 = undefined;
+        compat.randomBytes(&msg_id_bytes);
+        const msg_id = std.mem.readInt(u32, &msg_id_bytes, .big);
+
+        const ch_raw = try qs.ClientHello.encodeSignedWithIntro(
+            self.allocator,
+            self.identity,
+            self.config.node_name,
+            .intro,
+            cid,
+            kem_pub_bytes,
+            nonce,
+            "",
+            @splat(0),
+            intro_json,
+        );
+
+        const pd = try self.allocator.create(PendingDial);
+        pd.* = .{
+            .client_cid = cid,
+            .kem_sk = kp.secret_key,
+            .msg_id = msg_id,
+            .client_hello_raw = ch_raw,
+            .peer_addr = target_storage,
+            .expected_did = try self.allocator.dupe(u8, expected_did),
+            .is_intro = true,
+            .started_ms = compat.monoMs(),
+        };
+        try self.pending_dials.put(cid_key, pd);
+        defer {
+            if (self.pending_dials.fetchRemove(cid_key)) |kv| {
+                kv.value.deinit(self.allocator);
+                self.allocator.destroy(kv.value);
+            }
+        }
+
+        const deadline = compat.monoMs() + @as(i64, timeout_ms);
+        var last_send: i64 = 0;
+        while (compat.monoMs() < deadline) {
+            const now = compat.monoMs();
+            if (now - last_send >= 150) {
+                try wire.sendHandshakeChunked(self.udp_fd, pd.client_hello_raw, pd.msg_id, target_storage);
+                last_send = now;
+            }
+            try self.tick(20);
+            if (pd.rejected_status) |st| {
+                return switch (st) {
+                    .rejected_revoked => error.PeerRevoked,
+                    .rejected_untrusted => error.PeerUntrusted,
+                    .rejected_invite => error.InviteRejected,
+                    else => error.HandshakeRejected,
+                };
+            }
+            if (pd.completed_session != null) {
+                return self.sessions.get(cid_key) orelse return error.ConnectionClosed;
+            }
+        }
+        return error.DialTimeout;
     }
 
     /// Initiate a 1-RTT QUIC connection (or join via invite token) and wait up to timeout_ms.
@@ -310,11 +714,11 @@ pub const PeerManager = struct {
                 // Re-lookup session by cid_key across tick() boundaries to prevent UAF on disconnect.
                 const sess0 = self.sessions.get(cid_key) orelse return error.ConnectionClosed;
                 try self.sendRosterSync(sess0);
-                const sync_deadline = compat.monoMs() + @min(@as(i64, timeout_ms), 1500);
+                const sync_deadline = compat.monoMs() + @min(@as(i64, timeout_ms), 4000);
                 while (compat.monoMs() < sync_deadline) {
                     const live = self.sessions.get(cid_key) orelse return error.ConnectionClosed;
                     if (live.roster_synced) return live;
-                    try self.tick(15);
+                    try self.tick(5);
                 }
                 return self.sessions.get(cid_key) orelse return error.ConnectionClosed;
             }
@@ -325,6 +729,7 @@ pub const PeerManager = struct {
     /// Process incoming UDP packets, Stream 0 roster gossip, pings, and remote closures.
     pub fn tick(self: *PeerManager, poll_ms: i32) !void {
         if (self.on_pump_relays) |cb| cb(self.hook_ctx, self);
+        if (self.rendezvous_pump) |cb| cb(self.rendezvous_ctx, self);
         if (wire.pollFdReadable(self.udp_fd, poll_ms)) {
             var buf: [2048]u8 = undefined;
             var count: usize = 0;
@@ -360,8 +765,22 @@ pub const PeerManager = struct {
                 try closed_keys.append(self.allocator, entry.key_ptr.*);
                 continue;
             }
-            // Enforce revocation or lease expiration locally.
-            if (self.roster.isRevokedDid(sess.peer_did) or self.roster.isExpiredDid(sess.peer_did)) {
+            // Enforce revocation, lease expiration, or ephemeral intro expiration locally across all meshes.
+            if (sess.isIntroSession()) {
+                const now_sec = compat.nowSec();
+                const intro_expired = sess.intro_expires_at > 0 and now_sec >= sess.intro_expires_at;
+                const intro_revoked = self.isRevokedInAnyMesh(sess.peer_did);
+                const voucher_bad = if (!sess.is_intro_client) blk: {
+                    const vd = sess.intro_voucher_did orelse break :blk true;
+                    const mid = sess.intro_mesh_id orelse break :blk true;
+                    break :blk !self.isVoucherActiveAdminInMesh(mid, vd);
+                } else false;
+                if (intro_expired or intro_revoked or voucher_bad) {
+                    sess.transport.sendClose() catch {};
+                    try closed_keys.append(self.allocator, entry.key_ptr.*);
+                    continue;
+                }
+            } else if (self.isRevokedDid(sess.peer_did) or self.isExpiredDid(sess.peer_did) or (!self.config.auto_trust and sess.roster_synced and !self.isTrustedDid(sess.peer_did))) {
                 sess.transport.sendClose() catch {};
                 try closed_keys.append(self.allocator, entry.key_ptr.*);
                 continue;
@@ -450,15 +869,20 @@ pub const PeerManager = struct {
 
             sess.transport.flush() catch {};
         }
+        if (self.rendezvous_pump) |cb| cb(self.rendezvous_ctx, self);
 
+        var closed_any = false;
         for (closed_keys.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
+                closed_any = true;
+                if (self.mesh_store) |ms| ms.dropAdvertisedFromPeer(kv.value.peer_did);
                 if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
                 kv.value.deinit();
             }
         }
+        if (closed_any) self.broadcastBridgeAds();
         for (newly_revoked.items) |rev_did| {
-            self.disconnectDid(rev_did);
+            if (!self.isTrustedDid(rev_did)) self.disconnectDid(rev_did);
         }
         if (to_gossip) {
             self.persistRoster();
@@ -474,7 +898,58 @@ pub const PeerManager = struct {
         }
     }
 
+    pub fn broadcastBridgeAds(self: *PeerManager) void {
+        if (self.mesh_store == null) return;
+        var it = self.sessions.valueIterator();
+        while (it.next()) |s| {
+            self.sendBridgeAds(s.*) catch {};
+        }
+    }
+
+    pub fn sendBridgeAds(self: *PeerManager, sess: *qs.PeerSession) !void {
+        if (sess.isIntroSession()) return;
+        const ms = self.mesh_store orelse return;
+        for (ms.meshes.items) |m| {
+            if (!m.roster.isTrustedDid(sess.peer_did)) continue;
+            const ads = try ms.buildBridgeAdsJsonForPeer(self.allocator, m, sess.peer_did);
+            defer self.allocator.free(ads);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.allocator);
+            try out.appendSlice(self.allocator, "{\"type\":\"bridge_ads\",\"mesh_id\":");
+            try wire.jsonEscapeAppend(self.allocator, &out, m.id);
+            try out.appendSlice(self.allocator, ",\"peers\":");
+            try out.appendSlice(self.allocator, ads);
+            try out.append(self.allocator, '}');
+            try sess.sendCtrlJson(out.items);
+        }
+    }
+
     pub fn sendRosterSync(self: *PeerManager, sess: *qs.PeerSession) !void {
+        if (sess.isIntroSession()) return;
+        if (self.mesh_store) |ms| {
+            for (ms.meshes.items) |m| {
+                const is_joining_mesh = if (self.active_join_mesh_id) |jid|
+                    (if (self.active_join_inviter_did) |idid|
+                        std.mem.eql(u8, jid, m.id) and std.mem.eql(u8, idid, sess.peer_did)
+                    else
+                        false)
+                else
+                    false;
+                if (!is_joining_mesh and m.roster.findPeerByDid(sess.peer_did) == null) continue;
+                const rjson = try m.roster.toJson(self.allocator);
+                defer self.allocator.free(rjson);
+                var msg: std.ArrayList(u8) = .empty;
+                defer msg.deinit(self.allocator);
+                try msg.appendSlice(self.allocator, "{\"type\":\"roster\",\"mesh_id\":");
+                try wire.jsonEscapeAppend(self.allocator, &msg, m.id);
+                try msg.appendSlice(self.allocator, ",\"roster\":");
+                try msg.appendSlice(self.allocator, rjson);
+                try msg.append(self.allocator, '}');
+                try sess.sendCtrlJson(msg.items);
+            }
+            self.sendBridgeAds(sess) catch {};
+            return;
+        }
         const rjson = try self.roster.toJson(self.allocator);
         defer self.allocator.free(rjson);
         const msg = try std.fmt.allocPrint(self.allocator, "{{\"type\":\"roster\",\"roster\":{s}}}", .{rjson});
@@ -482,15 +957,37 @@ pub const PeerManager = struct {
         try sess.sendCtrlJson(msg);
     }
 
+    fn resolveTargetRoster(self: *PeerManager, mesh_q: ?[]const u8) !*roster_mod.Roster {
+        if (self.mesh_store) |ms| {
+            const m = if (mesh_q) |q| (if (q.len > 0) (ms.findMeshMut(q) orelse return error.MeshNotFound) else ms.defaultMesh()) else ms.defaultMesh();
+            return &m.roster;
+        }
+        return self.roster;
+    }
+
     /// Issue a signed revocation, persist roster, gossip to peers, and immediately drop the revoked peer.
     pub fn revokePeer(self: *PeerManager, query: []const u8) ![]u8 {
-        const target = self.roster.findPeer(query) orelse return error.PeerNotFound;
+        return self.revokePeerInMesh(null, query);
+    }
+
+    pub fn revokePeerInMesh(self: *PeerManager, mesh_q: ?[]const u8, query: []const u8) ![]u8 {
+        const target_roster = blk: {
+            if (mesh_q != null and mesh_q.?.len > 0) break :blk try self.resolveTargetRoster(mesh_q);
+            if (self.mesh_store) |ms| {
+                switch (ms.resolvePeerTarget(query)) {
+                    .direct => |d| break :blk &d.mesh.roster,
+                    else => {},
+                }
+            }
+            break :blk try self.resolveTargetRoster(null);
+        };
+        const target = target_roster.findPeer(query) orelse return error.PeerNotFound;
         const target_did = try self.allocator.dupe(u8, target.did);
         errdefer self.allocator.free(target_did);
         const target_name = try self.allocator.dupe(u8, target.name);
         defer self.allocator.free(target_name);
 
-        var att = try self.roster.issue(self.identity, .{
+        var att = try target_roster.issue(self.identity, .{
             .action = .revoke,
             .subject_did = target_did,
             .subject_name = target_name,
@@ -498,14 +995,98 @@ pub const PeerManager = struct {
         att.deinit(self.allocator);
         self.persistRoster();
 
-        // Broadcast revocation to all other peers first, then close the revoked peer's session.
+        // Broadcast revocation to all other peers first, then close the revoked peer's session if untrusted everywhere.
         var it = self.sessions.valueIterator();
         while (it.next()) |s| {
             if (!std.mem.eql(u8, s.*.peer_did, target_did)) {
                 self.sendRosterSync(s.*) catch {};
             }
         }
-        self.disconnectDid(target_did);
+        if (!self.isTrustedDid(target_did)) self.disconnectDid(target_did);
+        return target_did;
+    }
+
+    fn ensureLocalAdminInRoster(self: *const PeerManager, r: *const roster_mod.Roster) !void {
+        if (r.findPeerByDid(self.identity.did)) |me| {
+            if (me.role != .admin or !me.isActive(compat.nowSec())) return error.AdminRequired;
+            return;
+        }
+        if (self.config.node_role == .relay) return error.AdminRequired;
+    }
+
+    pub fn setPolicy(self: *PeerManager, params: roster_mod.Roster.PolicyParams) !void {
+        return self.setPolicyInMesh(null, params);
+    }
+
+    pub fn setPolicyInMesh(self: *PeerManager, mesh_q: ?[]const u8, params: roster_mod.Roster.PolicyParams) !void {
+        const r = try self.resolveTargetRoster(mesh_q);
+        try self.ensureLocalAdminInRoster(r);
+        var att = try r.issuePolicySet(self.identity, params);
+        att.deinit(self.allocator);
+        self.persistRoster();
+        self.broadcastRoster();
+    }
+
+    pub fn delPolicy(self: *PeerManager, policy_id: []const u8) !void {
+        return self.delPolicyInMesh(null, policy_id);
+    }
+
+    pub fn delPolicyInMesh(self: *PeerManager, mesh_q: ?[]const u8, policy_id: []const u8) !void {
+        const r = try self.resolveTargetRoster(mesh_q);
+        try self.ensureLocalAdminInRoster(r);
+        var att = try r.issuePolicyDel(self.identity, policy_id);
+        att.deinit(self.allocator);
+        self.persistRoster();
+        self.broadcastRoster();
+    }
+
+    pub fn setPeerGroups(self: *PeerManager, query: []const u8, groups: []const []const u8) ![]u8 {
+        return self.setPeerGroupsInMesh(null, query, groups);
+    }
+
+    pub fn setPeerGroupsInMesh(self: *PeerManager, mesh_q: ?[]const u8, query: []const u8, groups: []const []const u8) ![]u8 {
+        const r = try self.resolveTargetRoster(mesh_q);
+        try self.ensureLocalAdminInRoster(r);
+        const target = r.findPeer(query) orelse return error.PeerNotFound;
+        const target_did = try self.allocator.dupe(u8, target.did);
+        errdefer self.allocator.free(target_did);
+        const target_name = try self.allocator.dupe(u8, target.name);
+        defer self.allocator.free(target_name);
+        const target_role = target.role;
+        const target_exit = target.exit_node;
+        const target_exp = target.expires_at;
+        const target_ip4 = try self.allocator.dupe(u8, target.overlay_ipv4);
+        defer self.allocator.free(target_ip4);
+        const target_ip6 = try self.allocator.dupe(u8, target.overlay_ipv6);
+        defer self.allocator.free(target_ip6);
+        var allow_dup: std.ArrayList([]const u8) = .empty;
+        defer allow_dup.deinit(self.allocator);
+        for (target.allow.items) |a| try allow_dup.append(self.allocator, a);
+        var eps_dup: std.ArrayList([]const u8) = .empty;
+        defer eps_dup.deinit(self.allocator);
+        for (target.endpoints.items) |e| try eps_dup.append(self.allocator, e);
+        var subs_dup: std.ArrayList([]const u8) = .empty;
+        defer subs_dup.deinit(self.allocator);
+        for (target.subnets.items) |s| try subs_dup.append(self.allocator, s);
+
+        var att = try r.issue(self.identity, .{
+            .action = .update,
+            .subject_did = target_did,
+            .subject_name = target_name,
+            .role = target_role,
+            .tags = groups,
+            .allow = allow_dup.items,
+            .overlay_ipv4 = target_ip4,
+            .overlay_ipv6 = target_ip6,
+            .endpoints = eps_dup.items,
+            .subnets = subs_dup.items,
+            .exit_node = target_exit,
+            .expires_at = target_exp,
+            .clear_tags = true,
+        });
+        att.deinit(self.allocator);
+        self.persistRoster();
+        self.broadcastRoster();
         return target_did;
     }
 
@@ -569,8 +1150,29 @@ pub const PeerManager = struct {
         } else |_| {}
     }
 
+    fn reloadAllMeshInvites(self: *PeerManager) void {
+        const ms = self.mesh_store orelse return;
+        for (ms.meshes.items) |m| {
+            const ip = m.invites_path orelse continue;
+            const lock = compat.FileLock.acquire(self.allocator, ip);
+            defer if (lock) |l| l.release();
+            if (invite_mod.InviteStore.load(self.allocator, ip)) |fresh| {
+                m.invites.deinit();
+                m.invites = fresh;
+            } else |_| {}
+        }
+    }
+
     fn hasInviteId(self: *const PeerManager, id: []const u8) bool {
         if (id.len == 0) return false;
+        if (self.mesh_store) |ms| {
+            for (ms.meshes.items) |m| {
+                for (m.invites.tokens.items) |t| {
+                    if (std.mem.eql(u8, t.id, id)) return true;
+                }
+            }
+            return false;
+        }
         for (self.invites.tokens.items) |t| {
             if (std.mem.eql(u8, t.id, id)) return true;
         }
@@ -587,17 +1189,25 @@ pub const PeerManager = struct {
         if (meta.mode == .share) return;
         if (meta.mode == .join) {
             if (!self.join_rl.allow(src, now_ms)) return;
-            if (self.invites_path) |ip| {
+            if (self.mesh_store != null) {
+                if (!self.hasInviteId(meta.invite_id)) self.reloadAllMeshInvites();
+            } else if (self.invites_path) |ip| {
                 const lock = compat.FileLock.acquire(self.allocator, ip);
                 defer if (lock) |l| l.release();
                 self.reloadInvitesIfChangedUnlocked();
             }
             if (!self.hasInviteId(meta.invite_id)) return;
+        } else if (meta.mode == .intro) {
+            if (self.mesh_store == null or self.config.node_role == .relay) return;
+            // Only accept E2E intro handshakes arriving from an active e2e_intro loopback tunnel.
+            if (!self.isE2eIntroTunnelStorage(src, null, null)) return;
+            if (self.isRevokedInAnyMesh(meta.did)) return;
+            if (!self.join_rl.allow(src, now_ms)) return;
         } else {
             if (!self.config.auto_trust and
-                !self.roster.isTrustedDid(meta.did) and
-                !self.roster.isRevokedDid(meta.did) and
-                !self.roster.isExpiredDid(meta.did))
+                !self.isTrustedDid(meta.did) and
+                !self.isRevokedDid(meta.did) and
+                !self.isExpiredDid(meta.did))
             {
                 return;
             }
@@ -607,35 +1217,104 @@ pub const PeerManager = struct {
         var ch = qs.ClientHello.decodeAndVerify(self.allocator, data) catch return;
         defer ch.deinit(self.allocator);
 
+        const bridge_mod = @import("bridge.zig");
         var status: qs.HandshakeStatus = .ok;
         var redeemed_invite: ?invite_mod.InviteToken = null;
         defer if (redeemed_invite) |*t| t.deinit(self.allocator);
+        var redeemed_mesh: ?*mesh_store_mod.MeshContext = null;
+        var verified_intro: ?bridge_mod.IntroToken = null;
+        defer if (verified_intro) |*vi| vi.deinit(self.allocator);
+        var intro_mesh_id: ?[]const u8 = null;
 
-        if (self.roster.isRevokedDid(ch.client_did)) {
-            status = .rejected_revoked;
-        } else if (ch.mode == .join) {
-            const inv_lock = if (self.invites_path) |ip| compat.FileLock.acquire(self.allocator, ip) else null;
-            defer if (inv_lock) |l| l.release();
-            self.reloadInvitesIfChangedUnlocked();
-            redeemed_invite = self.invites.redeem(ch.invite_id, ch.client_did, &ch.client_kem_pub, &ch.client_pq_pub, ch.client_nonce, ch.invite_proof);
-            if (redeemed_invite == null) {
+        if (ch.mode == .intro) {
+            const ms = self.mesh_store orelse return;
+            if (self.isRevokedInAnyMesh(ch.client_did)) return;
+            var itok = bridge_mod.IntroToken.fromJson(self.allocator, ch.intro_json) catch return;
+            errdefer itok.deinit(self.allocator);
+            const now_sec = compat.nowSec();
+            // Validate cheap metadata, tunnel binding, and exact voucher mesh membership before ML-DSA-65 verification.
+            if (itok.isExpired(now_sec) or
+                !std.mem.eql(u8, itok.src_did, ch.client_did) or
+                !std.mem.eql(u8, &itok.src_pq_pub, &ch.client_pq_pub) or
+                !std.mem.eql(u8, itok.dst_did, self.identity.did) or
+                !self.isE2eIntroTunnelStorage(src, itok.src_did, itok.voucher_did))
+            {
+                itok.deinit(self.allocator);
                 return;
             }
-            if (self.invites_path) |ip| {
-                self.invites.save(ip) catch return;
-                if (compat.statPath(ip)) |st| {
-                    self.invites_mtime_sec = st.mtime_sec;
-                    self.invites_mtime_nsec = st.mtime_nsec;
-                    self.invites_size = st.size;
+            const m = ms.findMeshById(itok.mesh_id) orelse {
+                itok.deinit(self.allocator);
+                return;
+            };
+            if (m.host_cap.items.len == 0) {
+                itok.deinit(self.allocator);
+                return;
+            }
+            const vp = m.roster.findPeerByDid(itok.voucher_did) orelse {
+                itok.deinit(self.allocator);
+                return;
+            };
+            if (!vp.isActive(now_sec) or vp.role != .admin or !vp.matchesPqPub(itok.voucher_pq_pub)) {
+                itok.deinit(self.allocator);
+                return;
+            }
+            if (!itok.verify(self.allocator)) {
+                itok.deinit(self.allocator);
+                return;
+            }
+            if (!self.intro_replay_cache.checkAndInsert(&itok.id, now_ms)) {
+                itok.deinit(self.allocator);
+                return;
+            }
+            intro_mesh_id = m.id;
+            verified_intro = itok;
+        } else if (ch.mode == .join) {
+            if (self.mesh_store) |ms| {
+                const m = ms.findInviteMesh(ch.invite_id) orelse return;
+                if (m.roster.isRevokedDid(ch.client_did)) {
+                    status = .rejected_revoked;
+                } else {
+                    const inv_lock = if (m.invites_path) |ip| compat.FileLock.acquire(self.allocator, ip) else null;
+                    defer if (inv_lock) |l| l.release();
+                    if (m.invites_path) |ip| {
+                        if (invite_mod.InviteStore.load(self.allocator, ip)) |fresh| {
+                            m.invites.deinit();
+                            m.invites = fresh;
+                        } else |_| {}
+                    }
+                    redeemed_invite = m.invites.redeem(ch.invite_id, ch.client_did, &ch.client_kem_pub, &ch.client_pq_pub, ch.client_nonce, ch.invite_proof);
+                    if (redeemed_invite == null) return;
+                    if (m.invites_path) |ip| {
+                        m.invites.save(ip) catch return;
+                    }
+                    redeemed_mesh = m;
+                }
+            } else {
+                if (self.roster.isRevokedDid(ch.client_did)) {
+                    status = .rejected_revoked;
+                } else {
+                    const inv_lock = if (self.invites_path) |ip| compat.FileLock.acquire(self.allocator, ip) else null;
+                    defer if (inv_lock) |l| l.release();
+                    self.reloadInvitesIfChangedUnlocked();
+                    redeemed_invite = self.invites.redeem(ch.invite_id, ch.client_did, &ch.client_kem_pub, &ch.client_pq_pub, ch.client_nonce, ch.invite_proof);
+                    if (redeemed_invite == null) return;
+                    if (self.invites_path) |ip| {
+                        self.invites.save(ip) catch return;
+                        if (compat.statPath(ip)) |st| {
+                            self.invites_mtime_sec = st.mtime_sec;
+                            self.invites_mtime_nsec = st.mtime_nsec;
+                            self.invites_size = st.size;
+                        }
+                    }
                 }
             }
         } else {
-            if (self.roster.isExpiredDid(ch.client_did)) {
+            if (self.isRevokedDid(ch.client_did) or self.isExpiredDid(ch.client_did)) {
                 status = .rejected_revoked;
-            } else if (!self.roster.isTrustedDid(ch.client_did) and !self.config.auto_trust) {
+            } else if (!self.isTrustedDid(ch.client_did) and !self.config.auto_trust) {
                 return;
-            } else if (self.roster.findPeerByDid(ch.client_did)) |peer| {
-                if (!peer.matchesPqPub(ch.client_pq_pub)) return;
+            } else if (self.findPeerByDid(ch.client_did) != null) {
+                if (!self.matchesPqPub(ch.client_did, ch.client_pq_pub)) return;
             }
         }
 
@@ -668,16 +1347,17 @@ pub const PeerManager = struct {
         wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch return;
         if (status != .ok) return;
 
-        // If joined via invite, immediately sign a hybrid PQ tw-roster/2 trust attestation for joiner and self.
+        // If joined via invite, immediately sign a hybrid PQ tw-roster/3 trust attestation into the owning mesh only.
         if (redeemed_invite) |inv| {
+            const target_roster: *roster_mod.Roster = if (redeemed_mesh) |rm| &rm.roster else self.roster;
             const peer_name = if (inv.name.len > 0) inv.name else ch.client_name;
-            const ep_str = wire.formatStorage(self.allocator, src) catch null;
+            const ep_str = if (!self.isRelayedStorage(src)) wire.formatStorage(self.allocator, src) catch null else null;
             defer if (ep_str) |s| self.allocator.free(s);
             const eps: []const []const u8 = if (ep_str) |s| &.{s} else &.{};
 
-            if (self.roster.findPeerByDid(self.identity.did) == null) {
+            if (target_roster.findPeerByDid(self.identity.did) == null) {
                 const self_ep: []const []const u8 = if (inv.inviter_addr.len > 0) &.{inv.inviter_addr} else &.{};
-                if (self.roster.issue(self.identity, .{
+                if (target_roster.issue(self.identity, .{
                     .action = .trust,
                     .subject_did = self.identity.did,
                     .subject_pq_pub = self.identity.pq_pub_bytes,
@@ -695,8 +1375,21 @@ pub const PeerManager = struct {
                 } else |_| {}
             }
 
+            if (target_roster.policies.items.len == 0 and self.config.node_role != .relay) {
+                if (target_roster.issuePolicySet(self.identity, .{
+                    .id = "admin-all",
+                    .src = "role:admin",
+                    .dst = "*",
+                    .both = false,
+                    .allow = &.{"*"},
+                })) |pa| {
+                    var mpa = pa;
+                    mpa.deinit(self.allocator);
+                } else |_| {}
+            }
+
             const expires_at: i64 = if (inv.peer_ttl_sec > 0) compat.nowSec() + inv.peer_ttl_sec else 0;
-            if (self.roster.issue(self.identity, .{
+            if (target_roster.issue(self.identity, .{
                 .action = .trust,
                 .subject_did = ch.client_did,
                 .subject_pq_pub = ch.client_pq_pub,
@@ -720,7 +1413,7 @@ pub const PeerManager = struct {
         // Replace any stale session for the same DID before registering the new one.
         self.disconnectDid(ch.client_did);
 
-        const resolved_name = if (self.roster.findPeerByDid(ch.client_did)) |p| p.name else ch.client_name;
+        const resolved_name = if (self.findPeerByDid(ch.client_did)) |p| p.name else ch.client_name;
         const is_relayed = self.isRelayedStorage(src);
         if (!is_relayed) {
             if (wire.formatStorage(self.allocator, src)) |src_ep| {
@@ -740,6 +1433,28 @@ pub const PeerManager = struct {
             resolved_name,
         ) catch return;
         if (is_relayed) sess.path = .relay;
+        if (verified_intro) |*vi| {
+            for (vi.allow.items) |c| {
+                sess.intro_allow.append(self.allocator, self.allocator.dupe(u8, c) catch {
+                    sess.deinit();
+                    return;
+                }) catch {
+                    sess.deinit();
+                    return;
+                };
+            }
+            sess.intro_expires_at = vi.expires_at;
+            sess.intro_voucher_did = self.allocator.dupe(u8, vi.voucher_did) catch {
+                sess.deinit();
+                return;
+            };
+            if (intro_mesh_id) |imid| {
+                sess.intro_mesh_id = self.allocator.dupe(u8, imid) catch {
+                    sess.deinit();
+                    return;
+                };
+            }
+        }
 
         self.sessions.put(qs.cidToU64(srv_cid), sess) catch {
             sess.deinit();
@@ -751,9 +1466,14 @@ pub const PeerManager = struct {
         }
         if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
 
-        // Push current signed roster immediately over encrypted Stream 0.
-        self.sendRosterSync(sess) catch {};
-        self.broadcastRoster();
+        // Push current signed roster immediately over encrypted Stream 0 to regular mesh sessions (never intro sessions).
+        if (!sess.isIntroSession()) {
+            if (redeemed_invite != null) {
+                self.broadcastRoster();
+            } else {
+                self.sendRosterSync(sess) catch {};
+            }
+        }
     }
 
     fn handleServerHello(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
@@ -773,14 +1493,14 @@ pub const PeerManager = struct {
         if (pd.expected_pq_pin) |pin| {
             if (!identity_mod.verifyPqPin(self.allocator, sh.server_did, &sh.server_pq_pub, pin)) return;
         }
-        if (!pd.is_join) {
-            if (self.roster.isRevokedDid(sh.server_did) or self.roster.isExpiredDid(sh.server_did)) {
+        if (!pd.is_join and !pd.is_intro) {
+            if (self.isRevokedDid(sh.server_did) or self.isExpiredDid(sh.server_did)) {
                 pd.rejected_status = .rejected_revoked;
                 return;
             }
-            if (!self.roster.isTrustedDid(sh.server_did) and !self.config.auto_trust) return;
-            if (self.roster.findPeerByDid(sh.server_did)) |peer| {
-                if (!peer.matchesPqPub(sh.server_pq_pub)) return;
+            if (!self.isTrustedDid(sh.server_did) and !self.config.auto_trust) return;
+            if (self.findPeerByDid(sh.server_did) != null) {
+                if (!self.matchesPqPub(sh.server_did, sh.server_pq_pub)) return;
             }
         }
         if (sh.status != .ok) {
@@ -808,6 +1528,7 @@ pub const PeerManager = struct {
             sh.server_name,
         ) catch return;
         if (self.isRelayedStorage(src)) sess.path = .relay;
+        if (pd.is_intro) sess.is_intro_client = true;
 
         self.sessions.put(key, sess) catch {
             sess.deinit();
@@ -824,6 +1545,15 @@ pub const PeerManager = struct {
         const ip = std.mem.bigToNative(u32, sin.addr);
         if (ip != 0x7f000001) return false;
         return cb(self.hook_ctx, std.mem.bigToNative(u16, sin.port));
+    }
+
+    fn isE2eIntroTunnelStorage(self: *const PeerManager, src: posix.sockaddr.storage, src_did: ?[]const u8, voucher_did: ?[]const u8) bool {
+        const cb = self.match_e2e_intro_tunnel orelse return false;
+        if (src.family != posix.AF.INET) return false;
+        const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&src));
+        const ip = std.mem.bigToNative(u32, sin.addr);
+        if (ip != 0x7f000001) return false;
+        return cb(self.hook_ctx, std.mem.bigToNative(u16, sin.port), src_did, voucher_did);
     }
 
     fn handleCtrlFrame(
@@ -862,7 +1592,50 @@ pub const PeerManager = struct {
             }
             return false;
         }
+        if (std.mem.eql(u8, t_val.string, "bridge_ads")) {
+            if (sess.isIntroSession()) return false;
+            if (raw.len > 64 * 1024) return false;
+            const now_ms = compat.monoMs();
+            if (sess.last_bridge_ads_rx_ms == 0) {
+                sess.last_bridge_ads_rx_ms = now_ms;
+            } else if (now_ms > sess.last_bridge_ads_rx_ms) {
+                const refill: i64 = @divFloor(now_ms - sess.last_bridge_ads_rx_ms, 500);
+                if (refill > 0) {
+                    const next_tok = @min(@as(i64, sess.bridge_ads_rx_tokens) + refill, 6);
+                    sess.bridge_ads_rx_tokens = @intCast(next_tok);
+                    sess.last_bridge_ads_rx_ms += refill * 500;
+                }
+            }
+            if (sess.bridge_ads_rx_tokens == 0) return false;
+            sess.bridge_ads_rx_tokens -= 1;
+
+            const ms = self.mesh_store orelse return false;
+            const mid_v = parsed.value.object.get("mesh_id") orelse return false;
+            if (mid_v != .string) return false;
+            const m = ms.findMeshById(mid_v.string) orelse return false;
+            if (!m.roster.isTrustedDid(sess.peer_did)) return false;
+            const verified_peer = m.roster.findPeerByDid(sess.peer_did) orelse return false;
+            const peers_v = parsed.value.object.get("peers") orelse return false;
+            if (peers_v != .array) return false;
+            const changed = try ms.applyBridgeAdsJson(sess.peer_did, verified_peer.name, m.id, peers_v.array.items);
+            if (changed) {
+                // Only re-broadcast if at least one local bridge re-exports peers from this mesh.
+                var reexports = false;
+                for (ms.meshes.items) |tm| {
+                    for (tm.bridges.items) |br| {
+                        if (std.mem.eql(u8, br.target_mesh_id, m.id)) {
+                            reexports = true;
+                            break;
+                        }
+                    }
+                    if (reexports) break;
+                }
+                if (reexports) self.broadcastBridgeAds();
+            }
+            return false;
+        }
         if (std.mem.eql(u8, t_val.string, "roster")) {
+            if (sess.isIntroSession()) return false;
             const now_ms = compat.monoMs();
             if (sess.last_roster_rx_ms == 0) {
                 sess.last_roster_rx_ms = now_ms;
@@ -879,6 +1652,35 @@ pub const PeerManager = struct {
             const r_val = parsed.value.object.get("roster") orelse return false;
             const r_str = std.json.Stringify.valueAlloc(self.allocator, r_val, .{}) catch return false;
             defer self.allocator.free(r_str);
+
+            if (self.mesh_store) |ms| {
+                const mid_v = parsed.value.object.get("mesh_id") orelse return false;
+                if (mid_v != .string) return false;
+                const target_mesh = ms.findMeshByIdMut(mid_v.string) orelse return false;
+                const is_active_join = !target_mesh.owned and
+                    target_mesh.roster.attestations.items.len == 0 and
+                    !sess.is_server and
+                    self.active_join_mesh_id != null and
+                    std.mem.eql(u8, target_mesh.id, self.active_join_mesh_id.?) and
+                    self.active_join_inviter_did != null and
+                    std.mem.eql(u8, sess.peer_did, self.active_join_inviter_did.?);
+                if (!is_active_join and !target_mesh.roster.isTrustedDid(sess.peer_did)) return false;
+
+                var res = try target_mesh.roster.mergeJsonScoped(r_str, is_active_join, if (is_active_join) sess.peer_did else null);
+                defer {
+                    for (res.revoked_dids.items) |d| self.allocator.free(d);
+                    res.revoked_dids.deinit(self.allocator);
+                }
+                for (res.revoked_dids.items) |d| {
+                    try newly_revoked.append(self.allocator, try self.allocator.dupe(u8, d));
+                }
+                sess.roster_synced = true;
+                if (res.added > 0) {
+                    target_mesh.save(self.allocator) catch {};
+                    self.sendBridgeAds(sess) catch {};
+                }
+                return res.added > 0;
+            }
 
             // During initial join (empty roster) accept attestations issued by our authenticated inviter.
             const bootstrap = self.roster.attestations.items.len == 0;
@@ -897,6 +1699,10 @@ pub const PeerManager = struct {
     }
 
     fn persistRoster(self: *PeerManager) void {
+        if (self.mesh_store) |ms| {
+            ms.save() catch {};
+            return;
+        }
         if (self.roster_path) |p| self.roster.save(p) catch {};
     }
 
@@ -941,7 +1747,7 @@ test "Slice 1 gate: two-node localhost UDP QUIC invite -> join -> gossip -> revo
         .inviter_addr = addr_a,
         .name = "laptop",
         .tags = &.{"dev"},
-        .allow = &.{ "ssh", "pipe:hexe" },
+        .allow = &.{ "shell", "pipe:hexe" },
         .ttl_sec = 300,
     });
     defer tok.deinit(allocator);

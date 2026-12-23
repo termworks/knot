@@ -20,6 +20,7 @@ pub const HandshakeMode = enum(u8) {
     connect = 0,
     join = 1,
     share = 2,
+    intro = 3,
 };
 
 pub const HandshakeStatus = enum(u8) {
@@ -41,12 +42,14 @@ pub const ClientHello = struct {
     client_name: []u8,
     invite_id: []u8,
     invite_proof: [32]u8,
+    intro_json: []u8,
     raw_bytes: []u8,
 
     pub fn deinit(self: *ClientHello, allocator: std.mem.Allocator) void {
         allocator.free(self.client_did);
         allocator.free(self.client_name);
         allocator.free(self.invite_id);
+        allocator.free(self.intro_json);
         allocator.free(self.raw_bytes);
     }
 
@@ -60,6 +63,21 @@ pub const ClientHello = struct {
         client_nonce: [16]u8,
         invite_id: []const u8,
         invite_proof: [32]u8,
+    ) ![]u8 {
+        return encodeSignedWithIntro(allocator, id, node_name, mode, client_cid, client_kem_pub, client_nonce, invite_id, invite_proof, "");
+    }
+
+    pub fn encodeSignedWithIntro(
+        allocator: std.mem.Allocator,
+        id: *const identity_mod.NodeIdentity,
+        node_name: []const u8,
+        mode: HandshakeMode,
+        client_cid: [wire.CONN_ID_LEN]u8,
+        client_kem_pub: [KEM_PUB_LEN]u8,
+        client_nonce: [16]u8,
+        invite_id: []const u8,
+        invite_proof: [32]u8,
+        intro_json: []const u8,
     ) ![]u8 {
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(allocator);
@@ -78,6 +96,9 @@ pub const ClientHello = struct {
         try appendLenBytes(allocator, &buf, node_name);
         try appendLenBytes(allocator, &buf, invite_id);
         try buf.appendSlice(allocator, &invite_proof);
+        if (mode == .intro) {
+            try appendLenBytes(allocator, &buf, intro_json);
+        }
 
         const sig = try id.signHybrid(buf.items);
         try buf.appendSlice(allocator, &sig.ed25519);
@@ -97,7 +118,7 @@ pub const ClientHello = struct {
 
     pub fn peekMeta(data: []const u8) !PeekMeta {
         if (data.len < 4 + 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16 + 8 + 6 + 32 + HYBRID_SIG_LEN) return error.InvalidHandshake;
-        if (data.len > 16 * 1024) return error.InvalidHandshake;
+        if (data.len > 32 * 1024) return error.InvalidHandshake;
         if (data[0] != wire.PACKET_CLIENT_HELLO) return error.InvalidHandshake;
         if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
 
@@ -115,7 +136,14 @@ pub const ClientHello = struct {
         const did_slice = try readLenBytes(body, &pos);
         const name_slice = try readLenBytes(body, &pos);
         const invite_slice = try readLenBytes(body, &pos);
-        if (pos + 32 != body.len) return error.InvalidHandshake;
+        if (mode == .intro) {
+            if (pos + 32 > body.len) return error.InvalidHandshake;
+            pos += 32;
+            const intro_slice = try readLenBytes(body, &pos);
+            if (pos != body.len or intro_slice.len == 0 or intro_slice.len > 16 * 1024) return error.InvalidHandshake;
+        } else {
+            if (pos + 32 != body.len) return error.InvalidHandshake;
+        }
         if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
         if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
         if (invite_slice.len > 64) return error.InvalidHandshake;
@@ -131,7 +159,7 @@ pub const ClientHello = struct {
 
     pub fn decodeAndVerify(allocator: std.mem.Allocator, data: []const u8) !ClientHello {
         if (data.len < 4 + 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16 + 8 + 6 + 32 + HYBRID_SIG_LEN) return error.InvalidHandshake;
-        if (data.len > 16 * 1024) return error.InvalidHandshake;
+        if (data.len > 32 * 1024) return error.InvalidHandshake;
         if (data[0] != wire.PACKET_CLIENT_HELLO) return error.InvalidHandshake;
         if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return error.InvalidHandshake;
 
@@ -161,11 +189,20 @@ pub const ClientHello = struct {
         const did_slice = try readLenBytes(body, &pos);
         const name_slice = try readLenBytes(body, &pos);
         const invite_slice = try readLenBytes(body, &pos);
-        if (pos + 32 != body.len) return error.InvalidHandshake;
+        if (pos + 32 > body.len) return error.InvalidHandshake;
+        const invite_proof: [32]u8 = body[pos..][0..32].*;
+        pos += 32;
+        const intro_slice: []const u8 = if (mode == .intro) blk: {
+            const sl = try readLenBytes(body, &pos);
+            if (pos != body.len or sl.len == 0 or sl.len > 16 * 1024) return error.InvalidHandshake;
+            break :blk sl;
+        } else blk: {
+            if (pos != body.len) return error.InvalidHandshake;
+            break :blk "";
+        };
         if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
         if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
         if (invite_slice.len > 64) return error.InvalidHandshake;
-        const invite_proof: [32]u8 = body[pos..][0..32].*;
 
         if (!identity_mod.verifyHybridSignature(allocator, did_slice, client_pq_pub, body, ed_sig, pq_sig)) {
             return error.InvalidSignature;
@@ -177,6 +214,8 @@ pub const ClientHello = struct {
         errdefer allocator.free(name_copy);
         const inv_copy = try allocator.dupe(u8, invite_slice);
         errdefer allocator.free(inv_copy);
+        const intro_copy = try allocator.dupe(u8, intro_slice);
+        errdefer allocator.free(intro_copy);
         const raw_copy = try allocator.dupe(u8, data);
 
         return .{
@@ -190,6 +229,7 @@ pub const ClientHello = struct {
             .client_name = name_copy,
             .invite_id = inv_copy,
             .invite_proof = invite_proof,
+            .intro_json = intro_copy,
             .raw_bytes = raw_copy,
         };
     }
@@ -386,6 +426,8 @@ pub const PeerSession = struct {
     last_pong_ms: i64 = 0,
     last_roster_rx_ms: i64 = 0,
     roster_rx_tokens: u8 = 6,
+    last_bridge_ads_rx_ms: i64 = 0,
+    bridge_ads_rx_tokens: u8 = 6,
     rtt_ms: u32 = 0,
     roster_synced: bool = false,
     rx_pn_init: bool = false,
@@ -394,6 +436,23 @@ pub const PeerSession = struct {
     transport: libfast.quic_transport.QuicTransport,
     ctrl_rx_buf: std.ArrayList(u8) = .empty,
     pending_accept_streams: std.ArrayList(PendingAcceptStream) = .empty,
+    intro_allow: std.ArrayList([]u8) = .empty,
+    intro_expires_at: i64 = 0,
+    intro_voucher_did: ?[]u8 = null,
+    intro_mesh_id: ?[]u8 = null,
+    is_intro_client: bool = false,
+
+    pub fn isIntroSession(self: *const PeerSession) bool {
+        return self.is_intro_client or self.intro_allow.items.len > 0 or self.intro_voucher_did != null;
+    }
+
+    pub fn introAllows(self: *const PeerSession, cap: []const u8) bool {
+        const config_mod = @import("../core/lua/config.zig");
+        for (self.intro_allow.items) |c| {
+            if (config_mod.capMatches(c, cap)) return true;
+        }
+        return false;
+    }
 
     pub const MAX_CONN_STREAMS: usize = 128;
     pub const MAX_STREAM_OOO_CHUNKS: usize = 256;
@@ -422,7 +481,7 @@ pub const PeerSession = struct {
             .peer_did = try allocator.dupe(u8, peer_did),
             .peer_name = try allocator.dupe(u8, peer_name),
             .is_server = is_server,
-            .connected_at_ms = now,
+            .connected_at_ms = compat.nowMs(),
             .last_rx_ms = now,
             .transport = undefined,
         };
@@ -448,6 +507,10 @@ pub const PeerSession = struct {
     pub fn deinit(self: *PeerSession) void {
         self.pending_accept_streams.deinit(self.allocator);
         self.ctrl_rx_buf.deinit(self.allocator);
+        for (self.intro_allow.items) |c| self.allocator.free(c);
+        self.intro_allow.deinit(self.allocator);
+        if (self.intro_voucher_did) |d| self.allocator.free(d);
+        if (self.intro_mesh_id) |m| self.allocator.free(m);
         self.transport.deinit();
         self.allocator.free(self.peer_did);
         self.allocator.free(self.peer_name);
@@ -542,8 +605,8 @@ pub const PeerSession = struct {
 
         const prev_addr = self.transport.peer_address;
         try self.transport.feedPacket(data, src);
-        // Only allow strictly newer authenticated packets to migrate peer_address.
-        if (!is_newer and prev_addr != null) {
+        // Only allow strictly newer authenticated packets on non-intro sessions to migrate peer_address.
+        if ((!is_newer or self.isIntroSession()) and prev_addr != null) {
             self.transport.peer_address = prev_addr;
         }
     }
@@ -551,7 +614,7 @@ pub const PeerSession = struct {
     fn validateDecryptedFrames(self: *PeerSession, payload: []const u8) !void {
         var offset: usize = 0;
         while (offset < payload.len) {
-            const ftype = libfast.quic_frame.FrameType.decode(payload[offset..]) catch return;
+            const ftype = libfast.quic_frame.FrameType.decode(payload[offset..]) catch return error.InvalidFrame;
             switch (ftype) {
                 .ping => offset += 1,
                 .connection_close => return,

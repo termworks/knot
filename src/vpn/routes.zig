@@ -1,18 +1,22 @@
 const std = @import("std");
 const libvine = @import("libvine");
 const compat = @import("../core/compat.zig");
+const identity_mod = @import("../mesh/identity.zig");
 const roster_mod = @import("../mesh/roster.zig");
+const mesh_store_mod = @import("../mesh/mesh_store.zig");
 const wire = @import("../mesh/wire.zig");
 
 pub const RouteEntry = struct {
     prefix: libvine.core.types.VinePrefix,
     peer_did: []u8,
     peer_name: []u8,
+    mesh_id: ?[]u8 = null,
     is_exit: bool = false,
 
     pub fn deinit(self: *RouteEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.peer_did);
         allocator.free(self.peer_name);
+        if (self.mesh_id) |m| allocator.free(m);
     }
 };
 
@@ -20,6 +24,7 @@ pub const RouteTable = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(RouteEntry) = .empty,
     exit_peer_did: ?[]u8 = null,
+    local_ipv4: ?[4]u8 = null,
     local_overlay_net: [4]u8 = .{ 100, 100, 0, 0 },
     local_overlay_prefix: u8 = 16,
 
@@ -42,15 +47,58 @@ pub const RouteTable = struct {
     pub fn rebuildFromRoster(self: *RouteTable, roster: *const roster_mod.Roster, self_did: []const u8) !void {
         for (self.entries.items) |*e| e.deinit(self.allocator);
         self.entries.clearRetainingCapacity();
+        try self.appendFromRoster(roster, self_did, null, true, false);
+    }
 
+    pub fn rebuildFromMeshStore(self: *RouteTable, ms: *const mesh_store_mod.MeshStore, self_did: []const u8) !void {
+        for (self.entries.items) |*e| e.deinit(self.allocator);
+        self.entries.clearRetainingCapacity();
+        const personal_id = mesh_store_mod.computeMeshId(ms.self_did, &ms.self_pq_pub_bytes);
+
+        // Pass 1: personal mesh first (highest priority).
+        for (ms.meshes.items) |m| {
+            if (!std.mem.eql(u8, m.id, &personal_id)) continue;
+            if (!m.hostCapAllows("vpn")) continue;
+            try self.appendFromRoster(&m.roster, self_did, m.id, true, false);
+        }
+        // Pass 2: other locally owned meshes.
+        for (ms.meshes.items) |m| {
+            if (!m.owned or std.mem.eql(u8, m.id, &personal_id)) continue;
+            if (!m.hostCapAllows("vpn")) continue;
+            try self.appendFromRoster(&m.roster, self_did, m.id, true, false);
+        }
+        // Pass 3: joined non-owned meshes (require vpn host_cap, enforce deterministic overlay IP, never auto-import subnets).
+        for (ms.meshes.items) |m| {
+            if (m.owned) continue;
+            if (!m.hostCapAllows("vpn")) continue;
+            try self.appendFromRoster(&m.roster, self_did, m.id, false, true);
+        }
+    }
+
+    fn appendFromRoster(
+        self: *RouteTable,
+        roster: *const roster_mod.Roster,
+        self_did: []const u8,
+        mesh_id: ?[]const u8,
+        allow_subnets: bool,
+        enforce_derived_ip: bool,
+    ) !void {
         const now_sec = compat.nowSec();
         for (roster.peers.items) |peer| {
             if (!peer.isActive(now_sec)) continue;
             if (std.mem.eql(u8, peer.did, self_did)) continue;
 
-            // Peer's deterministic overlay /32 route (must be inside local overlay CIDR, non-martian, and non-duplicate).
+            // Peer's deterministic overlay /32 route (must be inside local overlay CIDR, non-martian, non-local, and non-duplicate).
             if (wire.parseIpv4Literal(peer.overlay_ipv4)) |ip4| {
-                if (isValidOverlayPeerIp(ip4, self.local_overlay_net, self.local_overlay_prefix) and !self.hasHostRoute(ip4)) {
+                const is_self_ip = if (self.local_ipv4) |lip| std.mem.eql(u8, &lip, &ip4) else false;
+                const derived_ok = !enforce_derived_ip or identity_mod.didMatchesOverlayIpv4(
+                    self.allocator,
+                    peer.did,
+                    ip4,
+                    self.local_overlay_net,
+                    self.local_overlay_prefix,
+                );
+                if (!is_self_ip and derived_ok and isValidOverlayPeerIp(ip4, self.local_overlay_net, self.local_overlay_prefix) and !self.hasHostRoute(ip4)) {
                     try self.entries.append(self.allocator, .{
                         .prefix = .{
                             .network = libvine.core.types.VineAddress.init(ip4),
@@ -58,55 +106,74 @@ pub const RouteTable = struct {
                         },
                         .peer_did = try self.allocator.dupe(u8, peer.did),
                         .peer_name = try self.allocator.dupe(u8, peer.name),
+                        .mesh_id = if (mesh_id) |mid| try self.allocator.dupe(u8, mid) else null,
                     });
                 }
             }
 
-            // Peer's signed advertised subnet CIDRs (rejecting catch-alls, martians, and overlay hijacks).
-            for (peer.subnets.items) |cidr| {
-                const parsed = libvine.core.types.VinePrefix.parse(cidr) catch continue;
-                if (!isSafeSubnetPrefixForOverlay(parsed, self.local_overlay_net, self.local_overlay_prefix)) continue;
-                try self.entries.append(self.allocator, .{
-                    .prefix = parsed,
-                    .peer_did = try self.allocator.dupe(u8, peer.did),
-                    .peer_name = try self.allocator.dupe(u8, peer.name),
-                });
+            // Peer's signed advertised subnet CIDRs (owned meshes only; reject catch-alls, martians, overlay hijacks, and cross-mesh overlaps).
+            if (allow_subnets) {
+                for (peer.subnets.items) |cidr| {
+                    const parsed = libvine.core.types.VinePrefix.parse(cidr) catch continue;
+                    if (!isSafeSubnetPrefixForOverlay(parsed, self.local_overlay_net, self.local_overlay_prefix)) continue;
+                    if (self.hasOverlappingSubnetFromOtherMesh(parsed, mesh_id)) continue;
+                    try self.entries.append(self.allocator, .{
+                        .prefix = parsed,
+                        .peer_did = try self.allocator.dupe(u8, peer.did),
+                        .peer_name = try self.allocator.dupe(u8, peer.name),
+                        .mesh_id = if (mesh_id) |mid| try self.allocator.dupe(u8, mid) else null,
+                    });
+                }
             }
 
             // Default route (0.0.0.0/0) if selected as exit node and peer advertises exit_node.
             if (self.exit_peer_did) |ex_did| {
                 if (peer.exit_node and std.mem.eql(u8, peer.did, ex_did)) {
-                    try self.entries.append(self.allocator, .{
-                        .prefix = .{
-                            .network = libvine.core.types.VineAddress.init(.{ 0, 0, 0, 0 }),
-                            .prefix_len = 0,
-                        },
-                        .peer_did = try self.allocator.dupe(u8, peer.did),
-                        .peer_name = try self.allocator.dupe(u8, peer.name),
-                        .is_exit = true,
-                    });
+                    var has_exit = false;
+                    for (self.entries.items) |e| if (e.is_exit) {
+                        has_exit = true;
+                        break;
+                    };
+                    if (!has_exit) {
+                        try self.entries.append(self.allocator, .{
+                            .prefix = .{
+                                .network = libvine.core.types.VineAddress.init(.{ 0, 0, 0, 0 }),
+                                .prefix_len = 0,
+                            },
+                            .peer_did = try self.allocator.dupe(u8, peer.did),
+                            .peer_name = try self.allocator.dupe(u8, peer.name),
+                            .mesh_id = if (mesh_id) |mid| try self.allocator.dupe(u8, mid) else null,
+                            .is_exit = true,
+                        });
+                    }
                 }
             }
         }
     }
 
-    /// Longest-prefix-match lookup for an IPv4 destination address.
-    pub fn lookupIpv4(self: *const RouteTable, dst: [4]u8) ?[]const u8 {
-        var best_did: ?[]const u8 = null;
+    pub fn lookupRoute(self: *const RouteTable, dst: [4]u8) ?*const RouteEntry {
+        var best: ?*const RouteEntry = null;
         var best_len: i16 = -1;
         const dst_u32 = ipv4ToU32(dst);
 
-        for (self.entries.items) |entry| {
+        for (self.entries.items) |*entry| {
             if (prefixMatches(entry.prefix.network.octets, entry.prefix.prefix_len, dst_u32)) {
                 const plen: i16 = @intCast(entry.prefix.prefix_len);
                 if (plen > best_len) {
                     best_len = plen;
-                    best_did = entry.peer_did;
+                    best = entry;
                 }
             }
         }
-        return best_did;
+        return best;
     }
+
+    /// Longest-prefix-match lookup for an IPv4 destination address.
+    pub fn lookupIpv4(self: *const RouteTable, dst: [4]u8) ?[]const u8 {
+        const entry = self.lookupRoute(dst) orelse return null;
+        return entry.peer_did;
+    }
+
     // Strict longest-prefix-match reverse-path verification prevents coarser routes from spoofing /32 peers.
     pub fn isAllowedSourceForPeer(self: *const RouteTable, src: [4]u8, peer_did: []const u8) bool {
         const owner = self.lookupIpv4(src) orelse return false;
@@ -116,6 +183,17 @@ pub const RouteTable = struct {
     fn hasHostRoute(self: *const RouteTable, ip: [4]u8) bool {
         for (self.entries.items) |e| {
             if (e.prefix.prefix_len == 32 and std.mem.eql(u8, &e.prefix.network.octets, &ip)) return true;
+        }
+        return false;
+    }
+
+    fn hasOverlappingSubnetFromOtherMesh(self: *const RouteTable, p: libvine.core.types.VinePrefix, mesh_id: ?[]const u8) bool {
+        const cur_mid = mesh_id orelse return false;
+        for (self.entries.items) |e| {
+            if (e.is_exit or e.prefix.prefix_len == 0) continue;
+            const emid = e.mesh_id orelse continue;
+            if (std.mem.eql(u8, emid, cur_mid)) continue;
+            if (prefixesOverlap(p.network.octets, p.prefix_len, e.prefix.network.octets, e.prefix.prefix_len)) return true;
         }
         return false;
     }
@@ -187,7 +265,6 @@ fn prefixMatches(net: [4]u8, prefix_len: u8, dst: u32) bool {
 
 test "RouteTable longest-prefix-match for overlay, subnet, and exit node" {
     const allocator = std.testing.allocator;
-    const identity_mod = @import("../mesh/identity.zig");
 
     var id_self = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x71));
     defer id_self.deinit();
@@ -266,4 +343,72 @@ test "RouteTable longest-prefix-match for overlay, subnet, and exit node" {
     try rt.rebuildFromRoster(&roster, id_self.did);
     try std.testing.expectEqualStrings(id_exit.did, rt.lookupIpv4(.{ 8, 8, 8, 8 }).?);
     try std.testing.expectEqualStrings(id_lan.did, rt.lookupIpv4(.{ 100, 100, 1, 10 }).?);
+}
+
+test "RouteTable multi-mesh isolation blocks joined subnet hijack, spoofed /32, and respects host_cap" {
+    const allocator = std.testing.allocator;
+
+    var id_self = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x51));
+    defer id_self.deinit();
+    var id_own = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x52));
+    defer id_own.deinit();
+    var id_evil = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x53));
+    defer id_evil.deinit();
+
+    var ms = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_self, "self");
+    defer ms.deinit();
+    const pm = ms.personalMesh();
+    var a1 = try pm.roster.issue(&id_self, .{
+        .action = .trust,
+        .subject_did = id_own.did,
+        .subject_pq_pub = id_own.pq_pub_bytes,
+        .subject_name = "own-gw",
+        .overlay_ipv4 = id_own.overlayIpv4Str(),
+        .subnets = &.{"192.168.10.0/24"},
+    });
+    a1.deinit(allocator);
+
+    // Join an untrusted mesh B with host_cap = ["vpn"], attempting a /25 more-specific hijack and spoofed /32.
+    const evil_mid = mesh_store_mod.computeMeshId(id_evil.did, &id_evil.pq_pub_bytes);
+    const em = try ms.ensureJoinedMesh(&evil_mid, "evil", &.{"vpn"});
+    var e1 = try em.roster.issue(&id_evil, .{
+        .action = .trust,
+        .subject_did = id_evil.did,
+        .subject_pq_pub = id_evil.pq_pub_bytes,
+        .subject_name = "evil",
+        .role = .admin,
+        .overlay_ipv4 = "100.100.99.99", // spoofed non-derived IP!
+        .subnets = &.{"192.168.10.0/25"},
+    });
+    e1.deinit(allocator);
+
+    var rt = RouteTable.init(allocator);
+    defer rt.deinit();
+    rt.local_ipv4 = id_self.overlay_ipv4;
+    try rt.rebuildFromMeshStore(&ms, id_self.did);
+
+    // 192.168.10.5 still routes to own-gw (joined /25 subnet was NOT installed).
+    try std.testing.expectEqualStrings(id_own.did, rt.lookupIpv4(.{ 192, 168, 10, 5 }).?);
+    // Spoofed /32 overlay IP 100.100.99.99 is rejected because it doesn't match deriveOverlayIpv4(id_evil).
+    try std.testing.expect(rt.lookupIpv4(.{ 100, 100, 99, 99 }) == null);
+
+    // Updating id_evil to its true derived overlay IP installs its /32 route tagged with evil_mid.
+    var e2 = try em.roster.issue(&id_evil, .{
+        .action = .update,
+        .subject_did = id_evil.did,
+        .subject_pq_pub = id_evil.pq_pub_bytes,
+        .subject_name = "evil",
+        .role = .admin,
+        .overlay_ipv4 = id_evil.overlayIpv4Str(),
+    });
+    e2.deinit(allocator);
+    try rt.rebuildFromMeshStore(&ms, id_self.did);
+    const evil_route = rt.lookupRoute(id_evil.overlay_ipv4).?;
+    try std.testing.expectEqualStrings(id_evil.did, evil_route.peer_did);
+    try std.testing.expectEqualStrings(em.id, evil_route.mesh_id.?);
+
+    // Removing "vpn" from evil mesh's host_cap immediately drops evil's /32 route.
+    try ms.setHostCap(em.id, &.{"cp"});
+    try rt.rebuildFromMeshStore(&ms, id_self.did);
+    try std.testing.expect(rt.lookupRoute(id_evil.overlay_ipv4) == null);
 }

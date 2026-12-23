@@ -405,6 +405,8 @@ pub const ActiveProxyStream = struct {
     reverse_pool: ?*ReverseListenerPool = null,
     reverse_listener: ?*ReverseListener = null,
     state: ProxyState = .awaiting_header,
+    auth_cap: ?[]u8 = null,
+    auth_fallback_proxy: bool = false,
     created_ms: i64,
     last_active_ms: i64,
     rx_buf: std.ArrayList(u8) = .empty,
@@ -441,9 +443,17 @@ pub const ActiveProxyStream = struct {
             if (self.reverse_pool) |pool| pool.remove(rl) else rl.deinit();
             self.reverse_listener = null;
         }
+        if (self.auth_cap) |c| self.allocator.free(c);
         self.rx_buf.deinit(self.allocator);
         if (self.local_fd >= 0) compat.closeFd(self.local_fd);
         self.allocator.destroy(self);
+    }
+
+    fn isStillAuthorized(self: *const ActiveProxyStream, mgr: *const peer_mgr.PeerManager) bool {
+        const cap = self.auth_cap orelse return true;
+        if (mgr.allowsInbound(self.session.peer_did, cap)) return true;
+        if (self.auth_fallback_proxy and mgr.allowsInbound(self.session.peer_did, "proxy")) return true;
+        return false;
     }
 
     pub fn tick(self: *ActiveProxyStream, mgr: *peer_mgr.PeerManager) bool {
@@ -455,6 +465,11 @@ pub const ActiveProxyStream = struct {
             return false;
         }
         if (self.state != .reverse_control and (now - self.last_active_ms) > IDLE_TIMEOUT_MS) {
+            self.session.transport.closeStream(self.stream_id) catch {};
+            self.state = .done;
+            return false;
+        }
+        if ((self.state == .streaming or self.state == .reverse_control) and !self.isStillAuthorized(mgr)) {
             self.session.transport.closeStream(self.stream_id) catch {};
             self.state = .done;
             return false;
@@ -519,7 +534,7 @@ pub const ActiveProxyStream = struct {
         }
 
         if (self.state == .reverse_control) {
-            if (self.quic_eof or mgr.roster.isRevokedDid(self.session.peer_did) or mgr.roster.isExpiredDid(self.session.peer_did)) {
+            if (self.quic_eof or mgr.isRevokedDid(self.session.peer_did) or mgr.isExpiredDid(self.session.peer_did)) {
                 self.state = .done;
                 return false;
             }
@@ -605,16 +620,22 @@ pub const ActiveProxyStream = struct {
         if (mgr.config.node_role == .relay and !std.mem.eql(u8, kind, "expose")) {
             return error.AccessDenied;
         }
-        // Fail-closed authorization: peer must be an active trusted roster member.
-        const peer = mgr.roster.findPeerByDid(self.session.peer_did) orelse return error.AccessDenied;
+        // Fail-closed authorization: peer must be an active trusted roster member or verified intro session.
+        const peer = mgr.findPeerByDid(self.session.peer_did);
+        if (peer == null and !self.session.isIntroSession()) return error.AccessDenied;
+        const peer_did = self.session.peer_did;
+        const is_admin = if (peer) |p| p.role == .admin else false;
 
         if (std.mem.eql(u8, kind, "expose")) {
             const svc = getStr(obj, "service") orelse return error.MissingService;
             var cap_buf: [160]u8 = undefined;
             const cap = try std.fmt.bufPrint(&cap_buf, "expose:{s}", .{svc});
-            if (!peer.allowsCapability(mgr.config, cap) and !peer.allowsCapability(mgr.config, "proxy")) {
+            if (!mgr.allowsInbound(peer_did, cap) and !mgr.allowsInbound(peer_did, "proxy")) {
                 return error.AccessDenied;
             }
+            if (self.auth_cap) |old| self.allocator.free(old);
+            self.auth_cap = try self.allocator.dupe(u8, cap);
+            self.auth_fallback_proxy = true;
             var found: ?*const config_mod.ExposeSpec = null;
             for (mgr.config.exposes.items) |*ex| {
                 if (std.mem.eql(u8, ex.name, svc)) {
@@ -623,10 +644,10 @@ pub const ActiveProxyStream = struct {
                 }
             }
             const ex = found orelse return error.ServiceNotExposed;
-            if (ex.allow_tags.items.len > 0 and peer.role != .admin) {
+            if (ex.allow_tags.items.len > 0 and !is_admin) {
                 var tag_ok = false;
                 for (ex.allow_tags.items) |req_tag| {
-                    if (std.mem.eql(u8, req_tag, "*") or peer.hasTag(req_tag)) {
+                    if (std.mem.eql(u8, req_tag, "*") or (if (peer) |p| p.hasTag(req_tag) else false)) {
                         tag_ok = true;
                         break;
                     }
@@ -643,21 +664,30 @@ pub const ActiveProxyStream = struct {
                 return error.ServiceNotExposed;
             }
         } else if (std.mem.eql(u8, kind, "unix")) {
-            if (!peer.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
+            if (!mgr.allowsInbound(peer_did, "proxy")) return error.AccessDenied;
+            if (self.auth_cap) |old| self.allocator.free(old);
+            self.auth_cap = try self.allocator.dupe(u8, "proxy");
+            self.auth_fallback_proxy = false;
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const stripped = stripUnixPrefix(target);
             const canon = try resolveSafeUnixTarget(self.allocator, stripped);
             defer self.allocator.free(canon);
             self.local_fd = try connectUnixSocket(self.allocator, canon);
         } else if (std.mem.eql(u8, kind, "tcp")) {
-            if (!peer.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
+            if (!mgr.allowsInbound(peer_did, "proxy")) return error.AccessDenied;
+            if (self.auth_cap) |old| self.allocator.free(old);
+            self.auth_cap = try self.allocator.dupe(u8, "proxy");
+            self.auth_fallback_proxy = false;
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             const hp = try wire.parseHostPort(target, 80);
             const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
             if (isBlockedProxyIpv4(sin.addr)) return error.AccessDenied;
             self.local_fd = try connectTcpSockaddr(sin);
         } else if (std.mem.eql(u8, kind, "reverse_listen")) {
-            if (!peer.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
+            if (!mgr.allowsInbound(peer_did, "proxy")) return error.AccessDenied;
+            if (self.auth_cap) |old| self.allocator.free(old);
+            self.auth_cap = try self.allocator.dupe(u8, "proxy");
+            self.auth_fallback_proxy = false;
             const pool = self.reverse_pool orelse return error.ReverseUnsupported;
             const proto = getStr(obj, "proto") orelse "tcp";
             const bind_s = getStr(obj, "bind") orelse return error.MissingBind;
@@ -695,7 +725,7 @@ pub const ActiveProxyStream = struct {
                 else
                     wire.parseIpv4Literal(bind_host) orelse return error.AccessDenied;
                 if (ip[0] != 127) return error.AccessDenied;
-                if (bind_port > 0 and bind_port < 1024 and peer.role != .admin) return error.AccessDenied;
+                if (bind_port > 0 and bind_port < 1024 and !is_admin) return error.AccessDenied;
                 var ip_buf: [20]u8 = undefined;
                 const lit_host = try std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] });
                 const l = try bindTcpListener(lit_host, bind_port);
@@ -722,7 +752,10 @@ pub const ActiveProxyStream = struct {
             self.state = .reverse_control;
             return;
         } else if (std.mem.eql(u8, kind, "reverse_claim")) {
-            if (!peer.allowsCapability(mgr.config, "proxy")) return error.AccessDenied;
+            if (!mgr.allowsInbound(peer_did, "proxy")) return error.AccessDenied;
+            if (self.auth_cap) |old| self.allocator.free(old);
+            self.auth_cap = try self.allocator.dupe(u8, "proxy");
+            self.auth_fallback_proxy = false;
             const pool = self.reverse_pool orelse return error.ReverseUnsupported;
             const lid = getStr(obj, "listener_id") orelse return error.MissingListenerId;
             const cid = getStr(obj, "conn_id") orelse return error.MissingConnId;

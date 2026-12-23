@@ -985,7 +985,7 @@ pub const DetachedPty = struct {
     pid: posix.pid_t,
     pty: liblink.platform.pty.Pty,
     ring: PtyRingBuffer,
-    attached_stream: ?*ActiveSshStream = null,
+    attached_stream: ?*ActiveShellStream = null,
     detached_at_ms: i64 = 0,
     grace_ms: i64 = 30 * 60 * 1000,
     exited: bool = false,
@@ -1197,7 +1197,7 @@ pub const PtySessionPool = struct {
         var i: usize = 0;
         while (i < self.sessions.items.len) {
             const s = self.sessions.items[i];
-            if (mgr.roster.isRevokedDid(s.owner_did) or mgr.roster.isExpiredDid(s.owner_did)) {
+            if (mgr.isRevokedDid(s.owner_did) or mgr.isExpiredDid(s.owner_did) or !mgr.allowsInbound(s.owner_did, "shell")) {
                 if (s.attached_stream) |as| {
                     as.session.transport.closeStream(as.stream_id) catch {};
                     as.pty_session = null;
@@ -1222,7 +1222,7 @@ pub const PtySessionPool = struct {
     }
 };
 
-const SshMode = enum {
+const ShellMode = enum {
     awaiting_req,
     exec_running,
     pty_running,
@@ -1263,8 +1263,8 @@ fn openAtomicTempFile(allocator: std.mem.Allocator, dest_path: []const u8, mode:
     return .{ .fd = @intCast(open_rc), .tmp_path = tmp };
 }
 
-pub const ActiveSshStream = struct {
-    const MAX_SSH_RX_BUF: usize = 512 * 1024;
+pub const ActiveShellStream = struct {
+    const MAX_SHELL_RX_BUF: usize = 512 * 1024;
     pub const MAX_CP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     const REQ_TIMEOUT_MS: i64 = 10_000;
     const IDLE_TIMEOUT_MS: i64 = 300_000;
@@ -1273,7 +1273,8 @@ pub const ActiveSshStream = struct {
     session: *qs.PeerSession,
     stream_id: u64,
     pty_pool: ?*PtySessionPool = null,
-    mode: SshMode = .awaiting_req,
+    mode: ShellMode = .awaiting_req,
+    auth_cap: ?[]const u8 = null,
     created_ms: i64,
     last_active_ms: i64,
     rx_buf: std.ArrayList(u8) = .empty,
@@ -1295,7 +1296,7 @@ pub const ActiveSshStream = struct {
     cp_mode: u32 = 0o644,
     cp_bytes: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActiveSshStream {
+    pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActiveShellStream {
         return initWithPool(allocator, session, stream_id, null);
     }
 
@@ -1304,8 +1305,8 @@ pub const ActiveSshStream = struct {
         session: *qs.PeerSession,
         stream_id: u64,
         pool: ?*PtySessionPool,
-    ) !*ActiveSshStream {
-        const s = try allocator.create(ActiveSshStream);
+    ) !*ActiveShellStream {
+        const s = try allocator.create(ActiveShellStream);
         const now = compat.monoMs();
         s.* = .{
             .allocator = allocator,
@@ -1318,7 +1319,7 @@ pub const ActiveSshStream = struct {
         return s;
     }
 
-    pub fn deinit(self: *ActiveSshStream) void {
+    pub fn deinit(self: *ActiveShellStream) void {
         if (self.pty_session) |ps| {
             if (self.resumable and (!ps.exited or self.sent_seq < ps.ring.head_seq)) {
                 if (ps.attached_stream == self) {
@@ -1353,7 +1354,7 @@ pub const ActiveSshStream = struct {
         self.allocator.destroy(self);
     }
 
-    pub fn tick(self: *ActiveSshStream, mgr: *peer_mgr.PeerManager) bool {
+    pub fn tick(self: *ActiveShellStream, mgr: *peer_mgr.PeerManager) bool {
         if (self.mode == .done) return false;
         const now = compat.monoMs();
         if (self.mode == .awaiting_req and (now - self.created_ms) > REQ_TIMEOUT_MS) {
@@ -1367,6 +1368,17 @@ pub const ActiveSshStream = struct {
             self.mode = .done;
             return false;
         }
+        // Re-check live capability authorization so host_cap / policy / leave changes terminate active streams immediately.
+        if (self.mode != .awaiting_req) {
+            if (self.auth_cap) |cap| {
+                if (!mgr.allowsInbound(self.session.peer_did, cap)) {
+                    self.resumable = false;
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.mode = .done;
+                    return false;
+                }
+            }
+        }
 
         var tmp: [16384]u8 = undefined;
         var stream_eof = false;
@@ -1378,7 +1390,7 @@ pub const ActiveSshStream = struct {
             };
             if (n == 0) break;
             self.last_active_ms = now;
-            if (self.rx_buf.items.len + n > MAX_SSH_RX_BUF) {
+            if (self.rx_buf.items.len + n > MAX_SHELL_RX_BUF) {
                 self.session.transport.closeStream(self.stream_id) catch {};
                 self.mode = .done;
                 return false;
@@ -1424,7 +1436,7 @@ pub const ActiveSshStream = struct {
         return self.mode != .done;
     }
 
-    fn sendSessionInfo(self: *ActiveSshStream, mgr: *peer_mgr.PeerManager, id_hex: []const u8, seq: u64, resumed: bool) !void {
+    fn sendSessionInfo(self: *ActiveShellStream, mgr: *peer_mgr.PeerManager, id_hex: []const u8, seq: u64, resumed: bool) !void {
         var msg: std.ArrayList(u8) = .empty;
         defer msg.deinit(self.allocator);
         try msg.appendSlice(self.allocator, "{\"id\":");
@@ -1442,13 +1454,14 @@ pub const ActiveSshStream = struct {
         try sendStreamFrame(&self.session.transport, self.stream_id, .session_info, msg.items);
     }
 
-    fn handleFrame(self: *ActiveSshStream, mgr: *peer_mgr.PeerManager, frame: StreamFrame) !void {
-        const peer = mgr.roster.findPeerByDid(self.session.peer_did) orelse return error.AccessDenied;
+    fn handleFrame(self: *ActiveShellStream, mgr: *peer_mgr.PeerManager, frame: StreamFrame) !void {
+        const peer_did = self.session.peer_did;
+        if (mgr.findPeerByDid(peer_did) == null and !self.session.isIntroSession()) return error.AccessDenied;
 
         switch (self.mode) {
             .awaiting_req => switch (frame.msg_type) {
                 .req_exec => {
-                    if (!peer.allowsCapability(mgr.config, "exec")) return error.AccessDenied;
+                    if (!mgr.allowsInbound(peer_did, "exec")) return error.AccessDenied;
                     var dec = try decodeExecReqExt(self.allocator, frame.payload);
                     defer dec.ext.deinit(self.allocator);
                     const spawned = try spawnExecSafeExt(dec.base.cd, dec.base.cmd, dec.ext.shell, dec.ext.env.items);
@@ -1456,10 +1469,12 @@ pub const ActiveSshStream = struct {
                     self.stdin_fd = spawned.stdin_fd;
                     self.stdout_fd = spawned.stdout_fd;
                     self.stderr_fd = spawned.stderr_fd;
+                    self.auth_cap = "exec";
                     self.mode = .exec_running;
                 },
                 .req_pty => {
-                    if (!peer.allowsCapability(mgr.config, "ssh")) return error.AccessDenied;
+                    if (!mgr.allowsInbound(peer_did, "shell")) return error.AccessDenied;
+                    self.auth_cap = "shell";
                     var dec = try decodePtyReqExt(self.allocator, frame.payload);
                     defer dec.ext.deinit(self.allocator);
                     const sz = TerminalSize{
@@ -1500,9 +1515,9 @@ pub const ActiveSshStream = struct {
                     try self.startFreshPty(mgr, dec.base, dec.ext, sz);
                 },
                 .req_cp_put => {
-                    if (!peer.allowsCapability(mgr.config, "sftp")) return error.AccessDenied;
+                    if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
                     const req = try attached.decodeCpPutReq(frame.payload);
-                    if (isForbiddenSftpPath(self.allocator, req.path)) return error.AccessDenied;
+                    if (isForbiddenCpPathForConfig(self.allocator, req.path, mgr.config.loaded_files.items)) return error.AccessDenied;
                     const exp = try compat.expandTilde(self.allocator, req.path);
                     errdefer self.allocator.free(exp);
                     const safe_mode = (if (req.mode == 0) @as(u32, 0o644) else req.mode) & 0o777;
@@ -1512,11 +1527,12 @@ pub const ActiveSshStream = struct {
                     self.cp_fd = opened.fd;
                     self.cp_mode = safe_mode;
                     self.cp_bytes = 0;
+                    self.auth_cap = "cp";
                     self.mode = .cp_put;
                 },
                 .req_cp_get => {
-                    if (!peer.allowsCapability(mgr.config, "sftp")) return error.AccessDenied;
-                    if (isForbiddenSftpPath(self.allocator, frame.payload)) return error.AccessDenied;
+                    if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
+                    if (isForbiddenCpPathForConfig(self.allocator, frame.payload, mgr.config.loaded_files.items)) return error.AccessDenied;
                     const exp = try compat.expandTilde(self.allocator, frame.payload);
                     defer self.allocator.free(exp);
                     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1537,12 +1553,13 @@ pub const ActiveSshStream = struct {
                     if (st.size > MAX_CP_BYTES) return error.FileTooLarge;
                     self.cp_fd = fd;
                     self.cp_bytes = 0;
+                    self.auth_cap = "cp";
                     self.mode = .cp_get;
                 },
                 .cp_stat_req => {
-                    if (!peer.allowsCapability(mgr.config, "sftp")) return error.AccessDenied;
+                    if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
                     var buf: [192]u8 = undefined;
-                    const msg: []const u8 = if (isForbiddenSftpPath(self.allocator, frame.payload))
+                    const msg: []const u8 = if (isForbiddenCpPathForConfig(self.allocator, frame.payload, mgr.config.loaded_files.items))
                         "{\"exists\":false,\"size\":0,\"mtime\":0}"
                     else blk: {
                         const exp = compat.expandTilde(self.allocator, frame.payload) catch break :blk "{\"exists\":false,\"size\":0,\"mtime\":0}";
@@ -1635,7 +1652,7 @@ pub const ActiveSshStream = struct {
                 .eof => {
                     const dest = self.cp_path orelse return error.InvalidPath;
                     const tmp_p = self.cp_tmp_path orelse return error.InvalidPath;
-                    if (isForbiddenSftpPath(self.allocator, dest)) return error.AccessDenied;
+                    if (isForbiddenCpPath(self.allocator, dest)) return error.AccessDenied;
                     if (self.cp_fd >= 0) {
                         if (linux.errno(linux.fchmod(self.cp_fd, self.cp_mode & 0o777)) != .SUCCESS) return error.ChmodFailed;
                         _ = linux.fsync(self.cp_fd);
@@ -1657,20 +1674,20 @@ pub const ActiveSshStream = struct {
     }
 
     fn startFreshPty(
-        self: *ActiveSshStream,
+        self: *ActiveShellStream,
         mgr: *peer_mgr.PeerManager,
         base: DecodedPtyReq,
         ext: DecodedPtyExt,
         sz: TerminalSize,
     ) !void {
-        const want_pool = self.pty_pool != null and ext.has_ext and ext.resumable and mgr.config.ssh_detach_ttl_sec > 0;
+        const want_pool = self.pty_pool != null and ext.has_ext and ext.resumable and mgr.config.shell_detach_ttl_sec > 0;
         if (want_pool) {
             if (!self.pty_pool.?.canCreate(self.session.peer_did)) return error.TooManySessions;
         }
         const spawned = try spawnPtySafeExt(self.allocator, sz, base.term, base.cd, base.cmd, ext.shell, ext.env.items);
         if (want_pool) {
             const pool = self.pty_pool.?;
-            const default_grace_ms: i64 = @as(i64, mgr.config.ssh_detach_ttl_sec) * 1000;
+            const default_grace_ms: i64 = @as(i64, mgr.config.shell_detach_ttl_sec) * 1000;
             const req_grace_ms: i64 = if (ext.grace_sec > 0) @as(i64, ext.grace_sec) * 1000 else default_grace_ms;
             const grace_ms: i64 = @min(req_grace_ms, default_grace_ms);
             const ps = pool.create(self.session.peer_did, spawned.pid, spawned.pty, grace_ms) catch |err| {
@@ -1735,7 +1752,7 @@ pub const ActiveSshStream = struct {
         }
     }
 
-    fn pumpExec(self: *ActiveSshStream) void {
+    fn pumpExec(self: *ActiveShellStream) void {
         var buf: [16384]u8 = undefined;
         if (self.stdout_fd >= 0) {
             var rounds: usize = 0;
@@ -1807,7 +1824,7 @@ pub const ActiveSshStream = struct {
         }
     }
 
-    fn pumpPty(self: *ActiveSshStream) void {
+    fn pumpPty(self: *ActiveShellStream) void {
         var buf: [16384]u8 = undefined;
         if (self.pty_session) |ps| {
             ps.pumpMaster();
@@ -1872,7 +1889,7 @@ pub const ActiveSshStream = struct {
         }
     }
 
-    fn pumpCpGet(self: *ActiveSshStream) void {
+    fn pumpCpGet(self: *ActiveShellStream) void {
         if (self.cp_fd < 0) {
             self.mode = .done;
             return;
@@ -2039,7 +2056,11 @@ pub fn canonicalizePathWithAncestor(allocator: std.mem.Allocator, expanded: []co
     }
 }
 
-pub fn isForbiddenSftpPath(allocator: std.mem.Allocator, raw_path: []const u8) bool {
+pub fn isForbiddenCpPath(allocator: std.mem.Allocator, raw_path: []const u8) bool {
+    return isForbiddenCpPathForConfig(allocator, raw_path, &.{});
+}
+
+pub fn isForbiddenCpPathForConfig(allocator: std.mem.Allocator, raw_path: []const u8, extra_protected: []const []u8) bool {
     if (raw_path.len == 0 or std.mem.indexOfScalar(u8, raw_path, 0) != null) return true;
     const expanded = compat.expandTilde(allocator, raw_path) catch return true;
     defer allocator.free(expanded);
@@ -2051,6 +2072,9 @@ pub fn isForbiddenSftpPath(allocator: std.mem.Allocator, raw_path: []const u8) b
     defer allocator.free(canon);
     if (isProtectedKnotPath(allocator, expanded)) return true;
     if (isProtectedKnotPath(allocator, canon)) return true;
+    for (extra_protected) |cfg_file| {
+        if (pathMatchesDirOrReal(allocator, expanded, cfg_file) or pathMatchesDirOrReal(allocator, canon, cfg_file)) return true;
+    }
     return false;
 }
 
@@ -2088,9 +2112,37 @@ pub fn clientExecExt(
     ext: ExecExt,
     timeout_ms: u32,
 ) !ExecOutput {
-    const cid_key = qs.cidToU64(sess.local_cid);
     const sid = try sess.transport.openStream();
-    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.shell)});
+    return clientExecOnStream(allocator, mgr, sess, sid, cd, cmd, ext, timeout_ms);
+}
+
+pub fn clientExecOnStream(
+    allocator: std.mem.Allocator,
+    mgr: *peer_mgr.PeerManager,
+    sess: *qs.PeerSession,
+    sid: u64,
+    cd: []const u8,
+    cmd: []const u8,
+    ext: ExecExt,
+    timeout_ms: u32,
+) !ExecOutput {
+    return clientExecOnStreamWithPump(allocator, mgr, sess, sid, cd, cmd, ext, timeout_ms, null, null);
+}
+
+pub fn clientExecOnStreamWithPump(
+    allocator: std.mem.Allocator,
+    mgr: *peer_mgr.PeerManager,
+    sess: *qs.PeerSession,
+    sid: u64,
+    cd: []const u8,
+    cmd: []const u8,
+    ext: ExecExt,
+    timeout_ms: u32,
+    pump_ctx: ?*anyopaque,
+    on_pump: ?*const fn (?*anyopaque) void,
+) !ExecOutput {
+    const cid_key = qs.cidToU64(sess.local_cid);
     const req = try encodeExecReqExt(allocator, cd, cmd, ext);
     defer allocator.free(req);
     try sendStreamFrame(&sess.transport, sid, .req_exec, req);
@@ -2107,6 +2159,7 @@ pub fn clientExecExt(
     var tmp: [16384]u8 = undefined;
     while (compat.monoMs() < deadline) {
         try mgr.tick(10);
+        if (on_pump) |cb| cb(pump_ctx);
         const live = mgr.sessions.get(cid_key) orelse return error.ConnectionClosed;
         var stream_closed = false;
         while (true) {
@@ -2331,7 +2384,7 @@ pub fn clientPtyCommandExt(
 
     const cid_key = qs.cidToU64(sess.local_cid);
     const sid = try sess.transport.openStream();
-    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.shell)});
     const term = compat.getenv("TERM") orelse "xterm-256color";
     const req = try encodePtyReqExt(allocator, cur_sz, term, cd, cmd, req_ext);
     defer allocator.free(req);
@@ -2955,12 +3008,12 @@ pub fn clientCpPush(
     defer compat.closeFd(fd);
     const st = compat.fstatFd(fd) orelse return error.OpenFailed;
     if (!st.isReg()) return error.NotRegularFile;
-    if (st.size > ActiveSshStream.MAX_CP_BYTES) return error.FileTooLarge;
+    if (st.size > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
     const mode: u32 = if ((st.perm() & 0o777) != 0) st.perm() & 0o777 else 0o644;
 
     const cid_key = qs.cidToU64(sess.local_cid);
     const sid = try sess.transport.openStream();
-    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.shell)});
     const req = try attached.encodeCpPutReq(allocator, mode, remote_path);
     defer allocator.free(req);
     try sendStreamFrame(&sess.transport, sid, .req_cp_put, req);
@@ -2982,7 +3035,7 @@ pub fn clientCpPush(
         if (e == .INTR) continue;
         if (e != .SUCCESS) return error.ReadFailed;
         if (rc == 0) break;
-        if (total_sent + rc > ActiveSshStream.MAX_CP_BYTES) return error.FileTooLarge;
+        if (total_sent + rc > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
         try sendStreamFrame(&live.transport, sid, .data, buf[0..rc]);
         total_sent += rc;
         try mgr.tick(1);
@@ -3022,7 +3075,7 @@ pub fn clientCpPull(
 ) !u64 {
     const cid_key = qs.cidToU64(sess.local_cid);
     const sid = try sess.transport.openStream();
-    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.ssh)});
+    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.shell)});
     try sendStreamFrame(&sess.transport, sid, .req_cp_get, remote_path);
 
     var tmp_fd: posix.fd_t = -1;
@@ -3055,7 +3108,7 @@ pub fn clientCpPull(
             defer frame.deinit(allocator);
             switch (frame.msg_type) {
                 .data => {
-                    if (total_bytes + frame.payload.len > ActiveSshStream.MAX_CP_BYTES) return error.FileTooLarge;
+                    if (total_bytes + frame.payload.len > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
                     if (tmp_fd < 0) {
                         const opened = try openAtomicTempFile(allocator, local_path, 0o644);
                         tmp_fd = opened.fd;
@@ -3185,7 +3238,7 @@ pub fn clientCpPushOverFdExt(
         close_src = true;
         if (compat.fstatFd(src_fd)) |st| {
             if (!st.isReg()) return error.NotRegularFile;
-            if (st.size > ActiveSshStream.MAX_CP_BYTES) return error.FileTooLarge;
+            if (st.size > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
             total_size = st.size;
             const perms = st.perm() & 0o777;
             if (perms != 0) mode = perms;
@@ -3209,7 +3262,7 @@ pub fn clientCpPushOverFdExt(
         if (e == .INTR) continue;
         if (e != .SUCCESS) return error.ReadFailed;
         if (rc == 0) break;
-        if (sent + rc > ActiveSshStream.MAX_CP_BYTES) return error.FileTooLarge;
+        if (sent + rc > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
         try writeStreamFrameFd(stream_fd, .data, buf[0..rc]);
         sent += rc;
         const now = compat.nowMs();
@@ -3307,7 +3360,7 @@ pub fn clientCpPullOverFdExt(
             defer frame.deinit(allocator);
             switch (frame.msg_type) {
                 .data => {
-                    if (total_bytes + frame.payload.len > ActiveSshStream.MAX_CP_BYTES) return error.FileTooLarge;
+                    if (total_bytes + frame.payload.len > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
                     if (is_stdout) {
                         compat.writeStdout(frame.payload);
                     } else {
@@ -3397,7 +3450,7 @@ pub fn clientCpRelayOverFd(
             defer frame.deinit(allocator);
             switch (frame.msg_type) {
                 .data => {
-                    if (total_bytes + frame.payload.len > ActiveSshStream.MAX_CP_BYTES) return error.FileTooLarge;
+                    if (total_bytes + frame.payload.len > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
                     if (frame.payload.len > 0) {
                         try writeStreamFrameFd(dst_fd, .data, frame.payload);
                         total_bytes += frame.payload.len;
@@ -3451,25 +3504,25 @@ pub fn clientCpRelayOverFd(
     }
 }
 
-test "isForbiddenSftpPath blocks knot state/config secrets, procfs, and symlinks" {
+test "isForbiddenCpPath blocks knot state/config secrets, procfs, and symlinks" {
     const allocator = std.testing.allocator;
-    try std.testing.expect(isForbiddenSftpPath(allocator, "/var/lib/knot/node.key"));
-    try std.testing.expect(isForbiddenSftpPath(allocator, "/etc/knot/init.lua"));
-    try std.testing.expect(isForbiddenSftpPath(allocator, "/run/knot/knot.sock"));
-    try std.testing.expect(isForbiddenSftpPath(allocator, "~/.local/state/knot/node.key"));
-    try std.testing.expect(isForbiddenSftpPath(allocator, "~/.config/knot/init.lua"));
-    try std.testing.expect(isForbiddenSftpPath(allocator, "/proc/self/environ"));
-    try std.testing.expect(isForbiddenSftpPath(allocator, "/tmp/nonexistent-parent/../../var/lib/knot/node.key"));
-    try std.testing.expect(isForbiddenSftpPath(allocator, "~/.config/./knot/plugin/evil.lua"));
-    try std.testing.expect(isForbiddenSftpPath(allocator, ".config/knot/init.lua"));
-    try std.testing.expect(isForbiddenSftpPath(allocator, "/run/user/1000/knot/knot.sock"));
-    try std.testing.expect(!isForbiddenSftpPath(allocator, "/tmp/normal-transfer-test.txt"));
+    try std.testing.expect(isForbiddenCpPath(allocator, "/var/lib/knot/node.key"));
+    try std.testing.expect(isForbiddenCpPath(allocator, "/etc/knot/init.lua"));
+    try std.testing.expect(isForbiddenCpPath(allocator, "/run/knot/knot.sock"));
+    try std.testing.expect(isForbiddenCpPath(allocator, "~/.local/state/knot/node.key"));
+    try std.testing.expect(isForbiddenCpPath(allocator, "~/.config/knot/init.lua"));
+    try std.testing.expect(isForbiddenCpPath(allocator, "/proc/self/environ"));
+    try std.testing.expect(isForbiddenCpPath(allocator, "/tmp/nonexistent-parent/../../var/lib/knot/node.key"));
+    try std.testing.expect(isForbiddenCpPath(allocator, "~/.config/./knot/plugin/evil.lua"));
+    try std.testing.expect(isForbiddenCpPath(allocator, ".config/knot/init.lua"));
+    try std.testing.expect(isForbiddenCpPath(allocator, "/run/user/1000/knot/knot.sock"));
+    try std.testing.expect(!isForbiddenCpPath(allocator, "/tmp/normal-transfer-test.txt"));
 
-    const sym = "/tmp/knot-test-sftp-link";
+    const sym = "/tmp/knot-test-cp-link";
     compat.deleteFile(sym);
     defer compat.deleteFile(sym);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink("/var/lib/knot/node.key", sym)));
-    try std.testing.expect(isForbiddenSftpPath(allocator, sym));
+    try std.testing.expect(isForbiddenCpPath(allocator, sym));
 }
 
 test "isSafeForwardedEnv enforces allowlist/blocklist and control char validation" {

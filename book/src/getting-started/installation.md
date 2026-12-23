@@ -66,7 +66,7 @@ oslo make install  # install to ~/.local/bin/knot
 
 ## Enabling Unprivileged L3 TUN (`knot0`)
 
-`knot n run --userspace` needs **no root privileges** for SSH, fleet commands, file copy, tool pipes, L4 port forwarding, and SOCKS5 proxies.
+`knot n run --userspace` needs **no root privileges** for remote shells, fleet commands, file copy, tool pipes, L4 port forwarding, and SOCKS5 proxies.
 
 If you also want the split-tunnel L3 `knot0` network interface (`--tun`) while running as your normal user, grant only `CAP_NET_ADMIN` to the binary once:
 

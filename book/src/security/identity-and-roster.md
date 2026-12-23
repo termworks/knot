@@ -13,21 +13,74 @@ Each permanent node stores a single 32-byte random seed in `~/.local/state/knot/
    - IPv4 derived from the node public key inside the configured overlay CIDR (default `100.100.0.0/16`).
    - IPv6 ULA (`fd7a:115c:a1e0:<node_id>::1`).
 
-Inspect your identity at any time:
+Inspect your identity and key encryption status at any time:
 
 ```sh
 knot n status
 knot n status --json
+knot n key status
 ```
 
-## Signed Roster (`tw-roster/2`)
+## Optional Encrypted `node.key` at Rest (`knot-key/2`)
 
-Every peer relationship is recorded as a cryptographically signed attestation in `~/.local/state/knot/roster.lock`:
+By default `node.key` is stored as a `0600` base64 seed for zero-friction unattended startup. To protect the key at rest with **Argon2id** (`m=65536, t=3, p=1`) + **AES-256-GCM** (same DID and ML-DSA-65 public key):
 
-- Each attestation carries `seq`, `ts`, `action` (`trust`, `update`, or `revoke`), `issuer_did`, `issuer_pq_pub`, `subject_did`, `subject_pq_pub`, `name`, `role` (`peer`, `relay`, `admin`), `tags`, `allow`, `overlay_ipv4`, `overlay_ipv6`, `endpoints`, `subnets`, `exit_node`, and optional `expires_at`.
+```sh
+knot n key encrypt      # encrypt node.key in place with a passphrase
+knot n key passwd       # rotate passphrase
+knot n key decrypt      # convert back to 0600 plaintext
+```
+
+Unlock an encrypted key on daemon startup via `--key-fd N`, `KNOT_KEY_PASS`, or an interactive hidden TTY prompt:
+
+```sh
+knot n run --key-fd 3 3<pass.txt
+```
+
+## Multi-Mesh Ownership & Sovereign `host_cap` (`meshes.json`)
+
+Every `knot` node automatically owns its own personal mesh (`self`, where it is `.admin`) while being able to join any number of additional independent meshes over the same `node.key`, daemon, and UDP port `7443`:
+
+```text
+~/.local/state/knot/
+  node.key                        # single Ed25519 + ML-DSA-65 identity
+  meshes.json                     # mesh aliases, default mesh, local host_cap ceilings
+  meshes/
+    <mesh-id>/
+      roster.lock                 # isolated tw-roster/3 for this mesh only
+      invites.json                # pending knot-invite/4 tokens for this mesh
+      bridges.json                # optional local bridge rules targeting this mesh
+```
+
+- **Strict isolation**: Stream 0 `"roster"` frames carry `mesh_id` and are only sent to active members of that mesh. Peers in mesh A never learn DIDs, names, IPs, or policies of mesh B.
+- **Sovereign join consent (`knot-invite/4`)**: Invite tokens sign `mesh_id` and `mesh_name`. Joining sets a strictly local `host_cap` ceiling (`knot m join --as ALIAS --allow CSV|none|*`, or interactive TTY consent), adjustable anytime with `knot m cap <mesh> <CSV|none|*>`. Remote admins can never override a node's local `host_cap`.
+- **Multi-mesh management**: `knot m net ls`, `knot m net new <name>`, `knot m net rename <old> <new>`, `knot m net default <mesh>`, `knot m net leave <mesh>`, plus `--net <mesh>` on `ls`, `invite`, `revoke`, `allow`, `deny`, `policy`, `group`, and `acl`.
+
+## Opt-In Invisible Proxy Chaining (`StreamKind.bridge = 0x60`)
+
+A multi-homed node (e.g. `tron` belonging to `core`'s mesh and owning its own `self` mesh with `bob`) can explicitly bridge specific peers across meshes without leaking rosters:
+
+```sh
+# Bastion stream hop (default, supports multi-hop chains up to 4 hops)
+knot m bridge add b1 --from core:core --to self:bob --allow shell,exec,cp
+
+# Blind E2E chained hop (tron sees only encrypted QUIC ciphertext via dual-signed IntroToken)
+knot m bridge add b2 --from core:core --to self:bob --allow exec,cp --mode e2e
+
+# Revoke immediately (cuts off active bridged streams on the next tick)
+knot m bridge rm b1
+```
+
+Upstream peers (`core`) receive selective Stream 0 `"bridge_ads"` containing only the explicitly bridged alias and allowed capabilities — and can connect transparently with `knot bob`, `knot bob -- <cmd>`, `knot p cp`, `knot w tun`, or explicit paths like `knot tron/bob` and `knot srv1@core`.
+
+## Signed Roster & Directional Policies (`tw-roster/3`)
+
+Every peer relationship and directional access policy is recorded as a cryptographically signed attestation in `~/.local/state/knot/meshes/<mesh_id>/roster.lock`:
+
+- Peer attestations (`trust`, `update`, `revoke`) carry `seq`, `ts`, `issuer_did`, `issuer_pq_pub`, `subject_did`, `subject_pq_pub`, `name`, `role` (`peer`, `relay`, `admin`), `tags` (groups), `allow`, `overlay_ipv4`, `overlay_ipv6`, `endpoints`, `subnets`, `exit_node`, and optional `expires_at`.
+- Policy attestations (`policy_set`, `policy_del`) carry `policy_id`, `src` selector, `dst` selector, `both` direction flag, `allow` capabilities, and optional `expires_at`. Only `admin` nodes can issue or delete policies; forged policies from `peer` or `relay` nodes are rejected on merge.
 - Every attestation is dual-signed with **both Ed25519 and ML-DSA-65**.
-- When peers connect, they exchange their full `tw-roster/2` snapshots over encrypted QUIC **Stream 0**.
-- Merging verifies every dual signature and checks that `issuer_pq_pub` matches the issuer's already-pinned `ML-DSA-65` public key in the roster.
+- When peers connect, they exchange their full `tw-roster/3` snapshots over encrypted QUIC **Stream 0** and resolve concurrent policy edits deterministically by `(ts, seq, issuer_did)` with tombstones.
 
 ## Instant Mesh-Wide Revocation
 
@@ -47,19 +100,35 @@ When revoked on any online node:
 2. The updated roster is immediately broadcast to all other connected peers over Stream 0.
 3. Every node that receives the revocation immediately sends a QUIC `CONNECTION_CLOSE` to the revoked peer, drops its session, removes its VPN routes, stops relay punching, and returns `NXDOMAIN` in MagicDNS.
 
-## Zero-Trust Capability ACLs
+## Zero-Trust Directional Policies & Local Host Caps
 
-Capabilities are enforced at two layers (fail-closed — unknown or untrusted DIDs are always denied):
+Inbound access is evaluated strictly fail-closed on the destination host across four layers:
 
-1. **Signed per-peer `allow` grants** embedded in the invite & roster attestation (e.g. `knot m invite --allow ssh,exec,pipe:mytool`). When a peer carries an explicit `allow` list, it is enforced even for `role = "admin"` peers.
-2. **Local Lua ACL rules** in `~/.config/knot/init.lua` (once any `knot.acl[...]` rule is defined, non-admin peers are default-deny unless matched):
+1. **Signed per-peer `allow` cap** (if set on the peer's invite/attestation, e.g. `knot m invite --allow shell,exec,pipe:mytool`).
+2. **Signed P2P directional policies (`tw-roster/3`)**: default strict one-way (`admin-all`: `role:admin -> *` allowing `*`). An `admin` inviter can `knot <invitee>`, while an invited `peer` **cannot** `knot <inviter>` or reach other peers unless explicitly granted by an admin:
+
+```sh
+# One-command temporary or permanent directional grants
+knot m allow laptop my-pc --cap shell,cp --for 2h
+knot m allow laptop my-pc --cap shell,cp
+knot m deny laptop my-pc
+
+# Group membership & NetBird-style directional group policies
+knot m group srv1 set servers,prod
+knot m policy add servers-net --from group:servers --to group:servers --both --allow vpn,proxy
+knot m policy ls
+knot m policy rm servers-net
+```
+
+3. **Sovereign per-mesh `host_cap`** (`knot m cap <mesh> <CSV|none|*>`): stored locally in `meshes.json`, strictly tighten-only, and never writable by remote mesh admins.
+4. **Local Lua host cap (`knot.acl[...]`)** in `~/.config/knot/init.lua`: acts strictly as a **tighten-only** host cap (it can restrict who enters this machine further, but can never widen access denied by signed policies or `host_cap`):
 
 ```lua
 local knot = require("knot")
 
 knot.acl["dev-nodes"] = {
   match = { tag = "dev" },
-  allow = { "ssh", "exec", "sftp", "pipe:desk", "pipe:oslo", "proxy", "vpn" },
+  allow = { "shell", "exec", "cp", "pipe:desk", "pipe:oslo", "proxy", "vpn" },
 }
 
 knot.acl["backup-only"] = {
@@ -74,31 +143,32 @@ knot.acl["ping-only"] = {
 }
 ```
 
-> **Fail-Closed Validation:** Unknown keys inside `match` (only `tag`, `did`, `role`, `any` are accepted) or unknown `role` values cause `knot n config check` and daemon startup to fail closed instead of silently widening access.
+> **Fail-Closed Validation:** Unknown keys inside `match` (only `tag`, `did`, `role`, `any` are accepted), unknown `role` values, or legacy `"ssh"`/`"sftp"` capability strings fail config loading and CLI commands immediately.
 
 ### Capability Strings
 
 | Capability | Permits |
 |---|---|
 | `*` | All capabilities |
-| `ssh` | Interactive PTY shell (`knot <peer>` and `knot <peer> --tty -- <cmd>`) |
+| `shell` | Interactive PTY shell (`knot <peer>` and `knot <peer> --tty -- <cmd>`) |
 | `exec` | Non-interactive remote command execution (`knot <peer> -- <cmd>`, `knot -- <cmd>`, `knot m facts`) |
-| `sftp` | File transfer (`knot p cp`) |
+| `cp` | File transfer (`knot p cp`) |
 | `pipe:<tool>` | Opening a QUIC pipe stream for `<tool>` (e.g. `pipe:desk`, `pipe:hexe`) |
 | `pipe:*` | Any registered tool pipe |
 | `proxy` | L4 TCP/Unix forwards (`knot w tun`), raw netcat (`knot p nc`), and SOCKS5 (`knot w proxy`) |
 | `expose:<name>` | Reaching a specific `knot.expose["<name>"]` service without granting broad `proxy` |
 | `vpn` | L3 `knot0` TUN datagrams |
 
-### Inspecting & Testing ACLs
+### Inspecting & Testing Policies & ACLs
 
 ```sh
-# List all ACL rules loaded from init.lua
+# List signed policies and local host ACL rules
+knot m policy ls
 knot m acl ls
 
-# Evaluate ALLOW / DENY for a specific peer and capability
-knot m acl check nova ssh
+# Simulate directional access (with matching policy ID or denial reason)
+knot m acl check laptop my-pc shell
 knot m acl check nova pipe:mytool
 ```
 
-> **Relay Hardening:** Nodes running with `role = "relay"` automatically reject all `ssh`, `exec`, `sftp`, `pipe`, `vpn`, and raw `tcp`/`unix` proxy streams regardless of peer capabilities — only named `knot.expose[...]` services matching `allow` tags are permitted. Admin-enrolled relays also have zero roster write authority; bootstrap-hub relays can only enroll/revoke `.peer` roles and never `.admin`.
+> **Relay Hardening:** Nodes running with `role = "relay"` automatically reject all `shell`, `exec`, `cp`, `pipe`, `vpn`, and raw `tcp`/`unix` proxy streams regardless of peer capabilities — only named `knot.expose[...]` services matching `allow` tags are permitted. Relays have zero policy write authority; admin-enrolled relays have zero roster write authority, and bootstrap-hub relays can only enroll/revoke `.peer` roles and never `.admin`.

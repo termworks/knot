@@ -5,11 +5,14 @@ const identity_mod = @import("identity.zig");
 const wire = @import("wire.zig");
 
 pub const InviteToken = struct {
-    version: u8 = 2,
+    version: u8 = 4,
     id: []u8,
+    mesh_id: []u8,
+    mesh_name: []u8,
     inviter_did: []u8,
     inviter_pq_pin: [identity_mod.PQ_PIN_LEN]u8,
     inviter_addr: []u8,
+    relay_addr: []u8,
     secret: [32]u8,
     name: []u8,
     role: config_mod.NodeRole = .peer,
@@ -20,11 +23,34 @@ pub const InviteToken = struct {
     mac_b64: []u8,
     sig_b64: []u8,
 
+    pub fn tokenHash(self: *const InviteToken) [32]u8 {
+        var h = identity_mod.Sha3.init(.{});
+        h.update("knot-invite-hash/1\n");
+        h.update(self.id);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
+    }
+
+    pub fn tokenHashHex(self: *const InviteToken) [64]u8 {
+        const raw = self.tokenHash();
+        const hex_chars = "0123456789abcdef";
+        var out: [64]u8 = undefined;
+        for (raw, 0..) |b, i| {
+            out[i * 2] = hex_chars[b >> 4];
+            out[i * 2 + 1] = hex_chars[b & 0x0f];
+        }
+        return out;
+    }
+
     pub fn deinit(self: *InviteToken, allocator: std.mem.Allocator) void {
         std.crypto.secureZero(u8, &self.secret);
         allocator.free(self.id);
+        allocator.free(self.mesh_id);
+        allocator.free(self.mesh_name);
         allocator.free(self.inviter_did);
         allocator.free(self.inviter_addr);
+        allocator.free(self.relay_addr);
         allocator.free(self.name);
         for (self.tags.items) |s| allocator.free(s);
         self.tags.deinit(allocator);
@@ -38,9 +64,12 @@ pub const InviteToken = struct {
         var out = InviteToken{
             .version = self.version,
             .id = try allocator.dupe(u8, self.id),
+            .mesh_id = try allocator.dupe(u8, self.mesh_id),
+            .mesh_name = try allocator.dupe(u8, self.mesh_name),
             .inviter_did = try allocator.dupe(u8, self.inviter_did),
             .inviter_pq_pin = self.inviter_pq_pin,
             .inviter_addr = try allocator.dupe(u8, self.inviter_addr),
+            .relay_addr = try allocator.dupe(u8, self.relay_addr),
             .secret = self.secret,
             .name = try allocator.dupe(u8, self.name),
             .role = self.role,
@@ -64,45 +93,30 @@ pub const InviteToken = struct {
         defer allocator.free(tags_j);
         const allow_j = try std.mem.join(allocator, ",", self.allow.items);
         defer allocator.free(allow_j);
-        if (self.peer_ttl_sec > 0) {
-            return std.fmt.allocPrint(
-                allocator,
-                "knot-invite/2\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}\npeer_ttl={d}",
-                .{
-                    self.id,
-                    self.inviter_did,
-                    pin_b64,
-                    self.inviter_addr,
-                    sec_b64,
-                    self.name,
-                    self.role.asStr(),
-                    tags_j,
-                    allow_j,
-                    self.expires_at,
-                    self.peer_ttl_sec,
-                },
-            );
-        }
         return std.fmt.allocPrint(
             allocator,
-            "knot-invite/2\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}",
+            "knot-invite/4\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}\npeer_ttl={d}",
             .{
                 self.id,
+                self.mesh_id,
+                self.mesh_name,
                 self.inviter_did,
                 pin_b64,
                 self.inviter_addr,
+                self.relay_addr,
                 sec_b64,
                 self.name,
                 self.role.asStr(),
                 tags_j,
                 allow_j,
                 self.expires_at,
+                self.peer_ttl_sec,
             },
         );
     }
 
     pub fn verify(self: *const InviteToken, allocator: std.mem.Allocator) bool {
-        if (self.version != 2) return false;
+        if (self.version != 4) return false;
         if (compat.nowSec() > self.expires_at) return false;
         const msg = self.signingBytes(allocator) catch return false;
         defer allocator.free(msg);
@@ -133,14 +147,26 @@ pub const InviteToken = struct {
         const pin_b64 = std.base64.url_safe_no_pad.Encoder.encode(&pin_b64_buf, &self.inviter_pq_pin);
         var nbuf: [32]u8 = undefined;
 
-        try out.appendSlice(allocator, "{\"v\":2,\"id\":");
+        try out.appendSlice(allocator, "{\"v\":4,\"id\":");
         try wire.jsonEscapeAppend(allocator, &out, self.id);
+        if (self.mesh_id.len > 0) {
+            try out.appendSlice(allocator, ",\"mesh_id\":");
+            try wire.jsonEscapeAppend(allocator, &out, self.mesh_id);
+        }
+        if (self.mesh_name.len > 0) {
+            try out.appendSlice(allocator, ",\"mesh_name\":");
+            try wire.jsonEscapeAppend(allocator, &out, self.mesh_name);
+        }
         try out.appendSlice(allocator, ",\"inviter_did\":");
         try wire.jsonEscapeAppend(allocator, &out, self.inviter_did);
         try out.appendSlice(allocator, ",\"pq_pin\":");
         try wire.jsonEscapeAppend(allocator, &out, pin_b64);
         try out.appendSlice(allocator, ",\"inviter_addr\":");
         try wire.jsonEscapeAppend(allocator, &out, self.inviter_addr);
+        if (self.relay_addr.len > 0) {
+            try out.appendSlice(allocator, ",\"relay_addr\":");
+            try wire.jsonEscapeAppend(allocator, &out, self.relay_addr);
+        }
         try out.appendSlice(allocator, ",\"secret\":");
         try wire.jsonEscapeAppend(allocator, &out, sec_b64);
         try out.appendSlice(allocator, ",\"name\":");
@@ -213,15 +239,21 @@ pub const InviteToken = struct {
         if (val != .object) return error.InvalidInvite;
         const obj = val.object;
         const v_val = obj.get("v") orelse return error.InvalidInvite;
-        if (v_val != .integer or v_val.integer != 2) return error.InvalidInvite;
+        if (v_val != .integer or v_val.integer != 4) return error.InvalidInvite;
         const id_s = getStr(obj, "id") orelse return error.InvalidInvite;
         if (!wire.isStrictHex(id_s, 8, 64)) return error.InvalidInvite;
+        const mesh_id_s = getStr(obj, "mesh_id") orelse "";
+        if (mesh_id_s.len > 0 and !wire.isStrictHex(mesh_id_s, 16, 16)) return error.InvalidInvite;
+        const mesh_name_s = getStr(obj, "mesh_name") orelse "";
+        if (mesh_name_s.len > 0 and !wire.isSafeLabel(mesh_name_s, 32)) return error.InvalidInvite;
         const inviter_did = getStr(obj, "inviter_did") orelse return error.InvalidInvite;
         if (!wire.isSafeLabel(inviter_did, 128)) return error.InvalidInvite;
         const pin_b64 = getStr(obj, "pq_pin") orelse return error.InvalidInvite;
         if (pin_b64.len > 128) return error.InvalidInvite;
         const inviter_addr = getStr(obj, "inviter_addr") orelse return error.InvalidInvite;
         if (!wire.isSafeLabel(inviter_addr, 128)) return error.InvalidInvite;
+        const relay_addr = getStr(obj, "relay_addr") orelse "";
+        if (relay_addr.len > 0 and !wire.isSafeLabel(relay_addr, 128)) return error.InvalidInvite;
         const sec_b64 = getStr(obj, "secret") orelse return error.InvalidInvite;
         if (sec_b64.len > 128) return error.InvalidInvite;
         const name_s = getStr(obj, "name") orelse "";
@@ -250,11 +282,14 @@ pub const InviteToken = struct {
         };
 
         var tok = InviteToken{
-            .version = 2,
+            .version = 4,
             .id = try allocator.dupe(u8, id_s),
+            .mesh_id = try allocator.dupe(u8, mesh_id_s),
+            .mesh_name = try allocator.dupe(u8, mesh_name_s),
             .inviter_did = try allocator.dupe(u8, inviter_did),
             .inviter_pq_pin = pq_pin,
             .inviter_addr = try allocator.dupe(u8, inviter_addr),
+            .relay_addr = try allocator.dupe(u8, relay_addr),
             .secret = secret,
             .name = try allocator.dupe(u8, name_s),
             .role = config_mod.NodeRole.parse(role_s),
@@ -284,6 +319,9 @@ pub const InviteToken = struct {
 
 pub const MintParams = struct {
     inviter_addr: []const u8,
+    relay_addr: []const u8 = "",
+    mesh_id: []const u8 = "",
+    mesh_name: []const u8 = "",
     name: []const u8 = "",
     role: config_mod.NodeRole = .peer,
     tags: []const []const u8 = &.{},
@@ -294,6 +332,9 @@ pub const MintParams = struct {
 
 pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIdentity, params: MintParams) !InviteToken {
     if (!wire.isSafeLabel(params.inviter_addr, 128)) return error.InvalidInvite;
+    if (params.relay_addr.len > 0 and !wire.isSafeLabel(params.relay_addr, 128)) return error.InvalidInvite;
+    if (params.mesh_id.len > 0 and !wire.isStrictHex(params.mesh_id, 16, 16)) return error.InvalidInvite;
+    if (params.mesh_name.len > 0 and !wire.isSafeLabel(params.mesh_name, 32)) return error.InvalidInvite;
     if (params.name.len > 0 and !wire.isSafeLabel(params.name, 64)) return error.InvalidInvite;
     if (params.tags.len > 64 or params.allow.len > 64) return error.InvalidInvite;
     for (params.tags) |s| if (!wire.isSafeLabel(s, 128)) return error.InvalidInvite;
@@ -312,11 +353,14 @@ pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIden
     compat.randomBytes(&secret);
 
     var tok = InviteToken{
-        .version = 2,
+        .version = 4,
         .id = try allocator.dupe(u8, &id_hex),
+        .mesh_id = try allocator.dupe(u8, params.mesh_id),
+        .mesh_name = try allocator.dupe(u8, params.mesh_name),
         .inviter_did = try allocator.dupe(u8, id.did),
         .inviter_pq_pin = id.pq_pin,
         .inviter_addr = try allocator.dupe(u8, params.inviter_addr),
+        .relay_addr = try allocator.dupe(u8, params.relay_addr),
         .secret = secret,
         .name = try allocator.dupe(u8, params.name),
         .role = params.role,
@@ -463,7 +507,7 @@ pub const InviteStore = struct {
         var store = InviteStore.init(allocator);
         errdefer store.deinit();
         if (!compat.fileExists(path)) return store;
-        const raw = try compat.readFileAlloc(allocator, path, 2 * 1024 * 1024);
+        const raw = try compat.readRegularFileNoFollow(allocator, path, 2 * 1024 * 1024);
         defer allocator.free(raw);
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
         defer parsed.deinit();
@@ -500,7 +544,7 @@ test "invite mint, uri encode/decode, verify, and one-time redeem" {
         .inviter_addr = "127.0.0.1:7443",
         .name = "laptop",
         .tags = &.{"dev"},
-        .allow = &.{ "ssh", "vpn" },
+        .allow = &.{ "shell", "vpn" },
         .ttl_sec = 300,
     });
     defer tok.deinit(allocator);
@@ -555,5 +599,36 @@ test "invite peer_ttl_sec is signed, round-trips in URI, and rejects tampering" 
 
     // Tampering with peer_ttl_sec must invalidate the Ed25519 signature.
     decoded.peer_ttl_sec = 0;
+    try std.testing.expect(!decoded.verify(allocator));
+}
+
+test "knot-invite/3 relay_addr is signed, round-trips, rejects tampering, and computes deterministic tokenHash" {
+    const allocator = std.testing.allocator;
+    var inviter = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x35));
+    defer inviter.deinit();
+
+    var tok = try mintInvite(allocator, &inviter, .{
+        .inviter_addr = "198.51.100.10:7443",
+        .relay_addr = "203.0.113.5:7443",
+        .name = "nat-box",
+        .tags = &.{"servers"},
+        .ttl_sec = 600,
+    });
+    defer tok.deinit(allocator);
+    try std.testing.expect(tok.verify(allocator));
+
+    const uri = try tok.toUri(allocator);
+    defer allocator.free(uri);
+
+    var decoded = try InviteToken.fromUri(allocator, uri);
+    defer decoded.deinit(allocator);
+    try std.testing.expect(decoded.verify(allocator));
+    try std.testing.expectEqualStrings("203.0.113.5:7443", decoded.relay_addr);
+    try std.testing.expectEqualSlices(u8, &tok.tokenHash(), &decoded.tokenHash());
+    try std.testing.expectEqualSlices(u8, &tok.tokenHashHex(), &decoded.tokenHashHex());
+
+    // Tampering with relay_addr breaks the Ed25519 signature.
+    allocator.free(decoded.relay_addr);
+    decoded.relay_addr = try allocator.dupe(u8, "192.0.2.99:7443");
     try std.testing.expect(!decoded.verify(allocator));
 }

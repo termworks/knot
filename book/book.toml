@@ -1,7 +1,7 @@
 [book]
 title = "knot Documentation"
 authors = ["termworks"]
-description = "Comprehensive guide and reference for knot — the post-quantum pure-QUIC zero-trust mesh, SSH-over-QUIC fleet runner, split-tunnel L3 VPN, and universal pipe broker."
+description = "Comprehensive guide and reference for knot — the post-quantum pure-QUIC zero-trust mesh, native shell-over-QUIC fleet runner, split-tunnel L3 VPN, and universal pipe broker."
 language = "en"
 src = "src"
 

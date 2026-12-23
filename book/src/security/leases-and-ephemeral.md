@@ -4,10 +4,10 @@ Need to connect a borrowed laptop, CI runner, or temporary workstation to your m
 
 ## Compact PQ Invites (`knot m invite`)
 
-`knot m invite` mints a signed, one-time v2 post-quantum `knot://...` token (~665 characters):
+`knot m invite` mints a signed, one-time v3 post-quantum `knot://...` token (~665 characters):
 
 ```sh
-knot m invite --name guest-laptop --for 3d --tags guest --allow ssh --copy --qr
+knot m invite --name guest-laptop --for 3d --group guest --allow shell --relay gate:7443 --copy --qr
 ```
 
 | Flag | Purpose |
@@ -16,9 +16,10 @@ knot m invite --name guest-laptop --for 3d --tags guest --allow ssh --copy --qr
 | `--for DUR` / `--expires DUR` / `--lease DUR` | Auto-expiring peer trust lease (`s`, `m`, `h`, `d`, `w` — e.g. `30m`, `12h`, `3d`, `2w`). Default: permanent. |
 | `--ttl DUR` | How long the invite token itself stays redeemable (default `15m`) |
 | `--role ROLE` | `peer`, `relay`, or `admin` (default `peer`) |
-| `--tags CSV` | Comma-separated tags assigned in the peer's signed attestation |
-| `--allow CSV` | Explicit capability allowlist (e.g. `ssh,pipe:desk` or `*`) |
-| `--addr HOST:PORT` | Reachable UDP address of this node (**auto-detected** from the running daemon's public STUN/relay address when omitted) |
+| `--group CSV` / `--tags CSV` | Comma-separated groups/tags assigned in the peer's signed attestation |
+| `--allow CSV` | Explicit capability allowlist (e.g. `shell,cp,pipe:desk` or `*`) |
+| `--addr HOST:PORT` | Reachable UDP address of this node (**auto-detected** from the running daemon's STUN `srflx` or listen address) |
+| `--relay HOST:PORT` | Fallback relay address for blind NAT-to-NAT initial join when direct UDP is unreachable (auto-populated from connected `.relay` peers or `knot.relays`) |
 | `-c, --copy` | Copy the raw `knot://` URI to clipboard (`wl-copy`, `xclip`, `xsel`, or `pbcopy`) |
 | `--qr` | Render a scannable ISO/IEC 18004 Unicode half-block QR code right in the terminal |
 | `--raw` | Print only the raw URI (automatic when stdout is piped) |
@@ -37,7 +38,7 @@ During `knot m join`, the joiner verifies the inviter's full `ML-DSA-65 + Ed2551
 
 When a peer joins with an invite carrying `--for 3d`:
 
-1. The inviter signs a `tw-roster/2` trust attestation with `expires_at = now + peer_ttl_sec` (protected by both Ed25519 and ML-DSA-65 signatures—tampering invalidates the attestation).
+1. The inviter signs a `tw-roster/3` trust attestation with `expires_at = now + peer_ttl_sec` (protected by both Ed25519 and ML-DSA-65 signatures—tampering invalidates the attestation).
 2. The attestation gossips to every node in the mesh.
 3. **Every node enforces expiry independently**, even if the inviter is offline when the clock expires:
    - `knot m ls` and `knot m top` show a yellow live countdown (`◐ 2d 14h`).
