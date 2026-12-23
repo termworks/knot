@@ -17,6 +17,7 @@
 
 # Networking & Mesh
 
+- [Multi-Mesh Ownership & Invisible Proxy Chaining](networking/multi-mesh-and-bridges.md)
 - [NAT Traversal, STUN/ICE & Blind Relays](networking/nat-and-relay.md)
 - [Split-Tunnel L3 VPN, Tunnels & SOCKS5 Proxy](networking/vpn-and-tunnels.md)
 

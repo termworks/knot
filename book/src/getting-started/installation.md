@@ -7,8 +7,8 @@
 Download the latest static binary from the [GitHub Releases](https://github.com/termworks/knot/releases) page (`knot-<version>-linux-amd64.tar.gz` or `knot-<version>-linux-arm64.tar.gz`):
 
 ```sh
-# Example for Linux x86_64 (replace VERSION, e.g. 0.6.2)
-VERSION=0.6.2
+# Example for Linux x86_64 (replace VERSION, e.g. 0.7.0)
+VERSION=0.7.0
 curl -fL "https://github.com/termworks/knot/releases/download/v${VERSION}/knot-${VERSION}-linux-amd64.tar.gz" \
   | tar -xz --strip-components=1 -C ~/.local/bin "knot-${VERSION}-linux-amd64/knot"
 

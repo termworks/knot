@@ -21,21 +21,25 @@ knot nova --cd /srv -- ls -la
 knot -1 -- uname -sm
 ```
 
-## Fuzzy Prefix Matching & Typo Suggestions
+## Multi-Mesh Disambiguation, Fuzzy Prefix Matching & Suggestions
 
-Peer lookups resolve in order:
+Peer lookups resolve deterministically in order:
 
-1. Exact peer name or exact DID.
-2. **Unique case-insensitive name prefix** — e.g. `knot nov` resolves `nova` automatically if no other peer starts with `nov`.
-3. DID prefix match.
+1. **Explicit hop chain** — `tron/bob` routes via direct peer `tron` to bridged target `bob`.
+2. **Qualified syntax** — `srv1@core` (mesh alias/ID) or `bob@tron` (bridging hop's verified roster name).
+3. **Personal mesh (`self`)** — exact peer name or DID in your personal mesh.
+4. **All meshes (exact)** — unambiguous exact peer name or DID across all joined meshes.
+5. **Unique case-insensitive direct prefix** — e.g. `knot nov` resolves `nova` automatically if unambiguous (evaluated **before** bridged aliases so bridged ads can never shadow local direct peers).
+6. **Unique advertised bridged alias** — e.g. `knot bob` reaches a bridged peer transparently.
 
 Mistyped peer names and subcommands get edit-distance suggestions, and old flat commands print a migration hint (`moved to 'knot m invite'`).
 
 ## Peer Views: Standard, Wide & Detail Card
 
-- **`knot m ls`**: compact live table (`NODE`, `ROLE`, `STATE`, `OVERLAY`, `PATH`, `RTT`). Hides revoked and expired peers by default; pass `--all` to show them.
+- **`knot m ls`**: compact live table (`NODE`, `MESH`, `ROLE`, `STATE`, `OVERLAY`, `PATH`, `RTT`) including bridged peers (`via <hop>`). Filter by mesh with `--net <mesh>`; pass `--all` to show revoked and expired peers.
 - **`knot m ls -W`** (`--wide`): expands the table with `ENDPOINT`, `TAGS`, `UPTIME`, and short `PQ PIN`.
-- **`knot m ls <peer>`**: prints a single-peer detail card with full DID, full SHA3-256 PQ pin, overlay IPv4/IPv6, live path & RTT, session uptime, tags, allowed capabilities, and advertised subnets.
+- **`knot m ls <peer>`**: prints a single-peer detail card with full DID, full SHA3-256 PQ pin, owning mesh, overlay IPv4/IPv6, live path & RTT, session uptime, tags, allowed capabilities, and advertised subnets.
+- **`knot m net ls`** / **`knot m bridge ls`**: inspect owned/joined meshes, local `host_cap` ceilings, and active opt-in bridge rules.
 - **`knot m top`**: launches the interactive live TUI dashboard with rolling RTT sparklines.
 
 ## Node Identity, Status & Diagnostics

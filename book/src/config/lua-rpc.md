@@ -7,7 +7,7 @@ Any local sibling tool (`oslo`, `hexe`, `term`, `magi`, `desk`, or your own Lua 
 - **Socket path**: `$KNOT_SOCKET` → `$XDG_RUNTIME_DIR/knot/knot.sock` (userspace, `0600`) or `/run/knot/knot.sock` (`--system`, `0660` for `knot` group access).
 - **Framing**: 4-byte big-endian unsigned length prefix followed by UTF-8 JSON (`{"call":"<verb>","arg":...}`).
 - **Reply**: 4-byte big-endian length prefix followed by JSON (`{"ok":true,"n":1,"result":[...]}` or `{"ok":false,"error":"..."}`).
-- **Authentication & privilege separation**: kernel `SO_PEERCRED` verification on every accepted local Unix connection. In `--system` mode, `knot` group members can query status/peers, ping, and open `0x10`/`0x20`/`0x40` streams, while mutating `admin.*` (`admin.invite`, `admin.revoke`, `admin.join`, `admin.dial`) and `vpn.*` (`vpn.up`, `vpn.down`, `vpn.exit`) RPCs are restricted to the daemon UID or `root`. `stream.open` rejects `0x00` (ctrl) and `0x50` (relay).
+- **Authentication & privilege separation**: kernel `SO_PEERCRED` verification on every accepted local Unix connection. In `--system` mode, `knot` group members can query status/peers/meshes/bridges, ping known peers, and open `0x10`/`0x20`/`0x40` streams (with `cap` validated against `kind`, and raw `host:port` dialing disabled for non-admins), while mutating `mesh.*`, `bridge.*`, `admin.*` (including `admin.invite`, `admin.revoke`, `admin.join`, `admin.dial`, `admin.punch`, `admin.policy.*`, `admin.group.set`), and `vpn.*` (`vpn.up`, `vpn.down`, `vpn.exit`) RPCs are restricted to the daemon UID or `root`. `stream.open` rejects `0x00` (ctrl), `0x50` (relay), and raw `0x60` (bridge).
 - **CLI RPC helper**: scripts can also invoke `knot _rpc [--socket PATH] --stdin` (or `-`) to pass request JSON over stdin without exposing payloads in `argv`.
 
 ## Exporting the Built-in Lua Client Stub
@@ -64,7 +64,7 @@ end
 | `admin.policy.set` | `{ mesh, id, src, dst, both, allow, expires_at }` | Issues dual-signed `policy_set` attestation and gossips (admin + daemon UID / `root` only) |
 | `admin.policy.del` | `string` or `{ mesh, id }` | Issues dual-signed `policy_del` tombstone and gossips (admin + daemon UID / `root` only) |
 | `admin.group.set` | `{ mesh, peer, groups }` | Updates peer groups via signed admin attestation and gossips (admin + daemon UID / `root` only) |
-| `admin.punch` | `string` (peer) | Triggers ICE hole-punching and waits for session |
+| `admin.punch` | `string` (peer) | Triggers ICE hole-punching and waits for session (daemon UID / `root` only) |
 | `admin.join` | `string` or `{ uri, alias, host_cap }` | Redeems `knot-invite/4` PQ invite into its own isolated mesh with sovereign `host_cap` (daemon UID / `root` only) |
 | `admin.dial` | `string` (`host:port`) | Dials a known peer directly (daemon UID / `root` only) |
 | `admin.revoke` | `string` or `{ mesh, peer }` | Issues dual-signed revocation, gossips, and disconnects peer if untrusted everywhere (daemon UID / `root` only) |

@@ -26,7 +26,7 @@ knot m top
 
 ## Live Daemon Event Stream (`knot n logs`)
 
-The daemon maintains an in-memory ring buffer of the last **200 structured mesh events** (daemon startup, peer connects with path, disconnects with reason—`disconnected`, `lease expired`, `revoked`—new PQ invite enrollments, and revocations).
+The daemon maintains an in-memory ring buffer of the last **200 structured mesh events** (daemon startup, peer connects with path, disconnects with reason—`disconnected`, `lease expired`, `revoked`—new PQ invite enrollments, revocations, directional policy/group updates, mesh create/leave, sovereign `host_cap` updates, and bridge add/remove).
 
 ```sh
 # Show recent events (default last 50)
