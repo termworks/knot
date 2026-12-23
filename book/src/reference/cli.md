@@ -8,7 +8,7 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 
 | Command | Usage & Key Flags |
 |---|---|
-| `knot <peer>` | `knot <peer> [--cd DIR] [--shell SH] [--env K=V] [--resume [ID]] [--new] [--no-resume] [--grace DUR] [--forward SPEC] [--expose SPEC]` — Roaming PQ PTY shell with full OSC & pixel passthrough |
+| `knot <peer>` | `knot <peer> [--cd DIR] [--shell SH] [--env K=V] [--resume [ID]] [--new] [--no-resume] [--grace DUR] [--forward SPEC] [--expose SPEC]` — Roaming PQ PTY shell with full OSC & pixel passthrough (`<peer>` may be a direct name, `peer@mesh`, `alias@hop`, bridged alias, or explicit `hop/target`) |
 | `knot <peer> -- <cmd...>` | `knot <peer> [--cd DIR] [--shell SH] [--env K=V] [--tty\|--no-tty] [--forward SPEC] [--expose SPEC] -- <cmd...>` — Live-streaming remote command with binary stdin & signal forwarding |
 | `knot -- <cmd...>` | `knot [-1\|--compact] [--serial] [--tag TAG] [--cd DIR] [--timeout MS] -- <cmd...>` — Execute in parallel across all trusted peers (or `--tag TAG`) |
 
@@ -78,8 +78,9 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 | `KNOT_NODE_NAME` | Override default node name (defaults to short hostname) |
 | `KNOT_CONFIG` | Override path to `init.lua` |
 | `KNOT_CONFIG_DIR` | Override config directory (default `~/.config/knot` or `/etc/knot`) |
-| `KNOT_STATE_DIR` | Override persistent state directory (`node.key`, `roster.lock`, `invites.json`) |
+| `KNOT_STATE_DIR` | Override persistent state directory (`node.key`, `meshes.json`, `meshes/<mesh_id>/{roster.lock,invites.json,bridges.json}`) |
 | `KNOT_DATA_DIR` | Override data directory |
 | `KNOT_RUNTIME_DIR` | Override runtime directory containing `knot.sock` |
 | `KNOT_SOCKET` | Override exact Unix socket path |
+| `NO_OSC44XXX` | Disable all `OSC 44xxx` terminal protocol emissions (set to `1` / `true`) |
 | `NO_COLOR` / `FORCE_COLOR` | Disable or force ANSI color output |

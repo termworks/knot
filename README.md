@@ -65,9 +65,10 @@ The full guide and reference live in [`book/src/`](book/src/SUMMARY.md) (preview
 | Section | Covers |
 | --- | --- |
 | [Getting Started](book/src/getting-started/installation.md) | Static releases, Nix flake, Quick Start & 4-letter CLI ergonomics |
-| [Security & Post-Quantum](book/src/security/post-quantum.md) | X-Wing + ML-DSA-65 stack, `tw-roster/3` signed policies, encrypted `node.key`, `--for` leases & `--ephemeral` |
-| [Networking & VPN](book/src/networking/nat-and-relay.md) | STUN/ICE, blind relay rendezvous, multi-relay failover, split-tunnel `knot0`, opt-in `--dns`, tunnels & SOCKS5 |
-| [Fleet & Pure Pipes](book/src/fleet/shell-run-cp.md) | Direct `<peer>`, `-- <cmd>`, `p cp`, `p open` (`KNOT_PIPE_FD=3`), `p nc` & `p share` |
+| [Security & Post-Quantum](book/src/security/post-quantum.md) | X-Wing + ML-DSA-65 stack, `IntroToken` v2, `tw-roster/3` signed policies, encrypted `node.key`, `--for` leases & `--ephemeral` |
+| [Multi-Mesh & Bridges](book/src/networking/multi-mesh-and-bridges.md) | Independent meshes (`knot m net`), sovereign `host_cap` (`knot m cap`), bastion `0x60` & blind `--mode e2e` chaining (`knot m bridge`) |
+| [Networking & VPN](book/src/networking/nat-and-relay.md) | STUN/ICE, blind relay rendezvous (`0xD2`), multi-relay failover, split-tunnel `knot0`, opt-in `--dns`, tunnels (`-R`) & SOCKS5 |
+| [Fleet & Pure Pipes](book/src/fleet/shell-run-cp.md) | Direct `<peer>`, roaming PTY & OSC passthrough (`NO_OSC44XXX`), `-- <cmd>`, `p cp`, `p open` (`KNOT_PIPE_FD=3`), `p nc` & `p share` |
 | [Live TUI & Logs](book/src/observability/top-and-events.md) | Interactive `knot m top` sparklines/hotkeys & `knot n logs -f` |
 | [Config, RPC & NixOS](book/src/config/lua-config.md) | `init.lua`, hooks, `knot.sock` Lua RPC, dynamic completions & `nixos-module.nix` |
 | [CLI Reference](book/src/reference/cli.md) | Complete 4-letter pillar & direct peer reference |

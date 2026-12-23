@@ -2,10 +2,10 @@
 
 `knot` generates dynamic, live peer-aware tab completions for **`oslo`**, **`bash`**, **`zsh`**, and **`fish`** under `knot n config completions`.
 
-Completions call the built-in `knot _complete` helper (which queries the live daemon socket or local `roster.lock` in ~1 ms) to complete:
+Completions call the built-in `knot _complete` helper (which queries the live daemon socket or local multi-mesh `meshes/<mesh_id>/roster.lock` in ~1 ms) to complete:
 
-- **Top-level groups (`n`, `m`, `w`, `p`) AND live peer names** (for direct `knot <peer>` shells).
-- **Group subcommands** for `knot n <TAB>`, `knot m <TAB>`, `knot w <TAB>`, and `knot p <TAB>`.
+- **Top-level groups (`n`, `m`, `w`, `p`) AND live peer names** (for direct `knot <peer>` shells, including bridged aliases).
+- **Group subcommands** for `knot n <TAB>` (`run`, `status`, `key`, `doctor`, `logs`, `config`), `knot m <TAB>` (`ls`, `top`, `invite`, `join`, `revoke`, `allow`, `deny`, `policy`, `group`, `net`, `cap`, `bridge`, `ping`, `facts`, `acl`), `knot w <TAB>`, and `knot p <TAB>`.
 - **Peer names** for `m ls`, `m revoke`, `m ping`, `m facts`, `m acl check`, `w vpn exit`, `w proxy`, `p open`, `p nc`.
 - **`<peer>:` targets** for `knot p cp`.
 - **Registered pipe tools** for `knot p open <peer> <TAB>`.

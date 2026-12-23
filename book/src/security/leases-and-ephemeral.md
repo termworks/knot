@@ -4,14 +4,15 @@ Need to connect a borrowed laptop, CI runner, or temporary workstation to your m
 
 ## Compact PQ Invites (`knot m invite`)
 
-`knot m invite` mints a signed, one-time v3 post-quantum `knot://...` token (~665 characters):
+`knot m invite` mints a signed, one-time **`knot-invite/4`** post-quantum `knot://...` token (~680 characters) bound to a specific 16-hex `mesh_id`:
 
 ```sh
-knot m invite --name guest-laptop --for 3d --group guest --allow shell --relay gate:7443 --copy --qr
+knot m invite --net self --name guest-laptop --for 3d --group guest --allow shell --relay gate:7443 --copy --qr
 ```
 
 | Flag | Purpose |
 |---|---|
+| `--net MESH` | Target owned mesh to invite into (default: active default mesh) |
 | `--name NAME` | Suggested peer name in the roster |
 | `--for DUR` / `--expires DUR` / `--lease DUR` | Auto-expiring peer trust lease (`s`, `m`, `h`, `d`, `w` — e.g. `30m`, `12h`, `3d`, `2w`). Default: permanent. |
 | `--ttl DUR` | How long the invite token itself stays redeemable (default `15m`) |
@@ -23,16 +24,17 @@ knot m invite --name guest-laptop --for 3d --group guest --allow shell --relay g
 | `-c, --copy` | Copy the raw `knot://` URI to clipboard (`wl-copy`, `xclip`, `xsel`, or `pbcopy`) |
 | `--qr` | Render a scannable ISO/IEC 18004 Unicode half-block QR code right in the terminal |
 | `--raw` | Print only the raw URI (automatic when stdout is piped) |
-| `--json` | Emit JSON (`{"id":..., "uri":..., "peer_ttl":...}`) |
+| `--json` | Emit JSON (`{"id":..., "mesh_id":..., "mesh_name":..., "uri":..., "peer_ttl":...}`) |
 
-### Why Invites Stay Compact (~665 chars) Yet 100% Post-Quantum
+### Why Invites Stay Compact Yet 100% Post-Quantum
 
-Instead of embedding a 5.2 KB raw ML-DSA-65 key + signature directly in the URL, v2 invites carry:
+Instead of embedding a 5.2 KB raw ML-DSA-65 key + signature directly in the URL, `knot-invite/4` tokens carry:
 
-1. A 256-bit random `secret` authenticated with **HMAC-SHA3-256**.
+1. A 256-bit random `secret` authenticated with **HMAC-SHA3-256** and signed with the inviter's Ed25519 identity.
 2. `pq_pin`: the 32-byte **SHA3-256** commitment to the inviter's exact `(Ed25519 || ML-DSA-65)` public key.
+3. Strict 16-hex `mesh_id` and `mesh_name` so the joiner isolates the joined roster in `meshes/<mesh_id>/` and sets its own sovereign local `host_cap` (`--as ALIAS --allow CSV|none|* --yes`, or interactive TTY consent).
 
-During `knot m join`, the joiner verifies the inviter's full `ML-DSA-65 + Ed25519` public key and signature in `ServerHello` against `pq_pin`—giving full post-quantum authentication in a single copy-pasteable line.
+During `knot m join`, the joiner verifies the inviter's full `ML-DSA-65 + Ed25519` public key and signature in `ServerHello` against `pq_pin`—giving full post-quantum authentication in a single copy-pasteable line. Failed joins roll back cleanly without leaving orphan mesh entries on disk.
 
 ## How Expiring Trust Leases Work
 

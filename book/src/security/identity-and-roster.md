@@ -71,7 +71,7 @@ knot m bridge add b2 --from core:core --to self:bob --allow exec,cp --mode e2e
 knot m bridge rm b1
 ```
 
-Upstream peers (`core`) receive selective Stream 0 `"bridge_ads"` containing only the explicitly bridged alias and allowed capabilities — and can connect transparently with `knot bob`, `knot bob -- <cmd>`, `knot p cp`, `knot w tun`, or explicit paths like `knot tron/bob` and `knot srv1@core`.
+Upstream peers (`core`) receive selective Stream 0 `"bridge_ads"` containing only the explicitly bridged alias and allowed capabilities — and can connect transparently with `knot bob`, `knot bob -- <cmd>`, `knot p cp`, `knot w tun`, or explicit paths like `knot tron/bob` and `knot srv1@core`. See the dedicated [Multi-Mesh Ownership & Invisible Proxy Chaining](../networking/multi-mesh-and-bridges.md) guide for full architecture, `IntroToken` v2 blind E2E flow, and target resolution priority.
 
 ## Signed Roster & Directional Policies (`tw-roster/3`)
 

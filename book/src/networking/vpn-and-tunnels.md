@@ -11,7 +11,7 @@ When enabled (`--tun` or `--system`), `knot` creates a named Linux TUN interface
 - **Default CIDR:** `100.100.0.0/16` (configurable via `--cidr`, `knot.vpn.cidr`, or NixOS `services.knot.vpn.cidr`).
 - **Only mesh traffic enters `knot0`**: normal internet and LAN routes are untouched unless you explicitly opt into an exit node (`knot w vpn exit <peer>`).
 - **Zero DNS touching by default**: `knot` never modifies `/etc/resolv.conf` or `systemd-resolved` unless you explicitly pass `--dns` (or set `knot.vpn.dns.enable = true`).
-- **Least privilege & packet validation**: `CAP_NET_ADMIN` is dropped unconditionally right after TUN setup (even on failure). Inbound IPv4 datagrams enforce strict longest-prefix-match RPF against the authenticated peer's route, `IHL == 5` (no IP options), valid `total_len`, `TTL > 0`, bounce-loop dropping, and overlay CIDR / collision checks on peer `/32` routes.
+- **Least privilege & multi-mesh route isolation**: `CAP_NET_ADMIN` is dropped unconditionally right after TUN setup (even on failure). In multi-mesh mode, `RouteTable` installs `personal` → `owned` → `joined` meshes in priority order, skips any mesh whose `host_cap` does not allow `"vpn"`, never auto-installs advertised `subnets` from joined non-owned meshes, enforces deterministic `deriveOverlayIpv4(did)` on joined `/32` routes, rejects overlapping cross-mesh subnets and `local_ipv4` collisions, blocks ephemeral `IntroToken` sessions unconditionally, and tags each route with its owning `mesh_id`. Inbound IPv4 datagrams enforce mesh-scoped longest-prefix-match RPF against the authenticated peer's route, `IHL == 5` (no IP options), valid `total_len`, `TTL > 0`, and bounce-loop dropping.
 
 ### Starting with `knot0`
 
@@ -36,7 +36,11 @@ knot w vpn down
 
 ### Opt-In MagicDNS (`--dns`)
 
-MagicDNS is **disabled by default**. When explicitly opted in, `knot` binds a localhost-only RFC 1035 UDP responder (`127.0.0.1:5354` by default) answering `<peer>.knot` and `<tag>.knot` A records from the live roster:
+MagicDNS is **disabled by default**. When explicitly opted in, `knot` binds a localhost-only RFC 1035 UDP responder (`127.0.0.1:5354` by default) answering A records from live meshes whose `host_cap` permits `"vpn"`:
+
+- **Qualified**: `<peer>.<mesh>.knot` resolves strictly inside `<mesh>` (never falls through across meshes).
+- **Unqualified**: `<peer>.knot` and `<tag>.knot` resolve `personal` → `default` → other `owned` meshes first, then unambiguous `joined` meshes (ambiguous collisions across multiple joined meshes return `NXDOMAIN`).
+- **Hardened answers**: every candidate IP is validated against the configured overlay CIDR (`isValidOverlayPeerIp`, rejecting loopback/metadata/public IPs), and out-of-bailiwick queries return `REFUSED` (`RCODE=5`, `AA=0`).
 
 ```sh
 knot n run --userspace --tun --dns --dns-port 5354
