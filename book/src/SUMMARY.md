@@ -22,7 +22,7 @@
 
 # Fleet & Universal Pipes
 
-- [Direct Peer SSH, Parallel Fleet Exec & File Copy](fleet/ssh-run-cp.md)
+- [Direct Peer Shell, Parallel Fleet Exec & File Copy](fleet/shell-run-cp.md)
 - [Universal QUIC Pipes & Landlock Sandboxing](fleet/universal-pipes.md)
 - [Raw Netcat (`knot p nc`) & Zero-Roster Sharing (`knot p share`)](fleet/nc-and-share.md)
 

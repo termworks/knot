@@ -16,8 +16,9 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 
 | Command | Usage & Key Flags |
 |---|---|
-| `knot n run` | `knot n run [--userspace\|--system] [--ephemeral] [--join URI\|-\|env] [--tun] [--cidr CIDR] [--dns] [--dns-port PORT] [--relay] [--listen ADDR]` |
+| `knot n run` | `knot n run [--userspace\|--system] [--ephemeral] [--join URI\|-\|env] [--key-fd N] [--tun] [--cidr CIDR] [--dns] [--dns-port PORT] [--relay] [--listen ADDR]` |
 | `knot n status` | `knot n status [--json] [--system]` — Local `did:key`, `pq_pin`, overlay IPs, PQ suite & live daemon status (works online & offline) |
+| `knot n key` | `knot n key <status \| encrypt \| decrypt \| passwd> [--key-fd N] [--json] [--system]` — Optional Argon2id + AES-256-GCM encryption for `node.key` |
 | `knot n doctor` | `knot n doctor [--system]` — Full local health check (identity, PQ suite, roster, config, daemon, TUN) |
 | `knot n logs` | `knot n logs [-f\|--follow] [-n N] [--json]` — View or stream daemon activity ring buffer |
 | `knot n config` | `knot n config <show \| check \| init [--force] \| path \| completions <oslo\|bash\|zsh\|fish> \| lua-api>` |
@@ -26,14 +27,21 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 
 | Command | Usage & Key Flags |
 |---|---|
-| `knot m ls` | `knot m ls [peer] [-W\|--wide] [--all] [--json]` — Live table, wide table, or single-peer detail card |
+| `knot m ls` | `knot m ls [peer] [--net MESH] [-W\|--wide] [--all] [--json]` — Live table (including `MESH` & bridged `via`), wide table, or single-peer detail card |
 | `knot m top` | `knot m top [--all] [--system]` — Interactive live mesh TUI dashboard with RTT sparklines |
-| `knot m invite` | `knot m invite [--name N] [--for DUR] [--role R] [--tags CSV] [--allow CSV] [--ttl 15m] [--addr HOST:PORT] [-c\|--copy] [--qr] [--raw] [--json]` |
-| `knot m join` | `knot m join [knot://...\|-] [--ephemeral] [--tun] [--cidr CIDR] [--dns] [--timeout MS]` (reads `KNOT_INVITE_URI`, stdin, or clipboard if URI omitted) |
-| `knot m revoke` | `knot m revoke <peer\|did> [-y\|--yes]` — Dual-signed permanent revocation & immediate disconnect |
+| `knot m invite` | `knot m invite [--net MESH] [--name N] [--for DUR] [--role R] [--group CSV] [--allow CSV] [--relay HOST:PORT] [--ttl 15m] [--addr HOST:PORT] [-c\|--copy] [--qr] [--raw] [--json]` |
+| `knot m join` | `knot m join [knot://...\|-] [--as ALIAS] [--allow CSV\|none\|*] [--yes] [--ephemeral] [--tun] [--cidr CIDR] [--dns] [--timeout MS]` |
+| `knot m revoke` | `knot m revoke <peer\|did> [--net MESH] [-y\|--yes]` — Dual-signed permanent revocation & immediate disconnect |
+| `knot m allow` | `knot m allow <src> <dst> [--net MESH] [--cap CSV] [--both] [--for DUR]` — Temporary or permanent directional access grant |
+| `knot m deny` | `knot m deny <src> <dst> [--net MESH]` — Immediately revoke a directional allow grant |
+| `knot m policy` | `knot m policy <ls \| add <id> --from SEL --to SEL --allow CSV [--both] [--for DUR] \| rm <id>> [--net MESH]` — Signed P2P directional group policies |
+| `knot m group` | `knot m group <ls \| <peer> set\|add\|rm <CSV>> [--net MESH]` — Manage peer group membership |
+| `knot m net` | `knot m net <ls \| new <name> \| rename <old> <new> \| default <mesh> \| leave <mesh> [--yes]>` — Manage owned & joined meshes |
+| `knot m cap` | `knot m cap <mesh> <CSV \| none \| *>` — Set sovereign local inbound capability ceiling for a joined mesh |
+| `knot m bridge` | `knot m bridge <ls \| add <id> --from MESH[:SEL] --to MESH[:SEL] --allow CSV [--mode hop\|e2e] [--as ALIAS] [--for DUR] \| rm <id>>` — Opt-in invisible proxy chaining |
 | `knot m ping` | `knot m ping [peer] [-c N] [--timeout MS]` — Probe all peers (no arg) or continuous NAT-aware PQ QUIC ping `<peer>` |
 | `knot m facts` | `knot m facts [peer...] [--tag TAG]` — Parallel hardware/OS/RAM/uptime inventory (no arg = all peers) |
-| `knot m acl` | `knot m acl [ls \| check <peer> <capability>]` — List or evaluate zero-trust capability rules |
+| `knot m acl` | `knot m acl [ls \| check <src> [dst] <capability>] [--net MESH]` — Inspect local host caps or simulate effective directional access |
 
 ## `w` — Wire (Split-Tunnel VPN, TCP/Unix Tunnels & SOCKS5)
 
@@ -65,6 +73,7 @@ Global options: `-h` / `--help`, `-V` / `--version`, `--no-color`, `--system`, `
 | Variable | Effect |
 |---|---|
 | `KNOT_INVITE_URI` | Supply a signed `knot://...` invite URI without passing it in `argv` (`knot m join`, `knot n run --join env`) |
+| `KNOT_KEY_PASS` | Supply passphrase for an encrypted `knot-key/2` `node.key` (prefer `--key-fd N` for production daemons) |
 | `KNOT_SHARE_URI` | Supply a signed `knot-share://...` capability URI without passing it in `argv` (`knot p share connect`) |
 | `KNOT_NODE_NAME` | Override default node name (defaults to short hostname) |
 | `KNOT_CONFIG` | Override path to `init.lua` |

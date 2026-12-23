@@ -41,19 +41,32 @@ end
 | `session` | — | `{ id, name, role, did, socket }` |
 | `id` | — | `{ name, role, did, node_id, overlay_ipv4, overlay_ipv6 }` |
 | `status` | — | `{ name, role, did, pq_pin, crypto, overlay_ipv4, listen, socket, userspace, ephemeral, connected_peers, roster_peers, srflx, nat_type, vpn_active, dns_enabled }` |
-| `peers` | — | Array of peer objects (`name`, `did`, `pq_pin`, `role`, `status`, `expires_at`, `expired`, `overlay_ipv4`, `overlay_ipv6`, `endpoint`, `tags`, `allow`, `subnets`, `is_self`, `connected`, `connected_at_ms`, `path`, `rtt_ms`) |
-| `peer` | `string` (name/prefix/DID) | Single peer object (or `null`) |
+| `peers` | `string` or `{ mesh }` (optional) | Array of direct and bridged peer objects (`name`, `did`, `mesh_id`, `mesh_alias`, `bridged`, `via`, `hops`, `mode`, `pq_pin`, `role`, `status`, `expires_at`, `expired`, `overlay_ipv4`, `overlay_ipv6`, `endpoint`, `tags`, `allow`, `subnets`, `is_self`, `connected`, `connected_at_ms`, `path`, `rtt_ms`) |
+| `peer` | `string` (`name`, `peer@mesh`, `hop/peer`, DID) | Single resolved direct or bridged peer object (or `null`) |
 | `events` | `integer` (`since_id`, optional) | Array of recent daemon events (`{ id, ts, kind, peer, msg }`) |
 | `ping` | `string` (peer name/DID) | Ensures live session, sends Stream 0 ping, returns `{ peer, path, rtt_ms, endpoint }` |
-| `routes` | — | Advertised subnet routes (`[{ cidr, via }]`) |
+| `routes` | — | Advertised subnet routes across all meshes (`[{ cidr, via, mesh }]`) |
 | `tunnels` | — | Configured Lua tunnels (`[{ name, peer, kind, spec }]`) |
 | `tools` | — | Registered QUIC pipe tools (`[{ name, transport, landlock }]`) |
-| `stream.open` | `{ peer, kind }` | Promotes the Unix connection into a raw bidirectional bridge directly onto a new QUIC stream (`0x10` ssh, `0x20` pipe, `0x40` proxy) |
-| `fleet.exec` | `{ peer, cmd, cd, timeout_ms }` | Executes a command via SSH-over-QUIC and returns `{ exit_code, stdout, stderr, endpoint, path }` |
-| `admin.invite` | `{ name, role, tags, allow, ttl_sec, peer_ttl_sec, addr }` | Mints and persists a signed PQ invite URI via the daemon (daemon UID / `root` only) |
+| `mesh.list` | — | Lists owned & joined meshes (`[{ id, alias, owned, default, peers, bridges, host_cap }]`) |
+| `mesh.create` | `string` or `{ name }` | Creates a new owned mesh (daemon UID / `root` only) |
+| `mesh.rename` | `{ mesh, alias }` | Renames a mesh's local alias (daemon UID / `root` only) |
+| `mesh.default` | `string` or `{ mesh }` | Sets the default mesh (daemon UID / `root` only) |
+| `mesh.leave` | `string` or `{ mesh }` | Leaves a joined mesh and drops orphaned sessions (daemon UID / `root` only) |
+| `mesh.cap.set` | `{ mesh, caps }` | Sets local sovereign `host_cap` for a mesh (daemon UID / `root` only) |
+| `bridge.list` | — | Lists local bridge rules across all meshes |
+| `bridge.add` | `{ id, upstream_mesh, upstream_src, target_mesh, target, allow, mode, alias, expires_at }` | Adds an opt-in bridge rule and broadcasts Stream 0 `bridge_ads` (daemon UID / `root` only) |
+| `bridge.rm` | `string` or `{ id }` | Removes a bridge rule and immediately terminates spliced streams (daemon UID / `root` only) |
+| `stream.open` | `{ peer, kind, cap }` | Promotes the Unix connection into a raw bidirectional bridge onto a direct (`0x10`/`0x20`/`0x40`), bastion-hopped (`0x60`), or blind E2E (`--mode e2e`) QUIC stream |
+| `fleet.exec` | `{ peer, cmd, cd, timeout_ms }` | Executes a command via shell-over-QUIC (direct or transparently bridged) and returns `{ exit_code, stdout, stderr, endpoint, path }` |
+| `admin.invite` | `{ mesh, name, role, tags, allow, ttl_sec, peer_ttl_sec, addr, relay }` | Mints and persists a signed `knot-invite/4` PQ invite URI for `mesh` via the daemon (daemon UID / `root` only) |
+| `admin.policy.list` | `string` or `{ mesh }` (optional) | Lists signed `tw-roster/3` directional policies for a mesh |
+| `admin.policy.set` | `{ mesh, id, src, dst, both, allow, expires_at }` | Issues dual-signed `policy_set` attestation and gossips (admin + daemon UID / `root` only) |
+| `admin.policy.del` | `string` or `{ mesh, id }` | Issues dual-signed `policy_del` tombstone and gossips (admin + daemon UID / `root` only) |
+| `admin.group.set` | `{ mesh, peer, groups }` | Updates peer groups via signed admin attestation and gossips (admin + daemon UID / `root` only) |
 | `admin.punch` | `string` (peer) | Triggers ICE hole-punching and waits for session |
-| `admin.join` | `string` (`knot://...`) | Redeems PQ invite and joins mesh via daemon (daemon UID / `root` only) |
+| `admin.join` | `string` or `{ uri, alias, host_cap }` | Redeems `knot-invite/4` PQ invite into its own isolated mesh with sovereign `host_cap` (daemon UID / `root` only) |
 | `admin.dial` | `string` (`host:port`) | Dials a known peer directly (daemon UID / `root` only) |
-| `admin.revoke` | `string` (peer/DID) | Issues dual-signed revocation, gossips, and disconnects peer (daemon UID / `root` only) |
+| `admin.revoke` | `string` or `{ mesh, peer }` | Issues dual-signed revocation, gossips, and disconnects peer if untrusted everywhere (daemon UID / `root` only) |
 | `vpn.up` / `vpn.down` | — | Enables or pauses the `knot0` TUN dataplane (daemon UID / `root` only) |
 | `vpn.exit` | `string` (`peer` or `"off"`) | Sets or clears exit-node default routing (daemon UID / `root` only) |

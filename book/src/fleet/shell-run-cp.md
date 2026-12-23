@@ -1,6 +1,6 @@
-# Direct Peer SSH, Parallel Fleet Exec & File Copy
+# Direct Peer Shell, Parallel Fleet Exec & File Copy
 
-`knot` embeds a full native SSH-over-QUIC engine (`liblink`, QUIC Stream `0x10`) authenticated by your hybrid post-quantum `ML-DSA-65 + Ed25519` mesh identity—no OpenSSH daemon, no `authorized_keys` distribution, and no port 22 exposed.
+`knot` embeds a full native shell-over-QUIC engine (`liblink`, QUIC Stream `0x10`) authenticated by your hybrid post-quantum `ML-DSA-65 + Ed25519` mesh identity—no OpenSSH daemon, no `authorized_keys` distribution, and no port 22 exposed.
 
 Because top-level commands are **strictly 4 single letters** (`n`, `m`, `w`, `p`), any peer name (even a machine named `node`, `mesh`, or `nova`) connects directly with zero command collision.
 
@@ -52,7 +52,7 @@ Unlike Mosh's VT100 screen-scraper (which breaks scrollback and strips custom OS
 
 - Interactive PTY shells never hit an idle timeout.
 - Client and server exchange 2-second keepalives (`0x17`). If your laptop sleeps, changes Wi-Fi, or switches between direct P2P and a `gate` relay, `knot` buffers typed keystrokes locally, reconnects automatically with backoff (`250ms..2s`), replays every missed byte from `last_rx_seq`, and restores your terminal seamlessly (press `Ctrl+C` twice within 1.5s while disconnected to abort cleanly).
-- Detached PTYs survive for `30m` by default (configurable via `knot.ssh.detach_ttl` or `--grace DUR`), are strictly bound to the authenticated peer's `did:key` (cross-peer attach is impossible), and are immediately killed and reaped on peer revocation or lease expiry.
+- Detached PTYs survive for `30m` by default (configurable via `knot.shell.detach_ttl` or `--grace DUR`), are strictly bound to the authenticated peer's `did:key` (cross-peer attach is impossible), and are immediately killed and reaped on peer revocation, lease expiry, or signed policy revocation/expiry.
 
 ## Parallel Fleet Execution (`knot -- <cmd...>`)
 
@@ -65,8 +65,8 @@ knot -- uptime
 # Compact 1-line-per-peer output (-1 / --compact)
 knot -1 -- uname -sm
 
-# Filter by signed roster tag
-knot --tag gpu -- nvidia-smi
+# Filter by signed roster group/tag
+knot --tag servers -- nvidia-smi
 
 # Run sequentially instead of in parallel
 knot --serial -- df -h /
@@ -102,7 +102,7 @@ Example output:
 
 ## Fast File Copy (`knot p cp`)
 
-Transfer single files, entire directories (`-r`), or raw stdin/stdout streams (`-`) over multiplexed post-quantum QUIC streams (`0x10`):
+Transfer single files, entire directories (`-r`), or raw stdin/stdout streams (`-`) over multiplexed post-quantum QUIC streams (`0x10`, governed by the `cp` capability):
 
 ```sh
 # Push a single file (preserves POSIX file permissions + live progress bar on TTY)
