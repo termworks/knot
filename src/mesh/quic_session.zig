@@ -10,7 +10,7 @@ pub const HybridKem = std.crypto.kem.hybrid.MlKem768X25519;
 pub const KEM_PUB_LEN: usize = HybridKem.PublicKey.encoded_length;
 pub const KEM_CT_LEN: usize = HybridKem.EncapsulatedSecret.ciphertext_length;
 pub const KEM_SS_LEN: usize = HybridKem.EncapsulatedSecret.shared_length;
-const PQ_PUB_LEN = identity_mod.PQ_PUB_LEN;
+pub const PQ_PUB_LEN = identity_mod.PQ_PUB_LEN;
 const PQ_SIG_LEN = identity_mod.PQ_SIG_LEN;
 const HYBRID_SIG_LEN = 64 + PQ_SIG_LEN;
 const Sha3 = identity_mod.Sha3;
@@ -112,6 +112,10 @@ pub const ClientHello = struct {
         did: []const u8,
         name: []const u8,
         invite_id: []const u8,
+        client_kem_pub: []const u8,
+        client_pq_pub: []const u8,
+        client_nonce: [16]u8,
+        invite_proof: [32]u8,
     };
 
     pub const PeekShareMeta = struct {
@@ -153,7 +157,7 @@ pub const ClientHello = struct {
         if (pos + 32 != body.len) return error.InvalidHandshake;
         const invite_proof: [32]u8 = body[pos..][0..32].*;
         if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
-        if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
+        if (!wire.isSafePeerName(name_slice, 64)) return error.InvalidHandshake;
         if (invite_slice.len > 64) return error.InvalidHandshake;
 
         return .{
@@ -177,7 +181,13 @@ pub const ClientHello = struct {
         const body = data[0 .. data.len - HYBRID_SIG_LEN];
         var pos: usize = 4;
         const mode = std.enums.fromInt(HandshakeMode, body[pos]) orelse return error.InvalidHandshake;
-        pos += 1 + 8 + KEM_PUB_LEN + PQ_PUB_LEN + 16;
+        pos += 1 + 8;
+        const kem_pub = body[pos .. pos + KEM_PUB_LEN];
+        pos += KEM_PUB_LEN;
+        const pq_pub = body[pos .. pos + PQ_PUB_LEN];
+        pos += PQ_PUB_LEN;
+        const client_nonce: [16]u8 = body[pos..][0..16].*;
+        pos += 16;
         const client_ts = std.mem.readInt(i64, body[pos..][0..8], .big);
         pos += 8;
 
@@ -188,16 +198,17 @@ pub const ClientHello = struct {
         const did_slice = try readLenBytes(body, &pos);
         const name_slice = try readLenBytes(body, &pos);
         const invite_slice = try readLenBytes(body, &pos);
+        if (pos + 32 > body.len) return error.InvalidHandshake;
+        const invite_proof: [32]u8 = body[pos..][0..32].*;
+        pos += 32;
         if (mode == .intro) {
-            if (pos + 32 > body.len) return error.InvalidHandshake;
-            pos += 32;
             const intro_slice = try readLenBytes(body, &pos);
             if (pos != body.len or intro_slice.len == 0 or intro_slice.len > 16 * 1024) return error.InvalidHandshake;
         } else {
-            if (pos + 32 != body.len) return error.InvalidHandshake;
+            if (pos != body.len) return error.InvalidHandshake;
         }
         if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
-        if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
+        if (!wire.isSafePeerName(name_slice, 64)) return error.InvalidHandshake;
         if (invite_slice.len > 64) return error.InvalidHandshake;
 
         return .{
@@ -206,6 +217,10 @@ pub const ClientHello = struct {
             .did = did_slice,
             .name = name_slice,
             .invite_id = invite_slice,
+            .client_kem_pub = kem_pub,
+            .client_pq_pub = pq_pub,
+            .client_nonce = client_nonce,
+            .invite_proof = invite_proof,
         };
     }
 
@@ -253,7 +268,7 @@ pub const ClientHello = struct {
             break :blk "";
         };
         if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
-        if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
+        if (!wire.isSafePeerName(name_slice, 64)) return error.InvalidHandshake;
         if (invite_slice.len > 64) return error.InvalidHandshake;
 
         if (!identity_mod.verifyHybridSignature(allocator, did_slice, client_pq_pub, body, ed_sig, pq_sig)) {
@@ -373,7 +388,7 @@ pub const ServerHello = struct {
         const name_slice = try readLenBytes(body, &pos);
         if (pos != body.len) return error.InvalidHandshake;
         if (did_slice.len == 0 or did_slice.len > 128) return error.InvalidHandshake;
-        if (!wire.isSafeLabel(name_slice, 64)) return error.InvalidHandshake;
+        if (!wire.isSafePeerName(name_slice, 64)) return error.InvalidHandshake;
 
         var sig_input: std.ArrayList(u8) = .empty;
         defer sig_input.deinit(allocator);
@@ -479,12 +494,16 @@ pub const PeerSession = struct {
     last_rx_ms: i64,
     last_ping_sent_ms: i64 = 0,
     last_pong_ms: i64 = 0,
+    last_ctrl_rx_ms: i64 = 0,
+    ctrl_rx_tokens: u8 = 16,
     last_ping_rx_ms: i64 = 0,
     ping_rx_tokens: u8 = 4,
     last_roster_rx_ms: i64 = 0,
     roster_rx_tokens: u8 = 6,
     last_bridge_ads_rx_ms: i64 = 0,
     bridge_ads_rx_tokens: u8 = 6,
+    last_sig_ms: i64 = 0,
+    sig_tokens: u8 = 8,
     rtt_ms: u32 = 0,
     roster_synced: bool = false,
     rx_pn_init: bool = false,
@@ -498,6 +517,11 @@ pub const PeerSession = struct {
     intro_voucher_did: ?[]u8 = null,
     intro_mesh_id: ?[]u8 = null,
     is_intro_client: bool = false,
+    pending_mig_addr: ?posix.sockaddr.storage = null,
+    pending_mig_token: [8]u8 = @splat(0),
+    pending_mig_sent_ms: i64 = 0,
+    last_path_resp_ms: i64 = 0,
+    migrated_addr_dirty: bool = false,
 
     pub fn isIntroSession(self: *const PeerSession) bool {
         return self.is_intro_client or self.intro_allow.items.len > 0 or self.intro_voucher_did != null;
@@ -568,6 +592,7 @@ pub const PeerSession = struct {
         self.intro_allow.deinit(self.allocator);
         if (self.intro_voucher_did) |d| self.allocator.free(d);
         if (self.intro_mesh_id) |m| self.allocator.free(m);
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.transport.crypto));
         self.transport.deinit();
         self.allocator.free(self.peer_did);
         self.allocator.free(self.peer_name);
@@ -590,6 +615,42 @@ pub const PeerSession = struct {
         try stream.send_buffer.ensureUnusedCapacity(stream.allocator, need);
         try stream.write(&len_buf);
         if (payload.len > 0) try stream.write(payload);
+        try self.transport.flush();
+    }
+
+    pub fn writeStreamFrameNonblock(self: *PeerSession, stream_id: u64, msg_type: u8, payload: []const u8) !void {
+        if (payload.len > 4 * 1024 * 1024) return error.FrameTooLarge;
+        const need = 5 + payload.len;
+        if (self.transport.unacked_frames.items.len >= MAX_UNACKED_FRAMES) return error.WouldBlock;
+        const stream = self.transport.connection.getStream(stream_id) orelse return error.StreamNotFound;
+        const total_produced = stream.send_offset + stream.send_buffer.items.len;
+        const available: usize = if (stream.send_max > total_produced)
+            @intCast(stream.send_max - total_produced)
+        else
+            0;
+        if (available < need) return error.WouldBlock;
+        var hdr: [5]u8 = undefined;
+        hdr[0] = msg_type;
+        std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
+        try stream.send_buffer.ensureUnusedCapacity(stream.allocator, need);
+        try stream.write(&hdr);
+        if (payload.len > 0) try stream.write(payload);
+        try self.transport.flush();
+    }
+
+    pub fn writeStreamEofAndExitNonblock(self: *PeerSession, stream_id: u64, eof_type: u8, exit_type: u8, exit_code: u8) !void {
+        const need: usize = 5 + 6;
+        if (self.transport.unacked_frames.items.len >= MAX_UNACKED_FRAMES) return error.WouldBlock;
+        const stream = self.transport.connection.getStream(stream_id) orelse return error.StreamNotFound;
+        const total_produced = stream.send_offset + stream.send_buffer.items.len;
+        const available: usize = if (stream.send_max > total_produced)
+            @intCast(stream.send_max - total_produced)
+        else
+            0;
+        if (available < need) return error.WouldBlock;
+        var buf: [11]u8 = .{ eof_type, 0, 0, 0, 0, exit_type, 0, 0, 0, 1, exit_code };
+        try stream.send_buffer.ensureUnusedCapacity(stream.allocator, need);
+        try stream.write(&buf);
         try self.transport.flush();
     }
 
@@ -680,11 +741,124 @@ pub const PeerSession = struct {
         }
 
         const prev_addr = self.transport.peer_address;
-        try self.transport.feedPacket(data, src);
-        // Only allow strictly newer authenticated packets on non-intro sessions to migrate peer_address.
-        if ((!is_newer or self.isIntroSession()) and prev_addr != null) {
-            self.transport.peer_address = prev_addr;
+        // Pass prev_addr to libfast so MAX_STREAM_DATA window updates are never reflected to an unvalidated src.
+        try self.transport.feedPacket(data, prev_addr orelse src);
+        if (prev_addr) |pa| {
+            self.transport.peer_address = pa;
+            const migrated = self.processPathDatagramsInPayload(payload, src, pa);
+            if (!migrated and is_newer and !self.isIntroSession() and self.path != .relay and data.len >= 32) {
+                if (!wire.SrcKey.fromStorage(src).eql(wire.SrcKey.fromStorage(pa))) {
+                    const now = compat.monoMs();
+                    // Unconditional 500ms per-session cooldown prevents probe reflection and migration DoS.
+                    if ((now - self.pending_mig_sent_ms) >= 500) {
+                        compat.randomBytes(&self.pending_mig_token);
+                        self.pending_mig_addr = src;
+                        self.pending_mig_sent_ms = now;
+                        var ch_dgram: [9]u8 = undefined;
+                        ch_dgram[0] = @backingInt(wire.DatagramKind.path_challenge);
+                        @memcpy(ch_dgram[1..9], &self.pending_mig_token);
+                        self.transport.peer_address = src;
+                        self.transport.sendDatagram(&ch_dgram) catch {};
+                        self.transport.peer_address = pa;
+                    }
+                }
+            }
         }
+    }
+
+    fn processPathDatagramsInPayload(
+        self: *PeerSession,
+        payload: []const u8,
+        src: posix.sockaddr.storage,
+        prev_addr: posix.sockaddr.storage,
+    ) bool {
+        if (self.isIntroSession() or self.path == .relay) return false;
+        var migrated = false;
+        var offset: usize = 0;
+        while (offset < payload.len) {
+            const ftype = libfast.quic_frame.FrameType.decode(payload[offset..]) catch break;
+            switch (ftype) {
+                .ping => offset += 1,
+                .connection_close => break,
+                .ack => {
+                    const la = decodeQuicVarInt(payload[offset + 1 ..]) catch break;
+                    var idx = offset + 1 + la.bytes;
+                    const delay = decodeQuicVarInt(payload[idx..]) catch break;
+                    idx += delay.bytes;
+                    const rc = decodeQuicVarInt(payload[idx..]) catch break;
+                    offset = idx + rc.bytes;
+                },
+                .max_stream_data => {
+                    var idx = offset + 1;
+                    const sid_v = decodeQuicVarInt(payload[idx..]) catch break;
+                    idx += sid_v.bytes;
+                    const max_v = decodeQuicVarInt(payload[idx..]) catch break;
+                    offset = idx + max_v.bytes;
+                },
+                .datagram => {
+                    const type_byte = payload[offset];
+                    var idx = offset + 1;
+                    var dgram: []const u8 = &.{};
+                    if ((type_byte & 0x01) != 0) {
+                        const lv = decodeQuicVarInt(payload[idx..]) catch break;
+                        idx += lv.bytes;
+                        if (lv.value > payload.len - idx) break;
+                        dgram = payload[idx .. idx + @as(usize, @intCast(lv.value))];
+                        offset = idx + dgram.len;
+                    } else {
+                        dgram = payload[idx..];
+                        offset = payload.len;
+                    }
+                    if (dgram.len == 9) {
+                        const dk = wire.DatagramKind.fromByte(dgram[0]) orelse continue;
+                        const now = compat.monoMs();
+                        if (dk == .path_challenge) {
+                            if ((now - self.last_path_resp_ms) >= 100) {
+                                self.last_path_resp_ms = now;
+                                var resp: [9]u8 = undefined;
+                                resp[0] = @backingInt(wire.DatagramKind.path_response);
+                                @memcpy(resp[1..9], dgram[1..9]);
+                                const saved_addr = self.transport.peer_address;
+                                self.transport.peer_address = src;
+                                self.transport.sendDatagram(&resp) catch {};
+                                self.transport.peer_address = if (migrated) saved_addr else prev_addr;
+                            }
+                        } else if (dk == .path_response) {
+                            if (self.pending_mig_addr) |cand| {
+                                if ((now - self.pending_mig_sent_ms) <= 5000 and
+                                    wire.SrcKey.fromStorage(src).eql(wire.SrcKey.fromStorage(cand)) and
+                                    std.crypto.timing_safe.eql([8]u8, dgram[1..9].*, self.pending_mig_token))
+                                {
+                                    self.transport.peer_address = cand;
+                                    self.pending_mig_addr = null;
+                                    self.migrated_addr_dirty = true;
+                                    migrated = true;
+                                }
+                            }
+                        }
+                    }
+                },
+                .stream => {
+                    const type_byte = payload[offset];
+                    var idx = offset + 1;
+                    const sid_v = decodeQuicVarInt(payload[idx..]) catch break;
+                    idx += sid_v.bytes;
+                    if ((type_byte & 0x04) != 0) {
+                        const ov = decodeQuicVarInt(payload[idx..]) catch break;
+                        idx += ov.bytes;
+                    }
+                    if ((type_byte & 0x02) != 0) {
+                        const lv = decodeQuicVarInt(payload[idx..]) catch break;
+                        idx += lv.bytes;
+                        if (lv.value > payload.len - idx) break;
+                        offset = idx + @as(usize, @intCast(lv.value));
+                    } else {
+                        offset = payload.len;
+                    }
+                },
+            }
+        }
+        return migrated;
     }
 
     pub fn validateDecryptedFrames(self: *PeerSession, payload: []const u8) !void {
@@ -832,20 +1006,25 @@ pub const PeerSession = struct {
     }
 
     pub const MAX_CTRL_FRAME_BYTES: usize = 4 * 1024 * 1024;
+    pub const MAX_INTRO_CTRL_FRAME_BYTES: usize = 64 * 1024;
+    const MAX_CTRL_FRAMES_PER_TICK: usize = 8;
 
     pub fn drainCtrlFrames(self: *PeerSession, out: *std.ArrayList([]u8)) !void {
+        const max_frame: usize = if (self.isIntroSession()) MAX_INTRO_CTRL_FRAME_BYTES else MAX_CTRL_FRAME_BYTES;
         var tmp: [4096]u8 = undefined;
         var iters: usize = 0;
-        while (iters < 64) : (iters += 1) {
+        while (iters < 32) : (iters += 1) {
             const n = self.transport.receiveFromStream(0, &tmp) catch break;
             if (n == 0) break;
-            if (self.ctrl_rx_buf.items.len + n > MAX_CTRL_FRAME_BYTES + 4) {
+            if (self.ctrl_rx_buf.items.len + n > max_frame + 4) {
                 self.ctrl_rx_buf.clearRetainingCapacity();
                 return error.FrameTooLarge;
             }
             try self.ctrl_rx_buf.appendSlice(self.allocator, tmp[0..n]);
         }
-        while (try wire.tryPopFrameFromBuffer(self.allocator, &self.ctrl_rx_buf, MAX_CTRL_FRAME_BYTES)) |frame| {
+        var popped: usize = 0;
+        while (popped < MAX_CTRL_FRAMES_PER_TICK) : (popped += 1) {
+            const frame = (try wire.tryPopFrameFromBuffer(self.allocator, &self.ctrl_rx_buf, max_frame)) orelse break;
             try out.append(self.allocator, frame);
         }
     }

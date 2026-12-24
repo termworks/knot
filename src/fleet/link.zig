@@ -9,6 +9,7 @@ const wire = @import("../mesh/wire.zig");
 const qs = @import("../mesh/quic_session.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const forward = @import("../proxy/forward.zig");
+const privilege = @import("privilege.zig");
 
 const attached = liblink.attached;
 
@@ -75,6 +76,10 @@ pub fn sendStreamFrame(transport: anytype, stream_id: u64, msg_type: StreamMsgTy
     std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
     try transport.sendOnStream(stream_id, &hdr);
     if (payload.len > 0) try transport.sendOnStream(stream_id, payload);
+}
+
+pub fn sendStreamFrameNonblock(sess: *qs.PeerSession, stream_id: u64, msg_type: StreamMsgType, payload: []const u8) !void {
+    try sess.writeStreamFrameNonblock(stream_id, @backingInt(msg_type), payload);
 }
 
 pub fn tryPopStreamFrame(allocator: std.mem.Allocator, rx_buf: *std.ArrayList(u8)) !?StreamFrame {
@@ -741,7 +746,7 @@ pub fn spawnExecSafeExt(
     const pid: posix.pid_t = @intCast(pid_rc);
 
     if (pid == 0) {
-        _ = linux.setpgid(0, 0);
+        _ = linux.setsid();
         var in_r = in_pipe[0];
         var out_w = out_pipe[1];
         var err_w = err_pipe[1];
@@ -767,6 +772,7 @@ pub fn spawnExecSafeExt(
         _ = linux.fcntl(1, posix.F.SETFD, @as(usize, 0));
         _ = linux.fcntl(2, posix.F.SETFD, @as(usize, 0));
         compat.closeFdsFrom(3);
+        privilege.dropRootInChildOrExit();
         compat.dropAllCaps();
         stripKnotSecretEnv();
         applySafeChildEnv(env_pairs);
@@ -800,7 +806,11 @@ pub fn spawnExecSafeExt(
 }
 
 fn createPtySafe(allocator: std.mem.Allocator) !liblink.platform.pty.Pty {
-    const open_rc = linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
+    const open_rc = blk: {
+        const fsuid = try privilege.FsUidGuard.enter();
+        defer fsuid.leave();
+        break :blk linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
+    };
     if (linux.errno(open_rc) != .SUCCESS) return error.PtyOpenFailed;
     const master_fd: posix.fd_t = @intCast(open_rc);
     errdefer compat.closeFd(master_fd);
@@ -893,9 +903,12 @@ pub fn spawnPtySafeExt(
 
     if (pid == 0) {
         _ = linux.setsid();
+        privilege.dropRootInChildOrExit();
+        compat.dropAllCaps();
         const s_rc = linux.open(slave_z_buf[0..pty.slave_path.len :0], .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
         if (linux.errno(s_rc) != .SUCCESS) linux.exit_group(126);
         const slave_fd: posix.fd_t = @intCast(s_rc);
+        _ = linux.fchmod(slave_fd, 0o600);
         _ = linux.ioctl(slave_fd, 0x540E, 0);
         if (slave_fd != 0) _ = linux.dup2(slave_fd, 0);
         if (slave_fd != 1) _ = linux.dup2(slave_fd, 1);
@@ -904,7 +917,6 @@ pub fn spawnPtySafeExt(
         _ = linux.fcntl(1, posix.F.SETFD, @as(usize, 0));
         _ = linux.fcntl(2, posix.F.SETFD, @as(usize, 0));
         compat.closeFdsFrom(3);
-        compat.dropAllCaps();
         stripKnotSecretEnv();
         if (tlen > 0) _ = setenv("TERM", term_buf[0..tlen :0], 1);
         applySafeChildEnv(env_pairs);
@@ -929,8 +941,8 @@ pub fn spawnPtySafeExt(
     return .{ .pid = pid, .pty = pty };
 }
 
-pub fn sendAccessDenied(transport: anytype, stream_id: u64) void {
-    sendStreamFrame(transport, stream_id, .err, "RelayNoShellAccess") catch {};
+pub fn sendAccessDenied(sess: *qs.PeerSession, stream_id: u64) void {
+    sendStreamFrameNonblock(sess, stream_id, .err, "RelayNoShellAccess") catch {};
 }
 
 // 256 KiB circular byte-exact replay ring for lossless roaming PTY resume.
@@ -1251,37 +1263,78 @@ const ShellMode = enum {
     done,
 };
 
-fn openAtomicTempFile(allocator: std.mem.Allocator, dest_path: []const u8, mode: u32) !struct { fd: posix.fd_t, tmp_path: []u8 } {
-    const safe_mode = mode & 0o777;
-    if (compat.lstatPath(dest_path)) |existing| {
-        if (!existing.isReg()) return error.AccessDenied;
-    }
-    if (std.fs.path.dirname(dest_path)) |parent| {
-        try compat.mkdirp(parent);
-    }
-    var rand_bytes: [8]u8 = undefined;
-    compat.randomBytes(&rand_bytes);
-    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{x}", .{
-        dest_path,
-        compat.getPid(),
-        std.mem.readInt(u64, &rand_bytes, .big),
-    });
-    errdefer allocator.free(tmp);
+const PinnedAtomicTemp = struct {
+    dirfd: posix.fd_t,
+    fd: posix.fd_t,
+    base_name: []u8,
+    tmp_name: []u8,
 
-    var tmp_z_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (tmp.len >= tmp_z_buf.len) return error.NameTooLong;
-    @memcpy(tmp_z_buf[0..tmp.len], tmp);
-    tmp_z_buf[tmp.len] = 0;
-    const tmp_z: [*:0]const u8 = tmp_z_buf[0..tmp.len :0];
+    fn open(allocator: std.mem.Allocator, dest_path: []const u8, mode: u32) !PinnedAtomicTemp {
+        const safe_mode = mode & 0o777;
+        if (compat.lstatPath(dest_path)) |existing| {
+            if (!existing.isReg()) return error.AccessDenied;
+        }
+        if (std.fs.path.dirname(dest_path)) |parent| {
+            try compat.mkdirpNoFollow(parent);
+        }
+        var pinned = try compat.pinParentDirNoFollow(allocator, dest_path);
+        errdefer pinned.deinit(allocator);
 
-    const open_rc = linux.open(
-        tmp_z,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
-        safe_mode,
-    );
-    if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-    return .{ .fd = @intCast(open_rc), .tmp_path = tmp };
-}
+        var rand_bytes: [8]u8 = undefined;
+        compat.randomBytes(&rand_bytes);
+        const tmp_name = try std.fmt.allocPrint(allocator, ".knot-cp-{d}-{x}.tmp", .{
+            compat.getPid(),
+            std.mem.readInt(u64, &rand_bytes, .big),
+        });
+        errdefer allocator.free(tmp_name);
+
+        const fd = try compat.openAtNoFollow(
+            pinned.dirfd,
+            tmp_name,
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true },
+            safe_mode,
+        );
+        const dirfd = pinned.dirfd;
+        const base_name = pinned.base;
+        allocator.free(pinned.canon_dir);
+        return .{ .dirfd = dirfd, .fd = fd, .base_name = base_name, .tmp_name = tmp_name };
+    }
+
+    fn commit(self: *PinnedAtomicTemp, allocator: std.mem.Allocator) !void {
+        if (self.fd >= 0) {
+            _ = linux.fsync(self.fd);
+            compat.closeFd(self.fd);
+            self.fd = -1;
+        }
+        try compat.renameAt(self.dirfd, self.tmp_name, self.dirfd, self.base_name);
+        compat.closeFd(self.dirfd);
+        self.dirfd = -1;
+        allocator.free(self.base_name);
+        self.base_name = &.{};
+        allocator.free(self.tmp_name);
+        self.tmp_name = &.{};
+    }
+
+    fn deinitAbort(self: *PinnedAtomicTemp, allocator: std.mem.Allocator) void {
+        if (self.fd >= 0) {
+            compat.closeFd(self.fd);
+            self.fd = -1;
+        }
+        if (self.dirfd >= 0) {
+            if (self.tmp_name.len > 0) compat.unlinkAt(self.dirfd, self.tmp_name);
+            compat.closeFd(self.dirfd);
+            self.dirfd = -1;
+        }
+        if (self.base_name.len > 0) {
+            allocator.free(self.base_name);
+            self.base_name = &.{};
+        }
+        if (self.tmp_name.len > 0) {
+            allocator.free(self.tmp_name);
+            self.tmp_name = &.{};
+        }
+    }
+};
 
 pub const ActiveShellStream = struct {
     const MAX_SHELL_RX_BUF: usize = 512 * 1024;
@@ -1314,9 +1367,15 @@ pub const ActiveShellStream = struct {
 
     cp_path: ?[]u8 = null,
     cp_tmp_path: ?[]u8 = null,
+    cp_dirfd: posix.fd_t = -1,
+    cp_tmp_name: ?[]u8 = null,
+    cp_base_name: ?[]u8 = null,
     cp_fd: posix.fd_t = -1,
     cp_mode: u32 = 0o644,
     cp_bytes: u64 = 0,
+    child_exited: bool = false,
+    child_exit_code: u8 = 0,
+    child_exited_ms: i64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActiveShellStream {
         return initWithPool(allocator, session, stream_id, null);
@@ -1369,6 +1428,18 @@ pub const ActiveShellStream = struct {
             compat.closeFd(self.cp_fd);
             self.cp_fd = -1;
         }
+        if (self.cp_dirfd >= 0) {
+            if (self.cp_tmp_name) |tn| {
+                if (privilege.FsUidGuard.enter()) |g| {
+                    defer g.leave();
+                    compat.unlinkAt(self.cp_dirfd, tn);
+                } else |_| {}
+            }
+            compat.closeFd(self.cp_dirfd);
+            self.cp_dirfd = -1;
+        }
+        if (self.cp_tmp_name) |tn| self.allocator.free(tn);
+        if (self.cp_base_name) |bn| self.allocator.free(bn);
         if (self.cp_tmp_path) |tp| {
             compat.deleteFile(tp);
             self.allocator.free(tp);
@@ -1467,7 +1538,7 @@ pub const ActiveShellStream = struct {
             var frame = frame_val;
             defer frame.deinit(self.allocator);
             self.handleFrame(mgr, frame) catch |err| {
-                sendStreamFrame(&self.session.transport, self.stream_id, .err, @errorName(err)) catch {};
+                sendStreamFrameNonblock(self.session, self.stream_id, .err, @errorName(err)) catch {};
                 self.session.transport.closeStream(self.stream_id) catch {};
                 self.mode = .done;
                 return false;
@@ -1514,7 +1585,7 @@ pub const ActiveShellStream = struct {
         try msg.appendSlice(self.allocator, ",\"home\":");
         try wire.jsonEscapeAppend(self.allocator, &msg, compat.getHome());
         try msg.append(self.allocator, '}');
-        try sendStreamFrame(&self.session.transport, self.stream_id, .session_info, msg.items);
+        try sendStreamFrameNonblock(self.session, self.stream_id, .session_info, msg.items);
     }
 
     fn handleFrame(self: *ActiveShellStream, mgr: *peer_mgr.PeerManager, frame: StreamFrame) !void {
@@ -1557,7 +1628,7 @@ pub const ActiveShellStream = struct {
                             };
                             if (ps.attached_stream) |old_s| {
                                 if (old_s != self) {
-                                    sendStreamFrame(&old_s.session.transport, old_s.stream_id, .err, "SessionTakenOver") catch {};
+                                    sendStreamFrameNonblock(old_s.session, old_s.stream_id, .err, "SessionTakenOver") catch {};
                                     old_s.pty_session = null;
                                     old_s.mode = .done;
                                     old_s.session.transport.closeStream(old_s.stream_id) catch {};
@@ -1580,13 +1651,38 @@ pub const ActiveShellStream = struct {
                 .req_cp_put => {
                     if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
                     const req = try attached.decodeCpPutReq(frame.payload);
+                    const fsuid = try privilege.FsUidGuard.enter();
+                    defer fsuid.leave();
                     const canon = resolveSafeCpPathForConfig(self.allocator, req.path, mgr.config.loaded_files.items) catch return error.AccessDenied;
-                    errdefer self.allocator.free(canon);
+                    defer self.allocator.free(canon);
+                    if (std.fs.path.dirname(canon)) |parent| {
+                        try compat.mkdirpNoFollow(parent);
+                    }
+                    var pinned = compat.pinParentDirNoFollow(self.allocator, canon) catch return error.AccessDenied;
+                    errdefer pinned.deinit(self.allocator);
+                    const verified_dest = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, pinned.canon_dir, "/"), pinned.base });
+                    defer self.allocator.free(verified_dest);
+                    if (isForbiddenCpPathForConfig(self.allocator, verified_dest, mgr.config.loaded_files.items)) return error.AccessDenied;
+
                     const safe_mode = (if (req.mode == 0) @as(u32, 0o644) else req.mode) & 0o777;
-                    const opened = try openAtomicTempFile(self.allocator, canon, safe_mode);
-                    self.cp_path = canon;
-                    self.cp_tmp_path = opened.tmp_path;
-                    self.cp_fd = opened.fd;
+                    var rand_bytes: [8]u8 = undefined;
+                    compat.randomBytes(&rand_bytes);
+                    const tmp_name = try std.fmt.allocPrint(self.allocator, ".knot-cp-{d}-{x}.tmp", .{
+                        compat.getPid(),
+                        std.mem.readInt(u64, &rand_bytes, .big),
+                    });
+                    errdefer self.allocator.free(tmp_name);
+                    const fd = try compat.openAtNoFollow(
+                        pinned.dirfd,
+                        tmp_name,
+                        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true },
+                        safe_mode,
+                    );
+                    self.cp_dirfd = pinned.dirfd;
+                    self.cp_base_name = pinned.base;
+                    self.allocator.free(pinned.canon_dir);
+                    self.cp_tmp_name = tmp_name;
+                    self.cp_fd = fd;
                     self.cp_mode = safe_mode;
                     self.cp_bytes = 0;
                     self.auth_cap = "cp";
@@ -1594,20 +1690,22 @@ pub const ActiveShellStream = struct {
                 },
                 .req_cp_get => {
                     if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
+                    const fsuid = try privilege.FsUidGuard.enter();
+                    defer fsuid.leave();
                     const canon = resolveSafeCpPathForConfig(self.allocator, frame.payload, mgr.config.loaded_files.items) catch return error.AccessDenied;
                     defer self.allocator.free(canon);
-                    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-                    if (canon.len == 0 or canon.len >= pbuf.len) return error.NameTooLong;
-                    @memcpy(pbuf[0..canon.len], canon);
-                    pbuf[canon.len] = 0;
-                    const rc = linux.open(pbuf[0..canon.len :0], .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
-                    switch (linux.errno(rc)) {
-                        .SUCCESS => {},
-                        .NOENT => return error.FileNotFound,
-                        .LOOP, .ACCES, .PERM => return error.AccessDenied,
-                        else => return error.OpenFailed,
-                    }
-                    const fd: posix.fd_t = @intCast(rc);
+                    var pinned = compat.pinParentDirNoFollow(self.allocator, canon) catch return error.AccessDenied;
+                    defer pinned.deinit(self.allocator);
+                    const verified_src = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, pinned.canon_dir, "/"), pinned.base });
+                    defer self.allocator.free(verified_src);
+                    if (isForbiddenCpPathForConfig(self.allocator, verified_src, mgr.config.loaded_files.items)) return error.AccessDenied;
+
+                    const fd = try compat.openAtNoFollow(
+                        pinned.dirfd,
+                        pinned.base,
+                        .{ .ACCMODE = .RDONLY, .NONBLOCK = true },
+                        0,
+                    );
                     errdefer compat.closeFd(fd);
                     const st = compat.fstatFd(fd) orelse return error.OpenFailed;
                     if (!st.isReg()) return error.NotRegularFile;
@@ -1619,6 +1717,8 @@ pub const ActiveShellStream = struct {
                 },
                 .cp_stat_req => {
                     if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
+                    const fsuid = try privilege.FsUidGuard.enter();
+                    defer fsuid.leave();
                     var buf: [192]u8 = undefined;
                     const msg: []const u8 = if (isForbiddenCpPathForConfig(self.allocator, frame.payload, mgr.config.loaded_files.items))
                         "{\"exists\":false,\"size\":0,\"mtime\":0}"
@@ -1635,8 +1735,8 @@ pub const ActiveShellStream = struct {
                         }
                         break :blk "{\"exists\":false,\"size\":0,\"mtime\":0}";
                     };
-                    try sendStreamFrame(&self.session.transport, self.stream_id, .cp_stat_resp, msg);
-                    try self.session.transport.closeStream(self.stream_id);
+                    sendStreamFrameNonblock(self.session, self.stream_id, .cp_stat_resp, msg) catch {};
+                    self.session.transport.closeStream(self.stream_id) catch {};
                     self.mode = .done;
                 },
                 else => return error.UnexpectedFrame,
@@ -1722,7 +1822,7 @@ pub const ActiveShellStream = struct {
                         @memcpy(pong[1..9], frame.payload[1..9]);
                         const cur_seq = if (self.pty_session) |ps| ps.ring.head_seq else self.sent_seq;
                         std.mem.writeInt(u64, pong[9..17], cur_seq, .big);
-                        sendStreamFrame(&self.session.transport, self.stream_id, .keepalive, &pong) catch {};
+                        sendStreamFrameNonblock(self.session, self.stream_id, .keepalive, &pong) catch {};
                     }
                 },
                 else => {},
@@ -1735,21 +1835,28 @@ pub const ActiveShellStream = struct {
                     self.cp_bytes += frame.payload.len;
                 },
                 .eof => {
-                    const dest = self.cp_path orelse return error.InvalidPath;
-                    const tmp_p = self.cp_tmp_path orelse return error.InvalidPath;
-                    if (isForbiddenCpPathForConfig(self.allocator, dest, mgr.config.loaded_files.items)) return error.AccessDenied;
+                    if (self.cp_dirfd < 0) return error.InvalidPath;
+                    const fsuid = try privilege.FsUidGuard.enter();
+                    defer fsuid.leave();
+                    const tmp_name = self.cp_tmp_name orelse return error.InvalidPath;
+                    const base_name = self.cp_base_name orelse return error.InvalidPath;
+                    const live_dir = compat.fdPathAlloc(self.allocator, self.cp_dirfd) catch return error.AccessDenied;
+                    defer self.allocator.free(live_dir);
+                    const live_dest = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, live_dir, "/"), base_name });
+                    defer self.allocator.free(live_dest);
+                    if (isForbiddenCpPathForConfig(self.allocator, live_dest, mgr.config.loaded_files.items)) return error.AccessDenied;
                     if (self.cp_fd >= 0) {
                         if (linux.errno(linux.fchmod(self.cp_fd, self.cp_mode & 0o777)) != .SUCCESS) return error.ChmodFailed;
                         _ = linux.fsync(self.cp_fd);
                         compat.closeFd(self.cp_fd);
                         self.cp_fd = -1;
                     }
-                    try std.Io.Dir.cwd().rename(tmp_p, std.Io.Dir.cwd(), dest, compat.io());
-                    self.allocator.free(tmp_p);
-                    self.cp_tmp_path = null;
+                    try compat.renameAt(self.cp_dirfd, tmp_name, self.cp_dirfd, base_name);
+                    self.allocator.free(tmp_name);
+                    self.cp_tmp_name = null;
                     const exit_b = [_]u8{0};
-                    try sendStreamFrame(&self.session.transport, self.stream_id, .exit, &exit_b);
-                    try self.session.transport.closeStream(self.stream_id);
+                    sendStreamFrameNonblock(self.session, self.stream_id, .exit, &exit_b) catch {};
+                    self.session.transport.closeStream(self.stream_id) catch {};
                     self.mode = .done;
                 },
                 else => {},
@@ -1854,7 +1961,7 @@ pub const ActiveShellStream = struct {
                     break;
                 }
                 self.last_active_ms = compat.monoMs();
-                sendStreamFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+                sendStreamFrameNonblock(self.session, self.stream_id, .data, buf[0..rc]) catch break;
             }
         }
         if (self.stderr_fd >= 0) {
@@ -1872,40 +1979,37 @@ pub const ActiveShellStream = struct {
                     break;
                 }
                 self.last_active_ms = compat.monoMs();
-                sendStreamFrame(&self.session.transport, self.stream_id, .stderr, buf[0..rc]) catch {};
+                sendStreamFrameNonblock(self.session, self.stream_id, .stderr, buf[0..rc]) catch break;
             }
         }
-        var status: i32 = 0;
-        const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
-        if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
-            self.child_pid = -1;
-            if (self.stdout_fd >= 0) {
-                var fin: usize = 0;
-                while (fin < 64) : (fin += 1) {
-                    const rc = linux.read(self.stdout_fd, &buf, buf.len);
-                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    sendStreamFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
-                }
-                compat.closeFd(self.stdout_fd);
-                self.stdout_fd = -1;
+        if (!self.child_exited and self.child_pid > 0) {
+            var status: i32 = 0;
+            const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
+            if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
+                self.child_pid = -1;
+                const ustatus: u32 = @bitCast(status);
+                self.child_exit_code = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
+                self.child_exited = true;
+                self.child_exited_ms = compat.monoMs();
             }
-            if (self.stderr_fd >= 0) {
-                var fin: usize = 0;
-                while (fin < 64) : (fin += 1) {
-                    const rc = linux.read(self.stderr_fd, &buf, buf.len);
-                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    sendStreamFrame(&self.session.transport, self.stream_id, .stderr, buf[0..rc]) catch {};
+        }
+        if (self.child_exited) {
+            const drain_expired = (compat.monoMs() - self.child_exited_ms) > 10_000;
+            if ((self.stdout_fd < 0 and self.stderr_fd < 0) or drain_expired) {
+                const sent_fin = blk: {
+                    self.session.writeStreamEofAndExitNonblock(
+                        self.stream_id,
+                        @backingInt(StreamMsgType.eof),
+                        @backingInt(StreamMsgType.exit),
+                        self.child_exit_code,
+                    ) catch break :blk false;
+                    break :blk true;
+                };
+                if (sent_fin or drain_expired) {
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.mode = .done;
                 }
-                compat.closeFd(self.stderr_fd);
-                self.stderr_fd = -1;
             }
-            const ustatus: u32 = @bitCast(status);
-            const code: u8 = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
-            const exit_b = [_]u8{code};
-            sendStreamFrame(&self.session.transport, self.stream_id, .eof, "") catch {};
-            sendStreamFrame(&self.session.transport, self.stream_id, .exit, &exit_b) catch {};
-            self.session.transport.closeStream(self.stream_id) catch {};
-            self.mode = .done;
         }
     }
 
@@ -1921,23 +2025,33 @@ pub const ActiveShellStream = struct {
                 const chunk = ps.ring.copyRange(self.sent_seq, buf[0..cap]);
                 if (chunk.copied == 0) break;
                 self.last_active_ms = compat.monoMs();
-                sendStreamFrame(&self.session.transport, self.stream_id, .data, buf[0..chunk.copied]) catch break;
+                sendStreamFrameNonblock(self.session, self.stream_id, .data, buf[0..chunk.copied]) catch break;
                 self.sent_seq = chunk.next_seq;
             }
             if (ps.exited and self.sent_seq >= ps.ring.head_seq) {
-                const exit_b = [_]u8{ps.exit_code};
-                sendStreamFrame(&self.session.transport, self.stream_id, .eof, "") catch {};
-                sendStreamFrame(&self.session.transport, self.stream_id, .exit, &exit_b) catch {};
-                self.session.transport.closeStream(self.stream_id) catch {};
-                self.resumable = false;
-                if (ps.attached_stream == self) ps.attached_stream = null;
-                if (self.pty_pool) |pool| pool.removeAndDestroy(ps) else ps.deinit();
-                self.pty_session = null;
-                self.mode = .done;
+                const drain_expired = (compat.monoMs() - self.last_active_ms) > 10_000;
+                const sent_fin = blk: {
+                    self.session.writeStreamEofAndExitNonblock(
+                        self.stream_id,
+                        @backingInt(StreamMsgType.eof),
+                        @backingInt(StreamMsgType.exit),
+                        ps.exit_code,
+                    ) catch break :blk false;
+                    break :blk true;
+                };
+                if (sent_fin or drain_expired) {
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.resumable = false;
+                    if (ps.attached_stream == self) ps.attached_stream = null;
+                    if (self.pty_pool) |pool| pool.removeAndDestroy(ps) else ps.deinit();
+                    self.pty_session = null;
+                    self.mode = .done;
+                }
             }
             return;
         }
 
+        var pty_eof = false;
         if (self.pty) |*p| {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
@@ -1947,36 +2061,62 @@ pub const ActiveShellStream = struct {
                 const rc = linux.read(p.master_fd, &buf, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
-                if (e != .SUCCESS or rc == 0) break;
+                if (e != .SUCCESS or rc == 0) {
+                    pty_eof = true;
+                    break;
+                }
                 self.last_active_ms = compat.monoMs();
-                sendStreamFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+                sendStreamFrameNonblock(self.session, self.stream_id, .data, buf[0..rc]) catch break;
+            }
+        } else {
+            pty_eof = true;
+        }
+        if (!self.child_exited and self.child_pid > 0) {
+            var status: i32 = 0;
+            const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
+            if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
+                self.child_pid = -1;
+                const ustatus: u32 = @bitCast(status);
+                self.child_exit_code = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
+                self.child_exited = true;
+                self.child_exited_ms = compat.monoMs();
             }
         }
-        var status: i32 = 0;
-        const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
-        if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
-            self.child_pid = -1;
-            if (self.pty) |*p| {
-                var fin: usize = 0;
-                while (fin < 64) : (fin += 1) {
-                    const rc = linux.read(p.master_fd, &buf, buf.len);
-                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    sendStreamFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {};
+        if (self.child_exited) {
+            const drain_expired = (compat.monoMs() - self.child_exited_ms) > 10_000;
+            if (pty_eof or drain_expired) {
+                const sent_fin = blk: {
+                    self.session.writeStreamEofAndExitNonblock(
+                        self.stream_id,
+                        @backingInt(StreamMsgType.eof),
+                        @backingInt(StreamMsgType.exit),
+                        self.child_exit_code,
+                    ) catch break :blk false;
+                    break :blk true;
+                };
+                if (sent_fin or drain_expired) {
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.mode = .done;
                 }
             }
-            const ustatus: u32 = @bitCast(status);
-            const code: u8 = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
-            const exit_b = [_]u8{code};
-            sendStreamFrame(&self.session.transport, self.stream_id, .eof, "") catch {};
-            sendStreamFrame(&self.session.transport, self.stream_id, .exit, &exit_b) catch {};
-            self.session.transport.closeStream(self.stream_id) catch {};
-            self.mode = .done;
         }
     }
 
     fn pumpCpGet(self: *ActiveShellStream) void {
         if (self.cp_fd < 0) {
-            self.mode = .done;
+            const sent_fin = blk: {
+                self.session.writeStreamEofAndExitNonblock(
+                    self.stream_id,
+                    @backingInt(StreamMsgType.eof),
+                    @backingInt(StreamMsgType.exit),
+                    0,
+                ) catch break :blk false;
+                break :blk true;
+            };
+            if (sent_fin or (compat.monoMs() - self.last_active_ms) > 10_000) {
+                self.session.transport.closeStream(self.stream_id) catch {};
+                self.mode = .done;
+            }
             return;
         }
         var buf: [32768]u8 = undefined;
@@ -1989,7 +2129,7 @@ pub const ActiveShellStream = struct {
             const e = linux.errno(rc);
             if (e == .INTR) continue;
             if (e != .SUCCESS) {
-                sendStreamFrame(&self.session.transport, self.stream_id, .err, "ReadFailed") catch {};
+                sendStreamFrameNonblock(self.session, self.stream_id, .err, "ReadFailed") catch {};
                 self.session.transport.closeStream(self.stream_id) catch {};
                 compat.closeFd(self.cp_fd);
                 self.cp_fd = -1;
@@ -1999,24 +2139,32 @@ pub const ActiveShellStream = struct {
             if (rc == 0) {
                 compat.closeFd(self.cp_fd);
                 self.cp_fd = -1;
-                sendStreamFrame(&self.session.transport, self.stream_id, .eof, "") catch {};
-                const exit_b = [_]u8{0};
-                sendStreamFrame(&self.session.transport, self.stream_id, .exit, &exit_b) catch {};
-                self.session.transport.closeStream(self.stream_id) catch {};
-                self.mode = .done;
+                const sent_fin = blk: {
+                    self.session.writeStreamEofAndExitNonblock(
+                        self.stream_id,
+                        @backingInt(StreamMsgType.eof),
+                        @backingInt(StreamMsgType.exit),
+                        0,
+                    ) catch break :blk false;
+                    break :blk true;
+                };
+                if (sent_fin) {
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.mode = .done;
+                }
                 return;
             }
             if (self.cp_bytes + rc > MAX_CP_BYTES) {
                 compat.closeFd(self.cp_fd);
                 self.cp_fd = -1;
-                sendStreamFrame(&self.session.transport, self.stream_id, .err, "FileTooLarge") catch {};
+                sendStreamFrameNonblock(self.session, self.stream_id, .err, "FileTooLarge") catch {};
                 self.session.transport.closeStream(self.stream_id) catch {};
                 self.mode = .done;
                 return;
             }
             self.cp_bytes += rc;
             self.last_active_ms = compat.monoMs();
-            sendStreamFrame(&self.session.transport, self.stream_id, .data, buf[0..rc]) catch {
+            sendStreamFrameNonblock(self.session, self.stream_id, .data, buf[0..rc]) catch {
                 self.mode = .done;
                 return;
             };
@@ -2163,11 +2311,20 @@ pub fn isForbiddenCpPath(allocator: std.mem.Allocator, raw_path: []const u8) boo
     return isForbiddenCpPathForConfig(allocator, raw_path, &.{});
 }
 
-fn isSensitiveSystemOrCredPath(allocator: std.mem.Allocator, path: []const u8) bool {
+pub fn isSensitiveSystemOrCredPath(allocator: std.mem.Allocator, path: []const u8) bool {
+    if (compat.getUid() == 0) {
+        const root_sys_dirs = [_][]const u8{
+            "/etc", "/usr", "/lib", "/lib64", "/bin", "/sbin", "/boot", "/root", "/run",
+        };
+        for (root_sys_dirs) |rsd| {
+            if (pathMatchesDirOrReal(allocator, path, rsd)) return true;
+        }
+    }
     const sys_paths = [_][]const u8{
         "/etc/shadow",
         "/etc/gshadow",
         "/etc/passwd",
+        "/etc/group",
         "/etc/sudoers",
         "/etc/sudoers.d",
         "/etc/pam.d",
@@ -2175,6 +2332,7 @@ fn isSensitiveSystemOrCredPath(allocator: std.mem.Allocator, path: []const u8) b
         "/etc/profile",
         "/etc/profile.d",
         "/etc/bash.bashrc",
+        "/etc/zsh",
         "/etc/environment",
         "/etc/cron.d",
         "/etc/cron.hourly",
@@ -2182,9 +2340,26 @@ fn isSensitiveSystemOrCredPath(allocator: std.mem.Allocator, path: []const u8) b
         "/etc/cron.weekly",
         "/etc/cron.monthly",
         "/etc/crontab",
+        "/etc/anacrontab",
         "/var/spool/cron",
         "/etc/ld.so.preload",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+        "/etc/udev",
+        "/etc/logrotate.d",
+        "/etc/modprobe.d",
+        "/etc/polkit-1",
+        "/etc/NetworkManager/dispatcher.d",
+        "/etc/init.d",
+        "/etc/rc.local",
         "/etc/ssh",
+        "/usr/lib/systemd",
+        "/lib/systemd",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/sbin",
+        "/usr/sbin",
+        "/boot",
         "/root/.ssh",
         "/root/.gnupg",
         "/root/.bashrc",
@@ -2202,19 +2377,36 @@ fn isSensitiveSystemOrCredPath(allocator: std.mem.Allocator, path: []const u8) b
         "/.docker",
         "/.netrc",
         "/.npmrc",
+        "/.pypirc",
         "/.git-credentials",
         "/.gitconfig",
         "/.bashrc",
         "/.bash_profile",
+        "/.bash_login",
         "/.profile",
         "/.zshrc",
         "/.zshenv",
         "/.zprofile",
+        "/.zlogin",
+        "/.xprofile",
+        "/.xinitrc",
+        "/.pam_environment",
+        "/.tmux.conf",
+        "/bin",
         "/.local/bin",
+        "/.local/share/systemd",
+        "/.local/share/dbus-1",
+        "/.local/share/keyrings",
+        "/.cargo/credentials",
+        "/.cargo/credentials.toml",
         "/.config/systemd",
         "/.config/autostart",
+        "/.config/environment.d",
+        "/.config/git",
         "/.config/fish",
         "/.config/gh",
+        "/.config/oslo",
+        "/.config/nvim",
     };
     const home = std.mem.trimEnd(u8, compat.getHome(), "/");
     if (home.len > 0 and !std.mem.eql(u8, home, "/nonexistent")) {
@@ -2222,6 +2414,15 @@ fn isSensitiveSystemOrCredPath(allocator: std.mem.Allocator, path: []const u8) b
             const d = std.fmt.allocPrint(allocator, "{s}{s}", .{ home, sub }) catch return true;
             defer allocator.free(d);
             if (pathMatchesDirOrReal(allocator, path, d)) return true;
+        }
+        if (compat.realpathAlloc(allocator, home)) |rhome| {
+            defer allocator.free(rhome);
+            const clean_rhome = std.mem.trimEnd(u8, rhome, "/");
+            for (user_subs) |sub| {
+                const d = std.fmt.allocPrint(allocator, "{s}{s}", .{ clean_rhome, sub }) catch return true;
+                defer allocator.free(d);
+                if (pathMatchesDir(path, d)) return true;
+            }
         }
     }
     if (compat.getUid() == 0 and std.mem.startsWith(u8, path, "/home/")) {
@@ -2444,6 +2645,10 @@ pub fn clientExecStreamOverFd(
 
     var stdin_eof = false;
     var last_sig_ms: i64 = 0;
+    const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
+    const stderr_tty = (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
+    var out_osc_filter = Osc44xxxFilter{};
+    var err_osc_filter = Osc44xxxFilter{};
 
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
@@ -2506,8 +2711,20 @@ pub fn clientExecStreamOverFd(
                 var frame = fv;
                 defer frame.deinit(allocator);
                 switch (frame.msg_type) {
-                    .data => compat.writeStdout(frame.payload),
-                    .stderr => compat.writeStderr(frame.payload),
+                    .data => {
+                        if (stdout_tty) {
+                            out_osc_filter.writeFiltered(allocator, frame.payload);
+                        } else {
+                            compat.writeStdout(frame.payload);
+                        }
+                    },
+                    .stderr => {
+                        if (stderr_tty) {
+                            err_osc_filter.writeFilteredStderr(allocator, frame.payload);
+                        } else {
+                            compat.writeStderr(frame.payload);
+                        }
+                    },
                     .err => {
                         const safe = compat.sanitizeTerminalSlice(allocator, frame.payload, 256) catch "";
                         defer if (safe.len > 0) allocator.free(safe);
@@ -2592,6 +2809,9 @@ pub fn clientPtyCommandExt(
     var in_tmp: [16384]u8 = undefined;
     var stdin_eof = false;
     var emitted_knot_osc = false;
+    var osc_filter = Osc44xxxFilter{};
+    const auth_peer_did = try allocator.dupe(u8, sess.peer_did);
+    defer allocator.free(auth_peer_did);
     const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
     const allow_knot_osc = interactive_stdio and stdout_tty and !noOsc44xxx() and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
     defer if (emitted_knot_osc) {
@@ -2645,15 +2865,15 @@ pub fn clientPtyCommandExt(
             switch (frame.msg_type) {
                 .data => {
                     if (interactive_stdio) {
-                        compat.writeStdout(frame.payload);
+                        osc_filter.writeFiltered(allocator, frame.payload);
                     } else {
                         if (out_buf.items.len + frame.payload.len > MAX_CLIENT_CAPTURE_BYTES) return error.FrameTooLarge;
                         try out_buf.appendSlice(allocator, frame.payload);
                     }
                 },
                 .session_info => {
-                    if (allow_knot_osc) {
-                        if (emitKnotSessionFromJson(allocator, frame.payload, ext.peer_label)) emitted_knot_osc = true;
+                    if (allow_knot_osc and !emitted_knot_osc) {
+                        if (emitKnotSessionFromJson(allocator, frame.payload, ext.peer_label, auth_peer_did)) emitted_knot_osc = true;
                     }
                 },
                 .err => return error.RemotePtyFailed,
@@ -2685,6 +2905,7 @@ pub const PtyClientOptions = struct {
     resume_latest: bool = false,
     grace_sec: u32 = 0,
     peer_label: []const u8 = "",
+    peer_did: []const u8 = "",
     reconnect_ctx: ?*anyopaque = null,
     reconnect_fn: ?ReconnectStreamFn = null,
 };
@@ -2762,6 +2983,7 @@ pub fn clientPtyOverFdExt(
     var has_session_id = false;
     var rx_seq: u64 = 0;
     var emitted_knot_osc = false;
+    var osc_filter = Osc44xxxFilter{};
     const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
     const allow_knot_osc = stdout_tty and !noOsc44xxx() and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
     defer if (emitted_knot_osc) {
@@ -2960,7 +3182,7 @@ pub fn clientPtyOverFdExt(
                     .data => {
                         reconnect_backoff_ms = 250;
                         disconnected_since_ms = 0;
-                        compat.writeStdout(frame.payload);
+                        osc_filter.writeFiltered(allocator, frame.payload);
                         rx_seq += frame.payload.len;
                     },
                     .session_info => {
@@ -2978,16 +3200,14 @@ pub fn clientPtyOverFdExt(
                                 if (parsed.value.object.get("seq")) |sv| {
                                     if (sv == .integer and sv.integer >= 0) rx_seq = @intCast(sv.integer);
                                 }
-                                if (allow_knot_osc) {
-                                    const did_s = if (parsed.value.object.get("did")) |v| (if (v == .string) v.string else "") else "";
-                                    const home_s = if (parsed.value.object.get("home")) |v| (if (v == .string) v.string else "") else "";
-                                    if (did_s.len > 0) {
-                                        if (formatKnotSessionOsc(allocator, true, opts.peer_label, did_s, home_s)) |osc_seq| {
-                                            defer allocator.free(osc_seq);
-                                            compat.writeStdout(osc_seq);
-                                            emitted_knot_osc = true;
-                                        } else |_| {}
-                                    }
+                                if (allow_knot_osc and !emitted_knot_osc and opts.peer_did.len > 0) {
+                                    const home_raw = if (parsed.value.object.get("home")) |v| (if (v == .string) v.string else "") else "";
+                                    const safe_home = sanitizeRemoteHome(home_raw);
+                                    if (formatKnotSessionOsc(allocator, true, opts.peer_label, opts.peer_did, safe_home)) |osc_seq| {
+                                        defer allocator.free(osc_seq);
+                                        compat.writeStdout(osc_seq);
+                                        emitted_knot_osc = true;
+                                    } else |_| {}
                                 }
                             }
                         } else |_| {}
@@ -3105,14 +3325,268 @@ pub fn formatKnotSessionOsc(
     return out.toOwnedSlice(allocator);
 }
 
-fn emitKnotSessionFromJson(allocator: std.mem.Allocator, payload: []const u8, peer_label: []const u8) bool {
+pub fn isForbiddenLocalCpPath(allocator: std.mem.Allocator, raw_path: []const u8) bool {
+    if (raw_path.len == 0 or std.mem.indexOfScalar(u8, raw_path, 0) != null) return true;
+    const trimmed = std.mem.trimEnd(u8, raw_path, "/");
+    if (trimmed.len == 0) return true;
+    if (trimmed[0] == '/' or trimmed[0] == '~') return isForbiddenCpPath(allocator, trimmed);
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rc = linux.getcwd(&cwd_buf, cwd_buf.len);
+    if (linux.errno(rc) != .SUCCESS or rc <= 1) return true;
+    const cwd = std.mem.sliceTo(&cwd_buf, 0);
+    const full = std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), trimmed }) catch return true;
+    defer allocator.free(full);
+    return isForbiddenCpPath(allocator, full);
+}
+
+// Streaming filter stripping remote-emitted OSC 44xxx and oversized OSC number sequences from PTY/TTY output.
+pub const Osc44xxxFilter = struct {
+    const State = enum { normal, saw_esc, saw_c2, in_osc_prefix, drop_osc, drop_osc_esc };
+
+    state: State = .normal,
+    utf8_cont: u8 = 0,
+    utf8_min: u8 = 0x80,
+    utf8_max: u8 = 0xBF,
+    zero_count: usize = 0,
+    sig_digits: [9]u8 = undefined,
+    sig_len: usize = 0,
+    started_with: enum { esc, c1, utf8_c1 } = .esc,
+    dropped_len: usize = 0,
+
+    fn flushPrefix(self: *Osc44xxxFilter, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        switch (self.started_with) {
+            .esc => try out.appendSlice(allocator, "\x1b]"),
+            .c1 => try out.append(allocator, 0x9d),
+            .utf8_c1 => try out.appendSlice(allocator, "\xc2\x9d"),
+        }
+        const emit_zeros = @min(self.zero_count, 4096);
+        var zi: usize = 0;
+        while (zi < emit_zeros) : (zi += 1) try out.append(allocator, '0');
+        try out.appendSlice(allocator, self.sig_digits[0..self.sig_len]);
+        self.zero_count = 0;
+        self.sig_len = 0;
+    }
+
+    pub fn filterSlice(self: *Osc44xxxFilter, allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, data.len);
+        for (data) |b| {
+            if (self.state == .normal) {
+                if (self.utf8_cont > 0) {
+                    if (b >= self.utf8_min and b <= self.utf8_max) {
+                        self.utf8_cont -= 1;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0xBF;
+                        try out.append(allocator, b);
+                        continue;
+                    }
+                    self.utf8_cont = 0;
+                    self.utf8_min = 0x80;
+                    self.utf8_max = 0xBF;
+                }
+                if (b == 0x1b) {
+                    self.state = .saw_esc;
+                } else if (b == 0xC2) {
+                    self.state = .saw_c2;
+                } else if (b == 0x9d) {
+                    self.state = .in_osc_prefix;
+                    self.zero_count = 0;
+                    self.sig_len = 0;
+                    self.started_with = .c1;
+                } else {
+                    if (b >= 0xC3 and b <= 0xDF) {
+                        self.utf8_cont = 1;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0xBF;
+                    } else if (b == 0xE0) {
+                        self.utf8_cont = 2;
+                        self.utf8_min = 0xA0;
+                        self.utf8_max = 0xBF;
+                    } else if ((b >= 0xE1 and b <= 0xEC) or b == 0xEE or b == 0xEF) {
+                        self.utf8_cont = 2;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0xBF;
+                    } else if (b == 0xED) {
+                        self.utf8_cont = 2;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0x9F;
+                    } else if (b == 0xF0) {
+                        self.utf8_cont = 3;
+                        self.utf8_min = 0x90;
+                        self.utf8_max = 0xBF;
+                    } else if (b >= 0xF1 and b <= 0xF3) {
+                        self.utf8_cont = 3;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0xBF;
+                    } else if (b == 0xF4) {
+                        self.utf8_cont = 3;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0x8F;
+                    }
+                    try out.append(allocator, b);
+                }
+                continue;
+            }
+            switch (self.state) {
+                .normal => unreachable,
+                .saw_c2 => {
+                    if (b == 0x9d) {
+                        self.state = .in_osc_prefix;
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.started_with = .utf8_c1;
+                    } else if (b == 0x1b) {
+                        self.state = .saw_esc;
+                    } else if (b == 0xC2) {
+                        self.state = .saw_c2;
+                    } else {
+                        try out.append(allocator, 0xC2);
+                        try out.append(allocator, b);
+                        self.state = .normal;
+                    }
+                },
+                .saw_esc => {
+                    // VT parsers execute/ignore non-canceling C0 controls and DEL inside ESC dispatch without leaving ESC state.
+                    if ((b < 0x20 and b != 0x18 and b != 0x1a and b != 0x1b) or b == 0x7f) {
+                        continue;
+                    }
+                    if (b == ']') {
+                        self.state = .in_osc_prefix;
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.started_with = .esc;
+                    } else if (b == 0x1b) {
+                        // Drop superseded ESC; stay in .saw_esc to prevent splice.
+                    } else if (b == 0x9d) {
+                        self.state = .in_osc_prefix;
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.started_with = .c1;
+                    } else if (b == 0xC2) {
+                        self.state = .saw_c2;
+                    } else {
+                        try out.append(allocator, 0x1b);
+                        try out.append(allocator, b);
+                        self.state = .normal;
+                    }
+                },
+                .in_osc_prefix => {
+                    if (b == 0x1b) {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.state = .saw_esc;
+                        continue;
+                    }
+                    if (b == 0x9d) {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.started_with = .c1;
+                        continue;
+                    }
+                    if (b == 0xC2) {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.state = .saw_c2;
+                        continue;
+                    }
+                    // Terminals ignore non-terminating C0 controls and DEL inside OSC strings; drop without leaving prefix state.
+                    if ((b < 0x20 and b != 0x07 and b != 0x18 and b != 0x1a and b != 0x1b) or b == 0x7f) {
+                        continue;
+                    }
+                    if (b == '0' and self.sig_len == 0) {
+                        self.zero_count +|= 1;
+                        continue;
+                    }
+                    if (b >= '0' and b <= '9') {
+                        if (self.sig_len == 1 and self.sig_digits[0] == '4' and b == '4') {
+                            self.state = .drop_osc;
+                            self.dropped_len = 0;
+                            self.zero_count = 0;
+                            self.sig_len = 0;
+                            continue;
+                        }
+                        if (self.sig_len >= self.sig_digits.len) {
+                            self.state = .drop_osc;
+                            self.dropped_len = 0;
+                            self.zero_count = 0;
+                            self.sig_len = 0;
+                            continue;
+                        }
+                        self.sig_digits[self.sig_len] = b;
+                        self.sig_len += 1;
+                        continue;
+                    }
+                    if (b == ';' or b == 0x07) {
+                        try self.flushPrefix(allocator, &out);
+                        try out.append(allocator, b);
+                        self.state = .normal;
+                        continue;
+                    }
+                    if (b == 0x18 or b == 0x1a) {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        try out.append(allocator, b);
+                        self.state = .normal;
+                        continue;
+                    }
+                    self.zero_count = 0;
+                    self.sig_len = 0;
+                    self.state = .drop_osc;
+                    self.dropped_len = 0;
+                },
+                .drop_osc => {
+                    self.dropped_len += 1;
+                    if (b == 0x07 or b == 0x9c or self.dropped_len > 16384) {
+                        self.state = .normal;
+                    } else if (b == 0x1b) {
+                        self.state = .drop_osc_esc;
+                    }
+                },
+                .drop_osc_esc => {
+                    if (b == '\\' or b == 0x07) {
+                        self.state = .normal;
+                    } else if (b == 0x1b) {
+                        self.state = .drop_osc_esc;
+                    } else {
+                        self.state = .drop_osc;
+                    }
+                },
+            }
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn writeFiltered(self: *Osc44xxxFilter, allocator: std.mem.Allocator, data: []const u8) void {
+        const clean = self.filterSlice(allocator, data) catch return;
+        defer allocator.free(clean);
+        if (clean.len > 0) compat.writeStdout(clean);
+    }
+
+    pub fn writeFilteredStderr(self: *Osc44xxxFilter, allocator: std.mem.Allocator, data: []const u8) void {
+        const clean = self.filterSlice(allocator, data) catch return;
+        defer allocator.free(clean);
+        if (clean.len > 0) compat.writeStderr(clean);
+    }
+};
+
+fn sanitizeRemoteHome(raw: []const u8) []const u8 {
+    if (raw.len == 0 or raw.len > 512 or raw[0] != '/') return "";
+    if (std.mem.indexOf(u8, raw, "..") != null) return "";
+    for (raw) |c| {
+        if (c < 0x20 or c >= 0x7f) return "";
+    }
+    return raw;
+}
+
+fn emitKnotSessionFromJson(allocator: std.mem.Allocator, payload: []const u8, peer_label: []const u8, auth_did: []const u8) bool {
+    if (auth_did.len == 0) return false;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
-    const did_s = if (parsed.value.object.get("did")) |v| (if (v == .string) v.string else "") else "";
-    const home_s = if (parsed.value.object.get("home")) |v| (if (v == .string) v.string else "") else "";
-    if (did_s.len == 0) return false;
-    const seq = formatKnotSessionOsc(allocator, true, peer_label, did_s, home_s) catch return false;
+    const home_raw = if (parsed.value.object.get("home")) |v| (if (v == .string) v.string else "") else "";
+    const safe_home = sanitizeRemoteHome(home_raw);
+    const seq = formatKnotSessionOsc(allocator, true, peer_label, auth_did, safe_home) catch return false;
     defer allocator.free(seq);
     compat.writeStdout(seq);
     return true;
@@ -3263,15 +3737,8 @@ pub fn clientCpPull(
     try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.shell)});
     try sendStreamFrame(&sess.transport, sid, .req_cp_get, remote_path);
 
-    var tmp_fd: posix.fd_t = -1;
-    var tmp_path: ?[]u8 = null;
-    defer {
-        if (tmp_fd >= 0) compat.closeFd(tmp_fd);
-        if (tmp_path) |tp| {
-            compat.deleteFile(tp);
-            allocator.free(tp);
-        }
-    }
+    var staged: ?PinnedAtomicTemp = null;
+    defer if (staged) |*s| s.deinitAbort(allocator);
 
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
@@ -3294,27 +3761,15 @@ pub fn clientCpPull(
             switch (frame.msg_type) {
                 .data => {
                     if (total_bytes + frame.payload.len > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
-                    if (tmp_fd < 0) {
-                        const opened = try openAtomicTempFile(allocator, local_path, 0o644);
-                        tmp_fd = opened.fd;
-                        tmp_path = opened.tmp_path;
-                    }
-                    try compat.writeAllFd(tmp_fd, frame.payload);
+                    if (staged == null) staged = try PinnedAtomicTemp.open(allocator, local_path, 0o644);
+                    try compat.writeAllFd(staged.?.fd, frame.payload);
                     total_bytes += frame.payload.len;
                 },
                 .err => return error.RemoteCpFailed,
                 .exit => {
-                    if (tmp_fd < 0) {
-                        const opened = try openAtomicTempFile(allocator, local_path, 0o644);
-                        tmp_fd = opened.fd;
-                        tmp_path = opened.tmp_path;
-                    }
-                    _ = linux.fsync(tmp_fd);
-                    compat.closeFd(tmp_fd);
-                    tmp_fd = -1;
-                    try std.Io.Dir.cwd().rename(tmp_path.?, std.Io.Dir.cwd(), local_path, compat.io());
-                    allocator.free(tmp_path.?);
-                    tmp_path = null;
+                    if (staged == null) staged = try PinnedAtomicTemp.open(allocator, local_path, 0o644);
+                    try staged.?.commit(allocator);
+                    staged = null;
                     return total_bytes;
                 },
                 else => {},
@@ -3378,7 +3833,25 @@ pub const CpTransferOpts = struct {
     json_progress: bool = false,
     file_label: []const u8 = "",
     total_hint: u64 = 0,
+    timeout_ms: u32 = 30_000,
+    max_bytes: u64 = ActiveShellStream.MAX_CP_BYTES,
 };
+
+fn readCpChunkWithTimeout(fd: posix.socket_t, buf: []u8, timeout_ms: u32) !usize {
+    const idle_ms: i64 = @max(@as(i64, timeout_ms), 1_000);
+    const deadline = compat.monoMs() + idle_ms;
+    while (true) {
+        const rem = deadline - compat.monoMs();
+        if (rem <= 0) return error.Timeout;
+        const wait_ms: i32 = @intCast(@min(rem, 100));
+        if (!wire.pollFdReadable(fd, wait_ms)) continue;
+        const rc = linux.read(fd, buf.ptr, buf.len);
+        const e = linux.errno(rc);
+        if (e == .INTR or e == .AGAIN) continue;
+        if (e != .SUCCESS or rc == 0) return error.ConnectionClosed;
+        return rc;
+    }
+}
 
 pub fn clientCpPushOverFd(
     allocator: std.mem.Allocator,
@@ -3471,10 +3944,7 @@ pub fn clientCpPushOverFdExt(
     defer rx_buf.deinit(allocator);
     var tmp: [4096]u8 = undefined;
     while (true) {
-        const rc = linux.read(stream_fd, &tmp, tmp.len);
-        const e = linux.errno(rc);
-        if (e == .INTR) continue;
-        if (e != .SUCCESS or rc == 0) return error.ConnectionClosed;
+        const rc = try readCpChunkWithTimeout(stream_fd, &tmp, opts.timeout_ms);
         if (rx_buf.items.len + rc > MAX_CLIENT_RX_BUF) return error.FrameTooLarge;
         try rx_buf.appendSlice(allocator, tmp[0..rc]);
         while (try tryPopStreamFrame(allocator, &rx_buf)) |fv| {
@@ -3515,15 +3985,8 @@ pub fn clientCpPullOverFdExt(
     const is_stdout = std.mem.eql(u8, local_path, "-");
     try writeStreamFrameFd(stream_fd, .req_cp_get, remote_path);
 
-    var tmp_fd: posix.fd_t = -1;
-    var tmp_path: ?[]u8 = null;
-    defer {
-        if (tmp_fd >= 0) compat.closeFd(tmp_fd);
-        if (tmp_path) |tp| {
-            compat.deleteFile(tp);
-            allocator.free(tp);
-        }
-    }
+    var staged: ?PinnedAtomicTemp = null;
+    defer if (staged) |*s| s.deinitAbort(allocator);
 
     const show_prog = !opts.json_progress and !is_stdout and (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
     const start_ms = compat.nowMs();
@@ -3532,12 +3995,10 @@ pub fn clientCpPullOverFdExt(
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
     var total_bytes: u64 = 0;
+    const max_cp = @min(opts.max_bytes, ActiveShellStream.MAX_CP_BYTES);
     var tmp: [65536]u8 = undefined;
     while (true) {
-        const rc = linux.read(stream_fd, &tmp, tmp.len);
-        const e = linux.errno(rc);
-        if (e == .INTR) continue;
-        if (e != .SUCCESS or rc == 0) return error.ConnectionClosed;
+        const rc = try readCpChunkWithTimeout(stream_fd, &tmp, opts.timeout_ms);
         if (rx_buf.items.len + rc > MAX_CLIENT_RX_BUF) return error.FrameTooLarge;
         try rx_buf.appendSlice(allocator, tmp[0..rc]);
         while (try tryPopStreamFrame(allocator, &rx_buf)) |fv| {
@@ -3545,16 +4006,12 @@ pub fn clientCpPullOverFdExt(
             defer frame.deinit(allocator);
             switch (frame.msg_type) {
                 .data => {
-                    if (total_bytes + frame.payload.len > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
+                    if (total_bytes + frame.payload.len > max_cp) return error.FileTooLarge;
                     if (is_stdout) {
                         compat.writeStdout(frame.payload);
                     } else {
-                        if (tmp_fd < 0) {
-                            const opened = try openAtomicTempFile(allocator, local_path, 0o644);
-                            tmp_fd = opened.fd;
-                            tmp_path = opened.tmp_path;
-                        }
-                        try compat.writeAllFd(tmp_fd, frame.payload);
+                        if (staged == null) staged = try PinnedAtomicTemp.open(allocator, local_path, 0o644);
+                        try compat.writeAllFd(staged.?.fd, frame.payload);
                     }
                     total_bytes += frame.payload.len;
                     const now = compat.nowMs();
@@ -3578,17 +4035,9 @@ pub fn clientCpPullOverFdExt(
                     if (show_prog) compat.writeStderr("\r\x1b[2K");
                     if (opts.json_progress) emitJsonProgress(allocator, total_bytes, opts.total_hint, opts.file_label);
                     if (!is_stdout) {
-                        if (tmp_fd < 0) {
-                            const opened = try openAtomicTempFile(allocator, local_path, 0o644);
-                            tmp_fd = opened.fd;
-                            tmp_path = opened.tmp_path;
-                        }
-                        _ = linux.fsync(tmp_fd);
-                        compat.closeFd(tmp_fd);
-                        tmp_fd = -1;
-                        try std.Io.Dir.cwd().rename(tmp_path.?, std.Io.Dir.cwd(), local_path, compat.io());
-                        allocator.free(tmp_path.?);
-                        tmp_path = null;
+                        if (staged == null) staged = try PinnedAtomicTemp.open(allocator, local_path, 0o644);
+                        try staged.?.commit(allocator);
+                        staged = null;
                     }
                     return total_bytes;
                 },
@@ -3620,14 +4069,12 @@ pub fn clientCpRelayOverFd(
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
     var total_bytes: u64 = 0;
+    const max_cp = @min(opts.max_bytes, ActiveShellStream.MAX_CP_BYTES);
     var tmp: [65536]u8 = undefined;
     var src_done = false;
 
     while (!src_done) {
-        const rc = linux.read(src_fd, &tmp, tmp.len);
-        const e = linux.errno(rc);
-        if (e == .INTR) continue;
-        if (e != .SUCCESS or rc == 0) return error.ConnectionClosed;
+        const rc = try readCpChunkWithTimeout(src_fd, &tmp, opts.timeout_ms);
         if (rx_buf.items.len + rc > MAX_CLIENT_RX_BUF) return error.FrameTooLarge;
         try rx_buf.appendSlice(allocator, tmp[0..rc]);
         while (try tryPopStreamFrame(allocator, &rx_buf)) |fv| {
@@ -3635,7 +4082,7 @@ pub fn clientCpRelayOverFd(
             defer frame.deinit(allocator);
             switch (frame.msg_type) {
                 .data => {
-                    if (total_bytes + frame.payload.len > ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
+                    if (total_bytes + frame.payload.len > max_cp) return error.FileTooLarge;
                     if (frame.payload.len > 0) {
                         try writeStreamFrameFd(dst_fd, .data, frame.payload);
                         total_bytes += frame.payload.len;
@@ -3674,10 +4121,7 @@ pub fn clientCpRelayOverFd(
     defer dst_rx.deinit(allocator);
     var dtmp: [4096]u8 = undefined;
     while (true) {
-        const rc = linux.read(dst_fd, &dtmp, dtmp.len);
-        const e = linux.errno(rc);
-        if (e == .INTR) continue;
-        if (e != .SUCCESS or rc == 0) return error.ConnectionClosed;
+        const rc = try readCpChunkWithTimeout(dst_fd, &dtmp, opts.timeout_ms);
         if (dst_rx.items.len + rc > MAX_CLIENT_RX_BUF) return error.FrameTooLarge;
         try dst_rx.appendSlice(allocator, dtmp[0..rc]);
         while (try tryPopStreamFrame(allocator, &dst_rx)) |fv| {
@@ -3945,9 +4389,69 @@ test "hardening: cp blocks FIFOs without deadlocking and protects credentials/sh
     try std.testing.expect(isForbiddenCpPathForConfig(allocator, "~/.bashrc", &.{}));
     try std.testing.expect(isForbiddenCpPathForConfig(allocator, "~/.aws/credentials", &.{}));
     try std.testing.expect(isForbiddenCpPathForConfig(allocator, "~/.gitconfig", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "~/.config/git/config", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "~/.config/environment.d/10-evil.conf", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "/etc/udev/rules.d/99-evil.rules", &.{}));
+    try std.testing.expect(isForbiddenCpPathForConfig(allocator, "/etc/ld.so.conf.d/evil.conf", &.{}));
     const custom_cfg = try allocator.dupe(u8, "/tmp/knot-custom-init.lua");
     defer allocator.free(custom_cfg);
     const extras = [_][]u8{custom_cfg};
     try std.testing.expect(isForbiddenCpPathForConfig(allocator, "/tmp/knot-custom-init.lua", &extras));
     try std.testing.expect(!isForbiddenCpPathForConfig(allocator, "/tmp/knot-normal-transfer.txt", &extras));
+
+    // Client-side local cp helper allows normal relative files while still blocking protected paths.
+    try std.testing.expect(!isForbiddenLocalCpPath(allocator, "./knot-relative-ok.txt"));
+    try std.testing.expect(isForbiddenLocalCpPath(allocator, "/etc/shadow"));
+    try std.testing.expect(isForbiddenLocalCpPath(allocator, "~/.ssh/authorized_keys"));
+}
+
+test "hardening: Osc44xxxFilter strips obfuscated OSC 44xxx while preserving ANSI and UTF-8" {
+    const allocator = std.testing.allocator;
+    var f = Osc44xxxFilter{};
+
+    // Standard, leading-zero (>=32), C0/DEL prefix obfuscation, embedded-ESC reset, UTF-8 C1, and illegal UTF-8 lead bytes are stripped.
+    const attack =
+        "A" ++
+        "\x1b]44401;event;spoof\x07" ++
+        "B" ++
+        "\x1b]0000000000000000000000000000000044401;event;zero\x1b\\" ++
+        "C" ++
+        "\x1b]4\x1b]44401;event;nested\x07" ++
+        "D" ++
+        "\xc2\x9d44401;event;c1utf8\x07" ++
+        "E" ++
+        "\x1b]\x0044401;event;nul\x07" ++
+        "F" ++
+        "\x1b]4\x7f4401;event;del\x07" ++
+        "G" ++
+        "\xc0\x9d44401;event;badutf8\x07" ++
+        "H" ++
+        "\x1b\x00]44401;event;c0inEsc\x07" ++
+        "I" ++
+        "\x1b\x7f]44401;event;delInEsc\x07" ++
+        "J" ++
+        "\x1b]4295011697;event;u32wrap\x07" ++
+        "K" ++
+        "\x1b]\x1b]44\x0744401;event;splice1\x07" ++
+        "L" ++
+        "\x1b]4\x1b]44\x07401;event;splice2\x07" ++
+        "M" ++
+        "\x1b]4\xc2\x804401;event;badprefix\x07" ++
+        "N" ++
+        "\x1b]4X4401;event;dropbad\x07" ++
+        "O" ++
+        "\x1b\x1b]44\x07]44401;event;escsplice1\x07" ++
+        "P" ++
+        "\x1b\x9d44\x07]44401;event;escsplice2\x07" ++
+        "Q" ++
+        "\x1b\xc2\x9d44\x07]44401;event;escsplice3\x07" ++
+        "R" ++
+        "\x1b]52;c;ok\x07" ++
+        "\x1b[32mgreen\x1b[0m" ++
+        " \xe2\x80\x9d44";
+    const out = try f.filterSlice(allocator, attack);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("ABCDEFG\xc0HIJK44401;event;splice1\x07L401;event;splice2\x07M\xc2\x804401;event;badprefix\x07NO]44401;event;escsplice1\x07P]44401;event;escsplice2\x07Q]44401;event;escsplice3\x07R\x1b]52;c;ok\x07\x1b[32mgreen\x1b[0m \xe2\x80\x9d44", out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b]44") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b]4") == null);
 }

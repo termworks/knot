@@ -1,8 +1,11 @@
 const std = @import("std");
+const posix = std.posix;
+const linux = std.os.linux;
 const zlua = @import("zlua");
 const Lua = zlua.Lua;
 const compat = @import("../compat.zig");
 const paths_mod = @import("../paths.zig");
+const wire = @import("../../mesh/wire.zig");
 const cfg = @import("config.zig");
 
 pub const KnotPrelude: [:0]const u8 =
@@ -109,8 +112,49 @@ const LUA_SANDBOX_INIT: [:0]const u8 =
     \\    return _raw_load(chunk, chunkname, "t")
     \\  end
     \\end
+    \\local _raw_pcall = pcall
+    \\local _raw_xpcall = xpcall
+    \\local _raw_error = error
+    \\local _raw_type = type
+    \\local _raw_rawget = rawget
+    \\local _raw_find = string.find
+    \\local _raw_pack = table.pack
+    \\local _raw_unpack = table.unpack
+    \\if string then string.dump = nil end
+    \\if setmetatable then
+    \\  local _raw_setmetatable = setmetatable
+    \\  setmetatable = function(t, mt)
+    \\    if _raw_type(mt) == "table" then
+    \\      if _raw_rawget(mt, "__gc") ~= nil or _raw_rawget(mt, "__close") ~= nil then
+    \\        _raw_error("metatable __gc/__close not permitted", 2)
+    \\      end
+    \\    end
+    \\    return _raw_setmetatable(t, mt)
+    \\  end
+    \\end
+    \\local function _is_fatal_limit(err)
+    \\  return _raw_type(err) == "string" and (
+    \\    _raw_find(err, "hook instruction limit exceeded", 1, true) ~= nil or
+    \\    _raw_find(err, "lua execution limit exceeded", 1, true) ~= nil
+    \\  )
+    \\end
+    \\pcall = function(fn, ...)
+    \\  local res = _raw_pack(_raw_pcall(fn, ...))
+    \\  if not res[1] and _is_fatal_limit(res[2]) then _raw_error(res[2], 0) end
+    \\  return _raw_unpack(res, 1, res.n)
+    \\end
+    \\xpcall = function(fn, msgh, ...)
+    \\  local res = _raw_pack(_raw_xpcall(fn, function(e)
+    \\    if _is_fatal_limit(e) then return e end
+    \\    if _raw_type(msgh) == "function" then return msgh(e) end
+    \\    return e
+    \\  end, ...))
+    \\  if not res[1] and _is_fatal_limit(res[2]) then _raw_error(res[2], 0) end
+    \\  return _raw_unpack(res, 1, res.n)
+    \\end
     \\if package then
     \\  package.loadlib = nil
+    \\  package.searchpath = nil
     \\  package.path = ""
     \\  package.cpath = ""
     \\  if package.loaded then
@@ -126,25 +170,199 @@ const LUA_SANDBOX_INIT: [:0]const u8 =
     \\    package.preload.os = nil
     \\  end
     \\  if package.searchers then
+    \\    package.searchers[2] = nil
     \\    package.searchers[3] = nil
     \\    package.searchers[4] = nil
     \\  end
     \\end
 ;
 
+const LuaCapAllocator = struct {
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    parent: std.mem.Allocator,
+    used: usize = 0,
+
+    fn allocator(self: *LuaCapAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = std.mem.Allocator.VTable{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LuaCapAllocator = @ptrCast(@alignCast(ctx));
+        if (len > MAX_BYTES or self.used > MAX_BYTES - len) return null;
+        const ptr = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.used += len;
+        return ptr;
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *LuaCapAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len) {
+            const delta = new_len - memory.len;
+            if (delta > MAX_BYTES or self.used > MAX_BYTES - delta) return false;
+            if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.used += delta;
+            return true;
+        }
+        if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.used -|= (memory.len - new_len);
+        return true;
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *LuaCapAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len) {
+            const delta = new_len - memory.len;
+            if (delta > MAX_BYTES or self.used > MAX_BYTES - delta) return null;
+            const ptr = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.used += delta;
+            return ptr;
+        }
+        const ptr = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.used -|= (memory.len - new_len);
+        return ptr;
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *LuaCapAllocator = @ptrCast(@alignCast(ctx));
+        self.parent.rawFree(memory, alignment, ret_addr);
+        self.used -|= memory.len;
+    }
+};
+
+const VerifiedLuaSearchCtx = struct {
+    allocator: std.mem.Allocator,
+    lua_dir: []u8,
+};
+
+fn isSafeLuaModuleName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    if (name[0] == '.' or name[name.len - 1] == '.') return false;
+    var prev_dot = false;
+    for (name) |ch| {
+        if (ch == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+            continue;
+        }
+        prev_dot = false;
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-')) return false;
+    }
+    return true;
+}
+
+fn verifiedLuaSearcher(lua: *Lua) i32 {
+    const mod_name = lua.toString(1) catch {
+        _ = lua.pushString("\n\tinvalid module name");
+        return 1;
+    };
+    if (!isSafeLuaModuleName(mod_name)) {
+        _ = lua.pushString("\n\tinvalid module name");
+        return 1;
+    }
+    const ctx = lua.toUserdata(VerifiedLuaSearchCtx, zlua.Lua.upvalueIndex(1)) catch {
+        _ = lua.pushString("\n\tno lua search dir configured");
+        return 1;
+    };
+
+    var rel_buf: [160]u8 = undefined;
+    for (mod_name, 0..) |ch, i| rel_buf[i] = if (ch == '.') '/' else ch;
+    const rel = rel_buf[0..mod_name.len];
+
+    const suffixes = [2][]const u8{ ".lua", "/init.lua" };
+    var cand_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var chunk_buf: [std.fs.max_path_bytes]u8 = undefined;
+    for (suffixes) |suf| {
+        const cand = std.fmt.bufPrint(&cand_buf, "{s}/{s}{s}", .{ ctx.lua_dir, rel, suf }) catch continue;
+        // Verify every intermediate directory inside lua_dir without following symlinks and open relative to pinned dirfd.
+        var pinned = compat.pinParentDirNoFollow(ctx.allocator, cand) catch continue;
+        defer pinned.deinit(ctx.allocator);
+        const under_root = std.mem.eql(u8, pinned.canon_dir, ctx.lua_dir) or
+            (pinned.canon_dir.len > ctx.lua_dir.len and
+                std.mem.startsWith(u8, pinned.canon_dir, ctx.lua_dir) and
+                pinned.canon_dir[ctx.lua_dir.len] == '/');
+        const dir_ok = if (compat.fstatFd(pinned.dirfd)) |dst| blk: {
+            const my_uid = compat.getUid();
+            break :blk dst.isDir() and (dst.uid == my_uid or dst.uid == 0) and (dst.perm() & 0o022) == 0;
+        } else false;
+        if (!under_root or !dir_ok) continue;
+
+        const raw = readVerifiedLuaFileAt(ctx.allocator, pinned.dirfd, pinned.base) catch continue;
+        const chunk_name = std.fmt.bufPrint(chunk_buf[0 .. chunk_buf.len - 1], "@{s}", .{cand}) catch {
+            ctx.allocator.free(raw);
+            continue;
+        };
+        chunk_buf[chunk_name.len] = 0;
+        // Load strictly in text mode ("t") and free host buffer BEFORE any Lua longjmp.
+        const rc = zlua.c.luaL_loadbufferx(@ptrCast(lua), raw.ptr, raw.len, chunk_buf[0..chunk_name.len :0].ptr, "t");
+        ctx.allocator.free(raw);
+        if (rc != 0) lua.raiseError();
+        _ = lua.pushString(cand);
+        return 2;
+    }
+    _ = lua.pushString("\n\tmodule not found in verified lua dir");
+    return 1;
+}
+
+fn installVerifiedLuaSearcher(allocator: std.mem.Allocator, lua: *Lua, lua_dir: []const u8) !*VerifiedLuaSearchCtx {
+    try verifyLuaDirPerms(lua_dir);
+    for (lua_dir) |ch| {
+        if (ch == ';' or ch == '?' or ch == 0 or ch == '\n' or ch == '\r') return error.InvalidLuaPath;
+    }
+    const real_dir = compat.realpathAlloc(allocator, lua_dir) orelse return error.InvalidLuaPath;
+    errdefer allocator.free(real_dir);
+    try verifyLuaDirPerms(real_dir);
+
+    const ctx = try allocator.create(VerifiedLuaSearchCtx);
+    ctx.* = .{ .allocator = allocator, .lua_dir = real_dir };
+    errdefer {
+        allocator.free(ctx.lua_dir);
+        allocator.destroy(ctx);
+    }
+
+    const base = lua.getTop();
+    defer lua.setTop(base);
+    _ = lua.getGlobal("package");
+    if (lua.typeOf(-1) != .table) return ctx;
+    _ = lua.getField(-1, "searchers");
+    if (lua.typeOf(-1) != .table) return ctx;
+    lua.pushLightUserdata(ctx);
+    lua.pushClosure(zlua.wrap(verifiedLuaSearcher), 1);
+    lua.setIndexRaw(-2, 2);
+    return ctx;
+}
+
 pub const LuaRuntime = struct {
     allocator: std.mem.Allocator,
+    cap_alloc: *LuaCapAllocator,
+    search_ctx: ?*VerifiedLuaSearchCtx = null,
     lua: *Lua,
     config: cfg.Config,
 
     pub fn init(allocator: std.mem.Allocator, paths: *const paths_mod.Paths, explicit_config: ?[]const u8) !LuaRuntime {
-        var lua = try Lua.init(allocator);
+        const cap_alloc = try allocator.create(LuaCapAllocator);
+        cap_alloc.* = .{ .parent = allocator };
+        errdefer allocator.destroy(cap_alloc);
+
+        var lua = try Lua.init(cap_alloc.allocator());
         errdefer lua.deinit();
         lua.openLibs();
 
         try lua.doString(KnotPrelude);
-        // Disable debug library (including package.loaded["debug"]) and native C loaders.
+        // Disable debug library, io/dofile/loadfile, C/bytecode loaders, and pcall-trapped timeouts.
         try lua.doString(LUA_SANDBOX_INIT);
+
+        var search_ctx: ?*VerifiedLuaSearchCtx = null;
+        errdefer if (search_ctx) |sc| {
+            allocator.free(sc.lua_dir);
+            allocator.destroy(sc);
+        };
 
         var loaded_files: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -159,7 +377,7 @@ pub const LuaRuntime = struct {
             const lua_dir = try paths.luaDir();
             defer allocator.free(lua_dir);
             if (compat.dirExists(lua_dir)) {
-                try prependPackagePath(allocator, lua, lua_dir);
+                search_ctx = try installVerifiedLuaSearcher(allocator, lua, lua_dir);
             }
             if (compat.fileExists("/etc/knot/init.lua")) {
                 try execLuaFile(allocator, lua, "/etc/knot/init.lua");
@@ -183,25 +401,30 @@ pub const LuaRuntime = struct {
 
         return .{
             .allocator = allocator,
+            .cap_alloc = cap_alloc,
+            .search_ctx = search_ctx,
             .lua = lua,
             .config = config,
         };
     }
 
     pub fn initFromSource(allocator: std.mem.Allocator, source: []const u8) !LuaRuntime {
-        var lua = try Lua.init(allocator);
+        const cap_alloc = try allocator.create(LuaCapAllocator);
+        cap_alloc.* = .{ .parent = allocator };
+        errdefer allocator.destroy(cap_alloc);
+
+        var lua = try Lua.init(cap_alloc.allocator());
         errdefer lua.deinit();
         lua.openLibs();
         try lua.doString(KnotPrelude);
         try lua.doString(LUA_SANDBOX_INIT);
 
-        const z = try allocator.dupeSentinel(u8, source, 0);
-        defer allocator.free(z);
-        try lua.doString(z);
+        try execLuaChunkText(allocator, lua, source, "=@inline");
 
         const config = try extractConfig(allocator, lua);
         return .{
             .allocator = allocator,
+            .cap_alloc = cap_alloc,
             .lua = lua,
             .config = config,
         };
@@ -209,7 +432,19 @@ pub const LuaRuntime = struct {
 
     pub fn deinit(self: *LuaRuntime) void {
         self.config.deinit();
+        const closeLimit = struct {
+            fn inner(l: *Lua, _: zlua.Event, _: *zlua.DebugInfo) void {
+                l.setHook(zlua.wrap(inner), .{ .count = true }, 1);
+                l.raiseErrorStr("lua execution limit exceeded", .{});
+            }
+        }.inner;
+        self.lua.setHook(zlua.wrap(closeLimit), .{ .count = true }, 100_000);
         self.lua.deinit();
+        if (self.search_ctx) |sc| {
+            self.allocator.free(sc.lua_dir);
+            self.allocator.destroy(sc);
+        }
+        self.allocator.destroy(self.cap_alloc);
     }
 
     pub fn fireHook(self: *LuaRuntime, bucket_name: [:0]const u8, fields: []const struct { [:0]const u8, []const u8 }) void {
@@ -217,15 +452,17 @@ pub const LuaRuntime = struct {
         const base = lua.getTop();
         defer lua.setTop(base);
 
-        _ = lua.getGlobal("knot");
+        rawGetGlobal(lua, "knot");
         if (lua.typeOf(-1) != .table) return;
-        _ = lua.getField(-1, "on");
+        rawGetField(lua, -1, "on");
         if (lua.typeOf(-1) != .table) return;
-        _ = lua.getField(-1, bucket_name);
+        rawGetField(lua, -1, bucket_name);
         if (lua.typeOf(-1) != .table) return;
 
         const hookLimit = struct {
             fn inner(l: *Lua, _: zlua.Event, _: *zlua.DebugInfo) void {
+                // Re-arm at interval 1 so nested error handlers cannot continue burning CPU.
+                l.setHook(zlua.wrap(inner), .{ .count = true }, 1);
                 l.raiseErrorStr("hook instruction limit exceeded", .{});
             }
         }.inner;
@@ -257,6 +494,18 @@ pub const LuaRuntime = struct {
         }
     }
 };
+
+fn readVerifiedLuaFileAt(allocator: std.mem.Allocator, dirfd: posix.fd_t, base_name: []const u8) ![]u8 {
+    const fd = compat.openAtNoFollow(dirfd, base_name, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0) catch return error.UnsafeConfigPermissions;
+    defer compat.closeFd(fd);
+    const my_uid = compat.getUid();
+    const st = compat.fstatFd(fd) orelse return error.UnsafeConfigPermissions;
+    if (!st.isReg() or (st.uid != my_uid and st.uid != 0) or (st.perm() & 0o022) != 0) {
+        return error.UnsafeConfigPermissions;
+    }
+    if (st.size > 2 * 1024 * 1024) return error.FileTooLarge;
+    return compat.readAllFd(allocator, fd, 2 * 1024 * 1024);
+}
 
 fn readVerifiedLuaFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const lst = compat.lstatPath(path) orelse return error.FileNotFound;
@@ -299,36 +548,56 @@ fn verifyLuaDirPerms(dir_path: []const u8) !void {
     }
 }
 
-fn execLuaFile(allocator: std.mem.Allocator, lua: *Lua, path: []const u8) !void {
-    const raw = try readVerifiedLuaFile(allocator, path);
-    defer allocator.free(raw);
-    const z = try allocator.dupeSentinel(u8, raw, 0);
-    defer allocator.free(z);
-    lua.doString(z) catch {
+fn execLuaChunkText(allocator: std.mem.Allocator, lua: *Lua, raw: []const u8, chunk_name: [:0]const u8) !void {
+    const execLimit = struct {
+        fn inner(l: *Lua, _: zlua.Event, _: *zlua.DebugInfo) void {
+            l.setHook(zlua.wrap(inner), .{ .count = true }, 1);
+            l.raiseErrorStr("lua execution limit exceeded", .{});
+        }
+    }.inner;
+    const rc = zlua.c.luaL_loadbufferx(@ptrCast(lua), raw.ptr, raw.len, chunk_name.ptr, "t");
+    if (rc != 0) {
+        const msg = lua.toString(-1) catch "unknown lua syntax error";
+        compat.printStderr(allocator, "knot config ({s}): {s}\n", .{ chunk_name, msg });
+        lua.pop(1);
+        return error.LuaConfigError;
+    }
+    lua.setHook(zlua.wrap(execLimit), .{ .count = true }, 2_000_000);
+    defer lua.setHook(zlua.wrap(execLimit), .{}, 0);
+    lua.protectedCall(.{ .args = 0, .results = 0 }) catch {
         const msg = lua.toString(-1) catch "unknown lua error";
-        compat.printStderr(allocator, "knot config ({s}): {s}\n", .{ path, msg });
+        compat.printStderr(allocator, "knot config ({s}): {s}\n", .{ chunk_name, msg });
         lua.pop(1);
         return error.LuaConfigError;
     };
 }
 
-fn prependPackagePath(allocator: std.mem.Allocator, lua: *Lua, lua_dir: []const u8) !void {
-    try verifyLuaDirPerms(lua_dir);
-    for (lua_dir) |ch| {
-        if (ch == ';' or ch == '?' or ch == 0 or ch == '\n' or ch == '\r') return error.InvalidLuaPath;
-    }
-    const base = lua.getTop();
-    defer lua.setTop(base);
-    _ = lua.getGlobal("package");
-    if (lua.typeOf(-1) != .table) return;
-    const next_path = try std.fmt.allocPrint(allocator, "{s}/?.lua;{s}/?/init.lua", .{ lua_dir, lua_dir });
-    defer allocator.free(next_path);
-    _ = lua.pushString(next_path);
-    lua.setField(-2, "path");
+fn execLuaFile(allocator: std.mem.Allocator, lua: *Lua, path: []const u8) !void {
+    const raw = try readVerifiedLuaFile(allocator, path);
+    defer allocator.free(raw);
+    const chunk_name = try std.fmt.allocPrintSentinel(allocator, "@{s}", .{path}, 0);
+    defer allocator.free(chunk_name);
+    try execLuaChunkText(allocator, lua, raw, chunk_name);
 }
 
 fn loadPluginDir(allocator: std.mem.Allocator, lua: *Lua, plugin_dir: []const u8, loaded: *std.ArrayList([]u8)) !void {
     try verifyLuaDirPerms(plugin_dir);
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    if (plugin_dir.len == 0 or plugin_dir.len >= pbuf.len or std.mem.indexOfScalar(u8, plugin_dir, 0) != null) {
+        return error.InvalidLuaPath;
+    }
+    @memcpy(pbuf[0..plugin_dir.len], plugin_dir);
+    pbuf[plugin_dir.len] = 0;
+    const drc = linux.open(pbuf[0..plugin_dir.len :0], .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(drc) != .SUCCESS) return error.UnsafeConfigPermissions;
+    const dirfd: posix.fd_t = @intCast(drc);
+    defer compat.closeFd(dirfd);
+    const dst = compat.fstatFd(dirfd) orelse return error.UnsafeConfigPermissions;
+    const my_uid = compat.getUid();
+    if (!dst.isDir() or (dst.uid != my_uid and dst.uid != 0) or (dst.perm() & 0o022) != 0) {
+        return error.UnsafeConfigPermissions;
+    }
+
     var dir = std.Io.Dir.cwd().openDir(compat.io(), plugin_dir, .{ .iterate = true }) catch return;
     defer dir.close(compat.io());
 
@@ -341,6 +610,7 @@ fn loadPluginDir(allocator: std.mem.Allocator, lua: *Lua, plugin_dir: []const u8
     var it = dir.iterate();
     while (try it.next(compat.io())) |entry| {
         if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".lua")) {
+            if (names.items.len >= 128) return error.TooManyEntries;
             try names.append(allocator, try allocator.dupe(u8, entry.name));
         }
     }
@@ -351,15 +621,41 @@ fn loadPluginDir(allocator: std.mem.Allocator, lua: *Lua, plugin_dir: []const u8
     }.less);
 
     for (names.items) |name| {
+        const raw = try readVerifiedLuaFileAt(allocator, dirfd, name);
+        defer allocator.free(raw);
         const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ plugin_dir, name });
         defer allocator.free(full);
-        try execLuaFile(allocator, lua, full);
+        const chunk_name = try std.fmt.allocPrintSentinel(allocator, "@{s}", .{full}, 0);
+        defer allocator.free(chunk_name);
+        try execLuaChunkText(allocator, lua, raw, chunk_name);
         try loaded.append(allocator, try allocator.dupe(u8, full));
     }
 }
 
+fn rawGetField(lua: *Lua, tbl_idx: i32, field: [:0]const u8) void {
+    const abs_idx = zlua.c.lua_absindex(@ptrCast(lua), tbl_idx);
+    _ = lua.pushString(field);
+    _ = zlua.c.lua_rawget(@ptrCast(lua), abs_idx);
+}
+
+fn rawGetGlobal(lua: *Lua, name: [:0]const u8) void {
+    _ = zlua.c.lua_rawgeti(@ptrCast(lua), zlua.c.LUA_REGISTRYINDEX, zlua.c.LUA_RIDX_GLOBALS);
+    _ = lua.pushString(name);
+    _ = zlua.c.lua_rawget(@ptrCast(lua), -2);
+    zlua.c.lua_rotate(@ptrCast(lua), -2, -1);
+    lua.pop(1);
+}
+
+fn isSafeConfigKey(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
 fn getStrField(allocator: std.mem.Allocator, lua: *Lua, tbl_idx: i32, field: [:0]const u8, default: []const u8) ![]u8 {
-    _ = lua.getField(tbl_idx, field);
+    rawGetField(lua, tbl_idx, field);
     defer lua.pop(1);
     if (lua.typeOf(-1) == .string) {
         const s = lua.toString(-1) catch default;
@@ -369,14 +665,14 @@ fn getStrField(allocator: std.mem.Allocator, lua: *Lua, tbl_idx: i32, field: [:0
 }
 
 fn getBoolField(lua: *Lua, tbl_idx: i32, field: [:0]const u8, default: bool) bool {
-    _ = lua.getField(tbl_idx, field);
+    rawGetField(lua, tbl_idx, field);
     defer lua.pop(1);
     if (lua.typeOf(-1) == .boolean) return lua.toBoolean(-1);
     return default;
 }
 
 fn getIntField(lua: *Lua, tbl_idx: i32, field: [:0]const u8, default: i64) i64 {
-    _ = lua.getField(tbl_idx, field);
+    rawGetField(lua, tbl_idx, field);
     defer lua.pop(1);
     if (lua.typeOf(-1) == .number) {
         return lua.toInteger(-1) catch default;
@@ -399,7 +695,7 @@ fn readStringList(allocator: std.mem.Allocator, lua: *Lua, tbl_idx: i32, out: *s
 }
 
 fn readStringListField(allocator: std.mem.Allocator, lua: *Lua, tbl_idx: i32, field: [:0]const u8, out: *std.ArrayList([]u8)) !void {
-    _ = lua.getField(tbl_idx, field);
+    rawGetField(lua, tbl_idx, field);
     defer lua.pop(1);
     try readStringList(allocator, lua, lua.getTop(), out);
 }
@@ -428,7 +724,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     const base = lua.getTop();
     defer lua.setTop(base);
 
-    _ = lua.getGlobal("knot");
+    rawGetGlobal(lua, "knot");
     if (lua.typeOf(-1) != .table) return error.InvalidConfig;
     const root_idx = lua.getTop();
 
@@ -444,11 +740,16 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         tags.deinit(allocator);
     }
 
-    _ = lua.getField(root_idx, "node");
+    rawGetField(lua, root_idx, "node");
     if (lua.typeOf(-1) == .table) {
         const nidx = lua.getTop();
         const custom_name = try getStrField(allocator, lua, nidx, "name", "");
         if (custom_name.len > 0) {
+            if (!wire.isSafePeerName(custom_name, 64)) {
+                allocator.free(custom_name);
+                lua.pop(1);
+                return error.InvalidConfigKey;
+            }
             allocator.free(node_name);
             node_name = custom_name;
         } else {
@@ -475,14 +776,14 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     const timeout_ms: u32 = if (timeout_raw > 0 and timeout_raw <= 3_600_000) @intCast(timeout_raw) else 30_000;
 
     var fallback_http3 = true;
-    _ = lua.getField(root_idx, "fallback");
+    rawGetField(lua, root_idx, "fallback");
     if (lua.typeOf(-1) == .table) {
         fallback_http3 = getBoolField(lua, lua.getTop(), "http3", true);
     }
     lua.pop(1);
 
     var shell_detach_ttl_sec: u32 = 1800;
-    _ = lua.getField(root_idx, "shell");
+    rawGetField(lua, root_idx, "shell");
     if (lua.typeOf(-1) == .table) {
         const sidx = lua.getTop();
         lua.pushNil();
@@ -492,7 +793,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             const k = lua.toString(-2) catch return error.InvalidConfigKey;
             if (!std.mem.eql(u8, k, "detach_ttl")) return error.InvalidConfigKey;
         }
-        _ = lua.getField(sidx, "detach_ttl");
+        rawGetField(lua, sidx, "detach_ttl");
         defer lua.pop(1);
         switch (lua.typeOf(-1)) {
             .nil => {},
@@ -523,7 +824,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         .exit_node = false,
     };
     errdefer vpn.deinit(allocator);
-    _ = lua.getField(root_idx, "vpn");
+    rawGetField(lua, root_idx, "vpn");
     if (lua.typeOf(-1) == .table) {
         const vidx = lua.getTop();
         vpn.enable = getBoolField(lua, vidx, "enable", false);
@@ -533,7 +834,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         vpn.cidr = try getStrField(allocator, lua, vidx, "cidr", "100.100.0.0/16");
         vpn.exit_node = getBoolField(lua, vidx, "exit_node", false);
         try readStringListField(allocator, lua, vidx, "subnets", &vpn.subnets);
-        _ = lua.getField(vidx, "dns");
+        rawGetField(lua, vidx, "dns");
         if (lua.typeOf(-1) == .table) {
             const didx = lua.getTop();
             vpn.dns_enable = getBoolField(lua, didx, "enable", false);
@@ -551,14 +852,16 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         for (acls.items) |*r| r.deinit(allocator);
         acls.deinit(allocator);
     }
-    _ = lua.getField(root_idx, "acl");
+    rawGetField(lua, root_idx, "acl");
     if (lua.typeOf(-1) == .table) {
         const aidx = lua.getTop();
         lua.pushNil();
         while (lua.next(aidx)) {
             defer lua.pop(1);
+            if (acls.items.len >= 128) return error.TooManyEntries;
             if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
                 const rname = lua.toString(-2) catch continue;
+                if (!isSafeConfigKey(rname)) return error.InvalidConfigKey;
                 const ridx = lua.getTop();
                 var rule = cfg.AclRule{ .name = try allocator.dupe(u8, rname) };
                 errdefer rule.deinit(allocator);
@@ -566,7 +869,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                 for (rule.allow.items) |cap_item| {
                     if (!cfg.isValidCapability(cap_item)) return error.InvalidCapability;
                 }
-                _ = lua.getField(ridx, "match");
+                rawGetField(lua, ridx, "match");
                 if (lua.typeOf(-1) == .table) {
                     const midx = lua.getTop();
                     lua.pushNil();
@@ -599,14 +902,16 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         for (tools.items) |*t| t.deinit(allocator);
         tools.deinit(allocator);
     }
-    _ = lua.getField(root_idx, "tool");
+    rawGetField(lua, root_idx, "tool");
     if (lua.typeOf(-1) == .table) {
         const tidx = lua.getTop();
         lua.pushNil();
         while (lua.next(tidx)) {
             defer lua.pop(1);
+            if (tools.items.len >= 128) return error.TooManyEntries;
             if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
                 const tname = lua.toString(-2) catch continue;
+                if (!isSafeConfigKey(tname)) return error.InvalidConfigKey;
                 const spec_idx = lua.getTop();
                 const transport_str = try getStrField(allocator, lua, spec_idx, "transport", "fd");
                 defer allocator.free(transport_str);
@@ -621,7 +926,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
                 try readStringListField(allocator, lua, spec_idx, "local_cmd", &tool.local_cmd);
                 try readStringListField(allocator, lua, spec_idx, "remote_cmd", &tool.remote_cmd);
 
-                _ = lua.getField(spec_idx, "sandbox");
+                rawGetField(lua, spec_idx, "sandbox");
                 if (lua.typeOf(-1) == .table) {
                     const sidx = lua.getTop();
                     tool.sandbox.landlock = getBoolField(lua, sidx, "landlock", true);
@@ -640,14 +945,16 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         for (tunnels.items) |*t| t.deinit(allocator);
         tunnels.deinit(allocator);
     }
-    _ = lua.getField(root_idx, "tunnel");
+    rawGetField(lua, root_idx, "tunnel");
     if (lua.typeOf(-1) == .table) {
         const tidx = lua.getTop();
         lua.pushNil();
         while (lua.next(tidx)) {
             defer lua.pop(1);
+            if (tunnels.items.len >= 128) return error.TooManyEntries;
             if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
                 const name = lua.toString(-2) catch continue;
+                if (!isSafeConfigKey(name)) return error.InvalidConfigKey;
                 const sidx = lua.getTop();
                 const kind_str = try getStrField(allocator, lua, sidx, "kind", "local");
                 defer allocator.free(kind_str);
@@ -669,14 +976,16 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         for (exposes.items) |*e| e.deinit(allocator);
         exposes.deinit(allocator);
     }
-    _ = lua.getField(root_idx, "expose");
+    rawGetField(lua, root_idx, "expose");
     if (lua.typeOf(-1) == .table) {
         const eidx = lua.getTop();
         lua.pushNil();
         while (lua.next(eidx)) {
             defer lua.pop(1);
+            if (exposes.items.len >= 128) return error.TooManyEntries;
             if (lua.typeOf(-2) == .string and lua.typeOf(-1) == .table) {
                 const name = lua.toString(-2) catch continue;
+                if (!isSafeConfigKey(name)) return error.InvalidConfigKey;
                 const sidx = lua.getTop();
                 const port_i = getIntField(lua, sidx, "port", 0);
                 const sock_s = try getStrField(allocator, lua, sidx, "socket", "");
@@ -699,7 +1008,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         for (hosts.items) |*h| h.deinit(allocator);
         hosts.deinit(allocator);
     }
-    _ = lua.getField(root_idx, "host");
+    rawGetField(lua, root_idx, "host");
     if (lua.typeOf(-1) == .table) {
         const hidx = lua.getTop();
         lua.pushNil();
@@ -708,6 +1017,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             if (hosts.items.len >= 64) return error.TooManyHosts;
             if (lua.typeOf(-2) != .string or lua.typeOf(-1) != .table) return error.InvalidConfigType;
             const hname = lua.toString(-2) catch return error.InvalidConfigType;
+            if (!isSafeConfigKey(hname)) return error.InvalidConfigKey;
             const sidx = lua.getTop();
             lua.pushNil();
             while (lua.next(sidx)) {
@@ -727,7 +1037,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             var hp = cfg.HostPreset{ .name = try allocator.dupe(u8, hname) };
             errdefer hp.deinit(allocator);
 
-            _ = lua.getField(sidx, "cd");
+            rawGetField(lua, sidx, "cd");
             if (lua.typeOf(-1) == .string) {
                 const s = lua.toString(-1) catch "";
                 if (s.len > 0) hp.cd = try allocator.dupe(u8, s);
@@ -737,7 +1047,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             }
             lua.pop(1);
 
-            _ = lua.getField(sidx, "shell");
+            rawGetField(lua, sidx, "shell");
             if (lua.typeOf(-1) == .string) {
                 const s = lua.toString(-1) catch "";
                 if (s.len > 0) hp.shell = try allocator.dupe(u8, s);
@@ -747,7 +1057,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             }
             lua.pop(1);
 
-            _ = lua.getField(sidx, "resume");
+            rawGetField(lua, sidx, "resume");
             if (lua.typeOf(-1) == .boolean) {
                 hp.resume_enabled = lua.toBoolean(-1);
             } else if (lua.typeOf(-1) != .nil) {
@@ -756,7 +1066,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             }
             lua.pop(1);
 
-            _ = lua.getField(sidx, "forward");
+            rawGetField(lua, sidx, "forward");
             if (lua.typeOf(-1) == .table) {
                 try readStringList(allocator, lua, lua.getTop(), &hp.forward);
                 if (hp.forward.items.len > 16) {
@@ -769,7 +1079,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             }
             lua.pop(1);
 
-            _ = lua.getField(sidx, "expose");
+            rawGetField(lua, sidx, "expose");
             if (lua.typeOf(-1) == .table) {
                 try readStringList(allocator, lua, lua.getTop(), &hp.expose);
                 if (hp.expose.items.len > 16) {
@@ -782,7 +1092,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
             }
             lua.pop(1);
 
-            _ = lua.getField(sidx, "env");
+            rawGetField(lua, sidx, "env");
             if (lua.typeOf(-1) == .table) {
                 const eidx = lua.getTop();
                 lua.pushNil();
@@ -1001,6 +1311,47 @@ test "lua runtime loads registration-style init.lua and hooks" {
         \\assert(fn_bc == nil and err_bc ~= nil)
         \\local fn_txt = load("return 42", "txt", "bt")
         \\assert(fn_txt() == 42)
+        \\assert(package.searchpath == nil)
+        \\assert(package.searchers[2] == nil)
+        \\package.path = "/tmp/?.lua"
+        \\local ok_req = pcall(require, "does_not_exist")
+        \\assert(not ok_req)
+        \\local ok_oom = pcall(function() return string.rep("A", 32 * 1024 * 1024) end)
+        \\assert(not ok_oom)
     );
     defer rt_sb.deinit();
+
+    // Hook instruction limit cannot be bypassed via pcall/xpcall even if string.find/type are mutated.
+    var rt_hook = try LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.on.peer_up(function()
+        \\  string.find = function() return nil end
+        \\  type = function() return "nil" end
+        \\  while true do
+        \\    xpcall(function() while true do end end, function() while true do end end)
+        \\  end
+        \\end)
+    );
+    defer rt_hook.deinit();
+    rt_hook.fireHook("_peer_up", &.{.{ "name", "peer" }});
+
+    // Metatable __index traps do not execute during config extraction/fireHook, string.dump is nil, and __gc/__close are blocked.
+    var rt_meta = try LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\assert(string.dump == nil)
+        \\local ok_gc = pcall(setmetatable, {}, { __gc = function() while true do end end })
+        \\assert(not ok_gc)
+        \\local ok_cl = pcall(setmetatable, {}, { __close = function() end })
+        \\assert(not ok_cl)
+        \\setmetatable(knot, { __index = function() error("should never fire") end })
+        \\setmetatable(knot.node, { __index = function() error("should never fire") end })
+        \\setmetatable(knot.on, { __index = function() error("should never fire") end })
+    );
+    defer rt_meta.deinit();
+    rt_meta.fireHook("_peer_up", &.{.{ "name", "safe" }});
+
+    try std.testing.expectError(error.InvalidConfigKey, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.node.name = "bad name\n"
+    ));
 }

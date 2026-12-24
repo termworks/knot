@@ -106,6 +106,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
 
+    // Drop file capabilities (e.g. CAP_NET_ADMIN) immediately for all non-daemon commands.
+    const needs_caps = std.mem.eql(u8, first, "n") and rest.len > 0 and std.mem.eql(u8, rest[0], "run");
+    if (!needs_caps) {
+        compat.dropAllCaps();
+    }
+
     dispatchRoot(allocator, raw_args.items, first, rest) catch |err| {
         reportCliError(allocator, first, err);
         std.process.exit(1);
@@ -155,11 +161,7 @@ fn dispatchRoot(
     // Direct peer connection: `knot <peer>` (interactive PTY) or `knot <peer> -- <cmd...>`.
     if (tryResolveDirectPeer(allocator, first)) |peer_name| {
         defer allocator.free(peer_name);
-        var shell_args: std.ArrayList([]const u8) = .empty;
-        defer shell_args.deinit(allocator);
-        try shell_args.append(allocator, peer_name);
-        for (rest) |a| try shell_args.append(allocator, a);
-        return fleet_cmd.handleShell(allocator, shell_args.items);
+        return fleet_cmd.handleShellForPeer(allocator, peer_name, rest);
     }
 
     ui.printErr(allocator, "unknown peer or command: {s}", .{first});

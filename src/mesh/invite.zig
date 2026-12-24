@@ -199,10 +199,16 @@ pub const InviteToken = struct {
 
     pub fn toUri(self: *const InviteToken, allocator: std.mem.Allocator) ![]u8 {
         const json = try self.toJson(allocator);
-        defer allocator.free(json);
+        defer {
+            std.crypto.secureZero(u8, json);
+            allocator.free(json);
+        }
         const enc_len = std.base64.url_safe_no_pad.Encoder.calcSize(json.len);
         const enc = try allocator.alloc(u8, enc_len);
-        defer allocator.free(enc);
+        defer {
+            std.crypto.secureZero(u8, enc);
+            allocator.free(enc);
+        }
         _ = std.base64.url_safe_no_pad.Encoder.encode(enc, json);
         return std.fmt.allocPrint(allocator, "knot://{s}/{s}", .{ self.inviter_addr, enc });
     }

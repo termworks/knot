@@ -22,6 +22,8 @@ pub const StreamKind = enum(u8) {
 pub const DatagramKind = enum(u8) {
     vpn = 0x01,
     udp_proxy = 0x02,
+    path_challenge = 0x03,
+    path_response = 0x04,
 
     pub fn fromByte(b: u8) ?DatagramKind {
         return std.enums.fromInt(DatagramKind, b);
@@ -258,6 +260,41 @@ pub fn readFrameFd(allocator: std.mem.Allocator, fd: posix.fd_t, max_bytes: usiz
     return out;
 }
 
+pub fn readExactFdTimeout(fd: posix.fd_t, buf: []u8, timeout_ms: u32, stop: ?*const std.atomic.Value(bool)) !void {
+    const deadline = compat.monoMs() + @as(i64, timeout_ms);
+    var off: usize = 0;
+    while (off < buf.len) {
+        if (stop) |st| if (st.load(.acquire)) return error.Interrupted;
+        const rem = deadline - compat.monoMs();
+        if (rem <= 0) return error.Timeout;
+        const wait_ms: i32 = @intCast(@min(rem, 50));
+        if (!pollFdReadable(fd, wait_ms)) continue;
+        const rc = linux.read(fd, buf[off..].ptr, buf.len - off);
+        const e = linux.errno(rc);
+        if (e == .INTR or e == .AGAIN) continue;
+        if (e != .SUCCESS) return error.ReadFailed;
+        if (rc == 0) return error.UnexpectedEof;
+        off += rc;
+    }
+}
+
+pub fn readFrameFdTimeout(
+    allocator: std.mem.Allocator,
+    fd: posix.fd_t,
+    max_bytes: usize,
+    timeout_ms: u32,
+    stop: ?*const std.atomic.Value(bool),
+) ![]u8 {
+    var hdr: [4]u8 = undefined;
+    try readExactFdTimeout(fd, &hdr, timeout_ms, stop);
+    const len: usize = std.mem.readInt(u32, &hdr, .big);
+    if (len > max_bytes) return error.FrameTooLarge;
+    const out = try allocator.alloc(u8, len);
+    errdefer allocator.free(out);
+    if (len > 0) try readExactFdTimeout(fd, out, timeout_ms, stop);
+    return out;
+}
+
 pub fn writeFrameQuic(transport: *QuicTransport, stream_id: u64, payload: []const u8) !void {
     if (payload.len > 16 * 1024 * 1024) return error.FrameTooLarge;
     var hdr: [4]u8 = undefined;
@@ -378,7 +415,7 @@ pub const GlobalRateLimiter = struct {
             const added: u64 = @intCast(@divTrunc(elapsed, self.refill_ms));
             const next_tok = @min(@as(u64, self.burst), @as(u64, self.tokens) + added);
             self.tokens = @intCast(next_tok);
-            self.last_ms = now_ms;
+            self.last_ms = if (next_tok == self.burst) now_ms else self.last_ms + @as(i64, @intCast(added)) * self.refill_ms;
         }
         if (self.tokens == 0) return false;
         self.tokens -= 1;
@@ -396,11 +433,14 @@ pub const RateLimiter = struct {
         port: u16 = 0,
         tokens: u32 = 0,
         last_ms: i64 = 0,
+        last_seen_ms: i64 = 0,
     };
 
     entries: [BUCKETS]Entry = @splat(.{}),
     burst: u32,
     refill_ms: i64,
+    per_port_loopback: bool = false,
+    seed: u64 = 0,
 
     pub fn init(burst: u32, refill_ms: i64) RateLimiter {
         return .{ .burst = burst, .refill_ms = refill_ms };
@@ -410,30 +450,51 @@ pub const RateLimiter = struct {
         return key.family == posix.AF.INET and key.ip[0] == 127;
     }
 
+    fn hashBucket(self: *RateLimiter, key: SrcKey, match_port: bool) struct { usize, usize } {
+        if (self.seed == 0) {
+            var rb: [8]u8 = undefined;
+            compat.randomBytes(&rb);
+            self.seed = std.mem.readInt(u64, &rb, .little) | 1;
+        }
+        var h = std.hash.Wyhash.init(self.seed);
+        h.update(std.mem.asBytes(&key.family));
+        h.update(&key.ip);
+        if (match_port) h.update(std.mem.asBytes(&key.port));
+        const hv = h.final();
+        const b1: usize = @intCast(hv & (BUCKETS - 1));
+        const b2: usize = @intCast(((hv >> 16) ^ 0x55) & (BUCKETS - 1));
+        return .{ b1, if (b2 == b1) (b1 + 1) & (BUCKETS - 1) else b2 };
+    }
+
     pub fn allow(self: *RateLimiter, src: posix.sockaddr.storage, now_ms: i64) bool {
         const key = SrcKey.fromStorage(src);
-        const match_port = isLoopback(key);
+        const match_port = self.per_port_loopback and isLoopback(key);
+        const cands = self.hashBucket(key, match_port);
+        const cand_idxs = [_]usize{ cands[0], cands[1] };
+
         var match_idx: ?usize = null;
         var empty_idx: ?usize = null;
-        var oldest_idx: usize = 0;
-        var oldest_ms: i64 = std.math.maxInt(i64);
-
-        for (&self.entries, 0..) |*e, i| {
+        for (cand_idxs) |ci| {
+            const e = &self.entries[ci];
             if (e.used) {
                 if (e.family == key.family and std.mem.eql(u8, &e.ip, &key.ip) and (!match_port or e.port == key.port)) {
-                    match_idx = i;
+                    match_idx = ci;
                     break;
                 }
-                if (e.last_ms < oldest_ms) {
-                    oldest_ms = e.last_ms;
-                    oldest_idx = i;
-                }
             } else if (empty_idx == null) {
-                empty_idx = i;
+                empty_idx = ci;
             }
         }
 
-        const idx = match_idx orelse empty_idx orelse oldest_idx;
+        const idx = match_idx orelse empty_idx orelse blk: {
+            const e0 = &self.entries[cand_idxs[0]];
+            const e1 = &self.entries[cand_idxs[1]];
+            // Prefer keeping exhausted attacker buckets sticky; evict buckets with remaining tokens or older activity first.
+            if (e0.tokens > 0 and e1.tokens == 0) break :blk cand_idxs[0];
+            if (e1.tokens > 0 and e0.tokens == 0) break :blk cand_idxs[1];
+            break :blk if (e0.last_seen_ms <= e1.last_seen_ms) cand_idxs[0] else cand_idxs[1];
+        };
+
         const e = &self.entries[idx];
         if (!e.used or match_idx == null) {
             e.* = .{
@@ -443,6 +504,7 @@ pub const RateLimiter = struct {
                 .port = if (match_port) key.port else 0,
                 .tokens = if (self.burst > 0) self.burst - 1 else 0,
                 .last_ms = now_ms,
+                .last_seen_ms = now_ms,
             };
             return self.burst > 0;
         }
@@ -452,16 +514,17 @@ pub const RateLimiter = struct {
             const added: u64 = @intCast(@divTrunc(elapsed, self.refill_ms));
             const next_tok = @min(@as(u64, self.burst), @as(u64, e.tokens) + added);
             e.tokens = @intCast(next_tok);
-            e.last_ms = now_ms;
+            e.last_ms = if (next_tok == self.burst) now_ms else e.last_ms + @as(i64, @intCast(added)) * self.refill_ms;
         }
         if (e.tokens == 0) return false;
         e.tokens -= 1;
+        e.last_seen_ms = now_ms;
         return true;
     }
 };
 
 pub const ReplayCache = struct {
-    const SLOTS = 1024;
+    const SLOTS = 2048;
 
     const Entry = struct {
         used: bool = false,
@@ -477,16 +540,25 @@ pub const ReplayCache = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha3.Sha3_256.hash(payload, &digest, .{});
 
-        for (&self.entries) |*e| {
-            if (!e.used) continue;
+        var free_idx: ?usize = null;
+        for (&self.entries, 0..) |*e, i| {
+            if (!e.used) {
+                if (free_idx == null) free_idx = i;
+                continue;
+            }
             if (now_ms - e.seen_ms > self.ttl_ms) {
                 e.used = false;
+                if (free_idx == null) free_idx = i;
                 continue;
             }
             if (std.crypto.timing_safe.eql([32]u8, e.digest, digest)) return false;
         }
-        self.entries[self.next_idx] = .{ .used = true, .digest = digest, .seen_ms = now_ms };
-        self.next_idx = (self.next_idx + 1) % SLOTS;
+        const slot = free_idx orelse blk: {
+            const cur = self.next_idx;
+            self.next_idx = (self.next_idx + 1) % SLOTS;
+            break :blk cur;
+        };
+        self.entries[slot] = .{ .used = true, .digest = digest, .seen_ms = now_ms };
         return true;
     }
 };
@@ -497,6 +569,18 @@ pub fn isSafeLabel(s: []const u8, max_len: usize) bool {
         if (c < 0x20 or c >= 0x7f) return false;
         switch (c) {
             ',', ';', '|', '$', '`', '\'', '"', '&', '(', ')', '<', '>', '\\' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+pub fn isSafePeerName(s: []const u8, max_len: usize) bool {
+    if (!isSafeLabel(s, max_len)) return false;
+    if (s[0] == '-') return false;
+    for (s) |c| {
+        switch (c) {
+            ' ', '\t', '=', '/', ':', '@', '*', '?', '[', ']' => return false,
             else => {},
         }
     }
@@ -522,8 +606,9 @@ pub fn isDisallowedIceIpv4(ip: [4]u8) bool {
 
 pub const HandshakeReassembler = struct {
     const MAX_SLOTS = 64;
-    const MAX_SLOTS_PER_IP = 2;
+    const MAX_SLOTS_PER_IP = 4;
     const MAX_ACTIVE_FRAGS = 20;
+    const MAX_EXTERNAL_FRAGS = 8;
 
     const Slot = struct {
         src: SrcKey,
@@ -543,6 +628,14 @@ pub const HandshakeReassembler = struct {
         }
     };
 
+    fn slotReceivedBytes(s: *const Slot) usize {
+        var total: usize = 0;
+        for (0..s.total) |ci| {
+            if (s.chunks[ci]) |buf| total += buf.len;
+        }
+        return total;
+    }
+
     allocator: std.mem.Allocator,
     slots: std.ArrayList(Slot) = .empty,
 
@@ -555,26 +648,40 @@ pub const HandshakeReassembler = struct {
         self.slots.deinit(self.allocator);
     }
 
+    pub fn isValidFragmentHeader(data: []const u8) bool {
+        if (data.len <= HANDSHAKE_FRAG_HDR_LEN) return false;
+        if (data[0] != PACKET_HANDSHAKE_FRAG) return false;
+        if (!std.mem.eql(u8, data[1..4], &HANDSHAKE_MAGIC)) return false;
+        const payload = data[HANDSHAKE_FRAG_HDR_LEN..];
+        if (payload.len == 0 or payload.len > HANDSHAKE_FRAG_MAX) return false;
+        const idx = data[8];
+        const total = data[9];
+        if (total < 2 or total > MAX_ACTIVE_FRAGS or idx >= total) return false;
+        if (idx + 1 < total and payload.len < HANDSHAKE_FRAG_MAX) return false;
+        return true;
+    }
+
+    pub fn isValidFragmentHeaderForSrc(data: []const u8, src: posix.sockaddr.storage) bool {
+        if (!isValidFragmentHeader(data)) return false;
+        const key = SrcKey.fromStorage(src);
+        const is_loopback = key.family == posix.AF.INET and key.ip[0] == 127;
+        const max_frags: u8 = if (is_loopback) MAX_ACTIVE_FRAGS else MAX_EXTERNAL_FRAGS;
+        return data[9] <= max_frags;
+    }
+
     pub fn feed(self: *HandshakeReassembler, data: []const u8, src: posix.sockaddr.storage) !?[]u8 {
-        if (data.len <= HANDSHAKE_FRAG_HDR_LEN) return null;
-        if (data[0] != PACKET_HANDSHAKE_FRAG) return null;
-        if (!std.mem.eql(u8, data[1..4], &HANDSHAKE_MAGIC)) return null;
+        if (!isValidFragmentHeaderForSrc(data, src)) return null;
 
         const payload = data[HANDSHAKE_FRAG_HDR_LEN..];
-        if (payload.len > HANDSHAKE_FRAG_MAX) return null;
-
         const msg_id = std.mem.readInt(u32, data[4..8], .big);
         const idx = data[8];
         const total = data[9];
-        if (total == 0 or total > MAX_ACTIVE_FRAGS or idx >= total) return null;
-        // Reject undersized non-final chunks used to inflate slot progress with 1-byte junk.
-        if (idx + 1 < total and payload.len < HANDSHAKE_FRAG_MAX) return null;
 
         const src_key = SrcKey.fromStorage(src);
         const now = compat.monoMs();
         var i: usize = 0;
         while (i < self.slots.items.len) {
-            if (now - self.slots.items[i].created_ms > 6000) {
+            if (now - self.slots.items[i].created_ms > 2500) {
                 self.slots.items[i].deinit(self.allocator);
                 _ = self.slots.orderedRemove(i);
             } else {
@@ -582,16 +689,16 @@ pub const HandshakeReassembler = struct {
             }
         }
 
-        const is_loopback = src_key.family == posix.AF.INET and src_key.ip[0] == 127;
         var slot_idx: ?usize = null;
         var same_src_count: usize = 0;
         var oldest_same_src: ?usize = null;
+        const loopback_src = src_key.family == posix.AF.INET and src_key.ip[0] == 127;
         for (self.slots.items, 0..) |s, si| {
             if (s.src.eql(src_key) and s.msg_id == msg_id and s.total == total) {
                 slot_idx = si;
                 break;
             }
-            const same_bucket = if (is_loopback) s.src.eql(src_key) else s.src.sameIp(src_key);
+            const same_bucket = if (loopback_src) s.src.eql(src_key) else s.src.sameIp(src_key);
             if (same_bucket) {
                 same_src_count += 1;
                 if (oldest_same_src == null) oldest_same_src = si;
@@ -604,18 +711,35 @@ pub const HandshakeReassembler = struct {
                     _ = self.slots.orderedRemove(oi);
                 }
             } else if (self.slots.items.len >= MAX_SLOTS) {
-                // Evict lowest-progress slot first so 1-chunk junk cannot starve nearly-complete handshakes.
-                var evict_idx: usize = 0;
-                var min_chunks: u32 = @popCount(self.slots.items[0].mask);
-                for (self.slots.items, 0..) |cand, ci| {
-                    const cnt: u32 = @popCount(cand.mask);
-                    if (cnt < min_chunks) {
-                        min_chunks = cnt;
+                // Protect fresh (<250ms) handshakes when older incomplete slots exist; otherwise evict lowest-byte oldest slot.
+                var evict_idx: ?usize = null;
+                var min_bytes: usize = std.math.maxInt(usize);
+                var oldest_ms: i64 = std.math.maxInt(i64);
+                for (self.slots.items, 0..) |*cand, ci| {
+                    if (now - cand.created_ms < 250) continue;
+                    const cb = slotReceivedBytes(cand);
+                    if (evict_idx == null or cb < min_bytes or (cb == min_bytes and cand.created_ms < oldest_ms)) {
+                        min_bytes = cb;
+                        oldest_ms = cand.created_ms;
                         evict_idx = ci;
                     }
                 }
-                self.slots.items[evict_idx].deinit(self.allocator);
-                _ = self.slots.orderedRemove(evict_idx);
+                const chosen = evict_idx orelse blk: {
+                    var best: usize = 0;
+                    var b_bytes: usize = slotReceivedBytes(&self.slots.items[0]);
+                    var b_ms: i64 = self.slots.items[0].created_ms;
+                    for (self.slots.items, 0..) |*cand, ci| {
+                        const cb = slotReceivedBytes(cand);
+                        if (cb < b_bytes or (cb == b_bytes and cand.created_ms < b_ms)) {
+                            b_bytes = cb;
+                            b_ms = cand.created_ms;
+                            best = ci;
+                        }
+                    }
+                    break :blk best;
+                };
+                self.slots.items[chosen].deinit(self.allocator);
+                _ = self.slots.orderedRemove(chosen);
             }
             try self.slots.append(self.allocator, .{
                 .src = src_key,
@@ -746,4 +870,46 @@ test "HandshakeReassembler isolates sources and RateLimiter/ReplayCache enforce 
     try std.testing.expect(!isSafeLabel("bad$(id)", 64));
     try std.testing.expect(isStrictHex("0123456789abcdef", 8, 64));
     try std.testing.expect(!isStrictHex("../../run/knot", 8, 64));
+}
+
+test "hardening: isSafePeerName, 2-choice RateLimiter anti-lockout, and frag header caps" {
+    try std.testing.expect(isSafePeerName("nova-01", 64));
+    try std.testing.expect(isSafePeerName("srv_02.local", 64));
+    try std.testing.expect(!isSafePeerName("-oProxyCommand=id", 64));
+    try std.testing.expect(!isSafePeerName("bad@mesh", 64));
+    try std.testing.expect(!isSafePeerName("bad/path", 64));
+    try std.testing.expect(!isSafePeerName("bad:port", 64));
+    try std.testing.expect(!isSafePeerName("bad peer", 64));
+    try std.testing.expect(!isSafePeerName("bad*", 64));
+
+    // Flooding 256 spoofed source IPs must not lock out a fresh legitimate peer IP.
+    var rl = RateLimiter.init(2, 1000);
+    var ip_i: u32 = 1;
+    while (ip_i <= 256) : (ip_i += 1) {
+        var ip_buf: [24]u8 = undefined;
+        const ip_str = try std.fmt.bufPrint(&ip_buf, "10.1.{d}.{d}", .{ (ip_i >> 8) & 0xff, ip_i & 0xff });
+        const spoof = sockaddrToStorage(try parseIpv4Sockaddr(ip_str, 7443));
+        _ = rl.allow(spoof, 1000);
+        _ = rl.allow(spoof, 1000);
+        _ = rl.allow(spoof, 1000);
+    }
+    var allowed_legit: usize = 0;
+    for (1..17) |li| {
+        var ip_buf: [24]u8 = undefined;
+        const ip_str = try std.fmt.bufPrint(&ip_buf, "192.0.2.{d}", .{li});
+        const legit = sockaddrToStorage(try parseIpv4Sockaddr(ip_str, 7443));
+        if (rl.allow(legit, 1000)) allowed_legit += 1;
+    }
+    try std.testing.expect(allowed_legit >= 10);
+
+    // External sources are capped at 8 handshake fragments; loopback permits up to 20 for E2E intro.
+    const ext_src = sockaddrToStorage(try parseIpv4Sockaddr("203.0.113.5", 7443));
+    const lo_src = sockaddrToStorage(try parseIpv4Sockaddr("127.0.0.1", 7443));
+    var hdr_ok = [_]u8{ PACKET_HANDSHAKE_FRAG, 'K', 'N', 'T', 0, 0, 0, 1, 7, 8, 'A' };
+    var hdr_ext_big = [_]u8{ PACKET_HANDSHAKE_FRAG, 'K', 'N', 'T', 0, 0, 0, 1, 14, 15, 'A' };
+    var hdr_too_big = [_]u8{ PACKET_HANDSHAKE_FRAG, 'K', 'N', 'T', 0, 0, 0, 1, 20, 21, 'A' };
+    try std.testing.expect(HandshakeReassembler.isValidFragmentHeaderForSrc(&hdr_ok, ext_src));
+    try std.testing.expect(!HandshakeReassembler.isValidFragmentHeaderForSrc(&hdr_ext_big, ext_src));
+    try std.testing.expect(HandshakeReassembler.isValidFragmentHeaderForSrc(&hdr_ext_big, lo_src));
+    try std.testing.expect(!HandshakeReassembler.isValidFragmentHeaderForSrc(&hdr_too_big, lo_src));
 }

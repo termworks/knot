@@ -231,8 +231,7 @@ pub fn handleTop(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 const target = try allocator.dupe(u8, rows.items[selected].name);
                 defer allocator.free(target);
                 guard.leave();
-                const shell_args = [_][]const u8{target};
-                fleet_cmd.handleShell(allocator, &shell_args) catch {};
+                fleet_cmd.handleShellForPeer(allocator, target, &.{}) catch {};
                 guard.enter();
                 last_poll_ms = 0;
             }

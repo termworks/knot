@@ -290,7 +290,7 @@ pub fn isEncryptedKeyBytes(raw: []const u8) bool {
 }
 
 pub fn isEncryptedKeyFile(allocator: std.mem.Allocator, key_path: []const u8) bool {
-    const raw = compat.readFileAlloc(allocator, key_path, 4096) catch return false;
+    const raw = compat.readRegularFileOwnedStrict(allocator, key_path, 4096, 0o077) catch return false;
     defer {
         std.crypto.secureZero(u8, raw);
         allocator.free(raw);
@@ -436,7 +436,7 @@ pub fn resolvePassphrase(allocator: std.mem.Allocator, key_fd: ?i32, prompt_labe
 }
 
 pub fn readSeedFromFile(allocator: std.mem.Allocator, key_path: []const u8, key_fd: ?i32) ![32]u8 {
-    const raw = try compat.readFileAlloc(allocator, key_path, 4096);
+    const raw = try compat.readRegularFileOwnedStrict(allocator, key_path, 4096, 0o077);
     defer {
         std.crypto.secureZero(u8, raw);
         allocator.free(raw);
@@ -458,7 +458,7 @@ pub fn readSeedFromFile(allocator: std.mem.Allocator, key_path: []const u8, key_
 }
 
 pub fn encryptKeyFile(allocator: std.mem.Allocator, key_path: []const u8, passphrase: []const u8, params: Argon2.Params) !void {
-    const raw = try compat.readFileAlloc(allocator, key_path, 4096);
+    const raw = try compat.readRegularFileOwnedStrict(allocator, key_path, 4096, 0o077);
     defer {
         std.crypto.secureZero(u8, raw);
         allocator.free(raw);
@@ -480,7 +480,7 @@ pub fn encryptKeyFile(allocator: std.mem.Allocator, key_path: []const u8, passph
 }
 
 pub fn decryptKeyFile(allocator: std.mem.Allocator, key_path: []const u8, passphrase: []const u8) !void {
-    const raw = try compat.readFileAlloc(allocator, key_path, 4096);
+    const raw = try compat.readRegularFileOwnedStrict(allocator, key_path, 4096, 0o077);
     defer {
         std.crypto.secureZero(u8, raw);
         allocator.free(raw);
@@ -492,7 +492,7 @@ pub fn decryptKeyFile(allocator: std.mem.Allocator, key_path: []const u8, passph
 }
 
 pub fn changeKeyPassphrase(allocator: std.mem.Allocator, key_path: []const u8, old_pass: []const u8, new_pass: []const u8, params: Argon2.Params) !void {
-    const raw = try compat.readFileAlloc(allocator, key_path, 4096);
+    const raw = try compat.readRegularFileOwnedStrict(allocator, key_path, 4096, 0o077);
     defer {
         std.crypto.secureZero(u8, raw);
         allocator.free(raw);

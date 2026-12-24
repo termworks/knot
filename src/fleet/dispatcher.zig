@@ -128,6 +128,10 @@ pub const StreamDispatcher = struct {
 
     fn onSessionOpenedCallback(ctx: ?*anyopaque, sess: *qs.PeerSession) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        if (sess.path == .direct) {
+            self.relay_client.dropPeerTunnel(sess.peer_did);
+            if (self.mgr_ref) |m| m.cancelPendingRelayDialsForDid(sess.peer_did);
+        }
         if (self.on_peer_up) |cb| cb(self.lifecycle_ctx, sess);
     }
 
@@ -163,11 +167,12 @@ pub const StreamDispatcher = struct {
                 _ = self.proxy_streams.orderedRemove(i);
             } else i += 1;
         }
-        // Purge detached PTYs and reverse listeners immediately if peer is revoked, expired, intro, or untrusted.
+        // Purge detached PTYs, reverse listeners, and ICE credentials immediately if peer is revoked, expired, intro, or untrusted.
         if (self.mgr_ref) |m| {
             if (dead.isIntroSession() or m.isRevokedDid(dead.peer_did) or m.isExpiredDid(dead.peer_did) or !m.isTrustedDid(dead.peer_did)) {
                 self.pty_pool.purgePeer(dead.peer_did);
                 self.reverse_pool.purgePeer(dead.peer_did);
+                self.ice_mgr.revokePeer(dead.peer_did);
             }
         }
     }
@@ -193,6 +198,34 @@ pub const StreamDispatcher = struct {
         }
     }
 
+    fn peerHasAnyKindCap(m: *const peer_mgr.PeerManager, session: *const qs.PeerSession, kind: wire.StreamKind) bool {
+        switch (kind) {
+            .shell => return m.evaluateInboundWithContextForSession(session, "shell").decision.allowed or
+                m.evaluateInboundWithContextForSession(session, "exec").decision.allowed or
+                m.evaluateInboundWithContextForSession(session, "cp").decision.allowed,
+            .pipe => {
+                if (m.evaluateInboundWithContextForSession(session, "pipe:*").decision.allowed) return true;
+                for (m.config.tools.items) |*t| {
+                    var cbuf: [160]u8 = undefined;
+                    const cap = std.fmt.bufPrint(&cbuf, "pipe:{s}", .{t.name}) catch continue;
+                    if (m.evaluateInboundWithContextForSession(session, cap).decision.allowed) return true;
+                }
+                return false;
+            },
+            .proxy => {
+                if (m.evaluateInboundWithContextForSession(session, "proxy").decision.allowed) return true;
+                if (m.evaluateInboundWithContextForSession(session, "reverse").decision.allowed) return true;
+                for (m.config.exposes.items) |*ex| {
+                    var cbuf: [160]u8 = undefined;
+                    const cap = std.fmt.bufPrint(&cbuf, "expose:{s}", .{ex.name}) catch continue;
+                    if (m.evaluateInboundWithContextForSession(session, cap).decision.allowed) return true;
+                }
+                return false;
+            },
+            else => return true,
+        }
+    }
+
     fn onStreamCallback(ctx: ?*anyopaque, session: *qs.PeerSession, stream_id: u64, kind: wire.StreamKind) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
         // Blind relay nodes deny shell/pipe/rbsr access and only allow proxy when exposes are explicitly configured.
@@ -201,11 +234,16 @@ pub const StreamDispatcher = struct {
                 const allow_proxy = (kind == .proxy and m.config.exposes.items.len > 0);
                 if (!allow_proxy) {
                     if (kind == .shell) {
-                        link.sendAccessDenied(&session.transport, stream_id);
+                        link.sendAccessDenied(session, stream_id);
                     }
                     session.transport.closeStream(stream_id) catch {};
                     return;
                 }
+            }
+            if ((kind == .shell or kind == .pipe or kind == .proxy) and !peerHasAnyKindCap(m, session, kind)) {
+                if (kind == .shell) link.sendAccessDenied(session, stream_id);
+                session.transport.closeStream(stream_id) catch {};
+                return;
             }
         }
         switch (kind) {
@@ -351,13 +389,12 @@ pub const StreamDispatcher = struct {
         for (dial_tunnels.items) |dt| {
             var ep_buf: [32]u8 = undefined;
             const ep = std.fmt.bufPrint(&ep_buf, "127.0.0.1:{d}", .{dt.port}) catch continue;
-            if (mgr.dialExpected(ep, dt.did, null, 2500)) |sess| {
-                sess.path = .relay;
-            } else |_| {
+            mgr.startDialExpectedAsync(ep, dt.did, 2500, .relay, 0) catch {
                 self.relay_client.dropPeerTunnel(dt.did);
-            }
+            };
         }
 
+        self.ice_mgr.pruneUntrusted(mgr);
         var ready_punches: std.ArrayList(ice_mod.PunchResult) = .empty;
         defer {
             for (ready_punches.items) |*r| r.deinit(self.allocator);
@@ -365,15 +402,10 @@ pub const StreamDispatcher = struct {
         }
         self.ice_mgr.tick(mgr.udp_fd, &ready_punches);
         for (ready_punches.items) |p| {
-            mgr.updatePeerEndpoint(p.target_did, p.endpoint);
             const existing = mgr.findSessionByDid(p.target_did);
             const want_direct = existing == null or existing.?.path == .relay;
             if (p.controlling and want_direct) {
-                if (mgr.dialExpected(p.endpoint, p.target_did, null, 2000)) |sess| {
-                    sess.rtt_ms = p.rtt_ms;
-                    sess.path = .direct;
-                    self.relay_client.dropPeerTunnel(p.target_did);
-                } else |_| {}
+                mgr.startDialExpectedAsync(p.endpoint, p.target_did, 2000, .direct, p.rtt_ms) catch {};
             }
         }
 

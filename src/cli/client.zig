@@ -11,27 +11,60 @@ const UCred = extern struct {
 };
 
 fn isSharedDir(p: []const u8) bool {
-    return std.mem.eql(u8, p, "/tmp") or std.mem.eql(u8, p, "/var/tmp") or std.mem.eql(u8, p, "/run") or std.mem.eql(u8, p, "/");
+    const clean = std.mem.trimEnd(u8, p, "/");
+    return clean.len == 0 or
+        std.mem.eql(u8, clean, "/tmp") or
+        std.mem.eql(u8, clean, "/var/tmp") or
+        std.mem.eql(u8, clean, "/dev/shm") or
+        std.mem.eql(u8, clean, "/run");
+}
+
+fn hasDotDotSegment(p: []const u8) bool {
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
 }
 
 pub fn bindUnixSocket(path: []const u8) !posix.socket_t {
     return bindUnixSocketMode(path, false);
 }
 
-pub fn bindUnixSocketMode(path: []const u8, allow_group: bool) !posix.socket_t {
-    if (std.fs.path.dirname(path)) |parent| {
-        try compat.mkdirp(parent);
-        const st = compat.lstatPath(parent) orelse return error.InvalidRuntimeDir;
-        if (!st.isDir() or st.isLink()) return error.InvalidRuntimeDir;
-        if (!isSharedDir(parent)) {
-            const my_uid = compat.getUid();
-            if (st.uid != my_uid) return error.InvalidRuntimeDir;
-            compat.chmod(parent, if (allow_group) 0o750 else 0o700);
-        }
+fn normalizeVarRun(path: []const u8, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    if (std.mem.startsWith(u8, path, "/var/run/")) {
+        return std.fmt.bufPrint(buf, "/run/{s}", .{path["/var/run/".len..]}) catch path;
     }
-    if (compat.lstatPath(path)) |existing| {
-        if (!existing.isSock()) return error.InvalidPath;
-        compat.deleteFile(path);
+    return path;
+}
+
+pub fn bindUnixSocketMode(path: []const u8, allow_group: bool) !posix.socket_t {
+    if (path.len == 0 or path[0] != '/' or std.mem.indexOfScalar(u8, path, 0) != null or hasDotDotSegment(path)) {
+        return error.InvalidRuntimeDir;
+    }
+    var norm_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const norm_path = normalizeVarRun(path, &norm_buf);
+    if (std.fs.path.dirname(norm_path)) |parent| {
+        if (isSharedDir(parent)) return error.InvalidRuntimeDir;
+        const old_dir_mask = compat.setUmask(if (allow_group) 0o027 else 0o077);
+        compat.mkdirp(parent) catch |err| {
+            _ = compat.setUmask(old_dir_mask);
+            return err;
+        };
+        _ = compat.setUmask(old_dir_mask);
+        var pinned = compat.pinParentDirNoFollow(std.heap.page_allocator, norm_path) catch return error.InvalidRuntimeDir;
+        defer pinned.deinit(std.heap.page_allocator);
+        if (isSharedDir(pinned.canon_dir)) return error.InvalidRuntimeDir;
+        const st = compat.fstatFd(pinned.dirfd) orelse return error.InvalidRuntimeDir;
+        if (!st.isDir() or (st.perm() & 0o0002) != 0) return error.InvalidRuntimeDir;
+        if (st.uid != compat.getUid()) return error.InvalidRuntimeDir;
+        try compat.chmodStrict(pinned.canon_dir, if (allow_group) 0o750 else 0o700);
+    } else {
+        return error.InvalidRuntimeDir;
+    }
+    if (compat.lstatPath(norm_path)) |existing| {
+        if (!existing.isSock() or existing.isLink()) return error.InvalidPath;
+        compat.deleteFile(norm_path);
     }
 
     const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
@@ -39,12 +72,12 @@ pub fn bindUnixSocketMode(path: []const u8, allow_group: bool) !posix.socket_t {
     const fd: posix.socket_t = @intCast(rc);
     errdefer compat.closeFd(fd);
 
-    var addr = makeUnixAddr(path) catch return error.PathTooLong;
+    var addr = makeUnixAddr(norm_path) catch return error.PathTooLong;
     const old_mask = compat.setUmask(if (allow_group) 0o017 else 0o077);
     const brc = linux.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
     _ = compat.setUmask(old_mask);
     if (linux.errno(brc) != .SUCCESS) return error.BindFailed;
-    try compat.chmodStrict(path, if (allow_group) 0o660 else 0o600);
+    try compat.chmodStrict(norm_path, if (allow_group) 0o660 else 0o600);
 
     const lrc = linux.listen(fd, 32);
     if (linux.errno(lrc) != .SUCCESS) return error.ListenFailed;
@@ -101,20 +134,57 @@ pub fn acceptUnixVerifiedCred(listen_fd: posix.socket_t, allow_root: bool, allow
 }
 
 pub fn connectUnixSocket(path: []const u8) !posix.socket_t {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null or hasDotDotSegment(path)) {
+        return error.InvalidRuntimeDir;
+    }
+    var norm_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const norm_path = normalizeVarRun(path, &norm_buf);
+    const my_uid = compat.getUid();
+    var pinned = compat.pinParentDirNoFollow(std.heap.page_allocator, norm_path) catch |err| switch (err) {
+        error.FileNotFound => return error.DaemonNotRunning,
+        else => return error.InvalidRuntimeDir,
+    };
+    defer pinned.deinit(std.heap.page_allocator);
+
+    if (isSharedDir(pinned.canon_dir)) return error.InvalidRuntimeDir;
+    const is_system_sock = std.mem.eql(u8, pinned.canon_dir, "/run/knot");
+    const pst = compat.fstatFd(pinned.dirfd) orelse return error.DaemonNotRunning;
+    if (!pst.isDir() or (pst.perm() & 0o0002) != 0) return error.InvalidRuntimeDir;
+
+    var canon_sock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canon_sock = std.fmt.bufPrint(&canon_sock_buf, "{s}/{s}", .{ std.mem.trimEnd(u8, pinned.canon_dir, "/"), pinned.base }) catch return error.PathTooLong;
+    const sst = compat.lstatPath(canon_sock) orelse return error.DaemonNotRunning;
+    if (!sst.isSock() or sst.isLink()) return error.InvalidPath;
+
+    const parent_ok = (pst.uid == my_uid) or (pst.uid == 0) or (is_system_sock and pst.uid == sst.uid and (pst.perm() & 0o007) == 0);
+    const sock_ok = (sst.uid == my_uid) or (sst.uid == 0) or (is_system_sock and sst.uid == pst.uid);
+    if (!parent_ok or !sock_ok) return error.PeerUnauthorized;
+
     const rc = linux.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
     if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
     const fd: posix.socket_t = @intCast(rc);
     errdefer compat.closeFd(fd);
 
-    var addr = makeUnixAddr(path) catch return error.PathTooLong;
+    var addr = makeUnixAddr(canon_sock) catch return error.PathTooLong;
     const crc = linux.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
     if (linux.errno(crc) != .SUCCESS) return error.DaemonNotRunning;
+
+    // Verify daemon peer identity via SO_PEERCRED before sending any RPC or TTY traffic.
+    var cred: UCred = std.mem.zeroes(UCred);
+    var cred_len: posix.socklen_t = @sizeOf(UCred);
+    const gopt = linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.PEERCRED, std.mem.asBytes(&cred).ptr, &cred_len);
+    if (linux.errno(gopt) != .SUCCESS) return error.PeerCredFailed;
+    const server_uid_ok = (cred.uid == my_uid) or (cred.uid == 0) or (is_system_sock and cred.uid == sst.uid);
+    if (!server_uid_ok) return error.PeerUnauthorized;
     return fd;
 }
 
 pub fn callDaemon(allocator: std.mem.Allocator, sock_path: []const u8, request_json: []const u8) ![]u8 {
     const fd = try connectUnixSocket(sock_path);
     defer compat.closeFd(fd);
+    const tv = posix.timeval{ .sec = 65, .usec = 0 };
+    _ = linux.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(posix.timeval));
+    _ = linux.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv).ptr, @sizeOf(posix.timeval));
     try wire.writeFrameFd(fd, request_json);
     return wire.readFrameFd(allocator, fd, 8 * 1024 * 1024);
 }
@@ -122,10 +192,13 @@ pub fn callDaemon(allocator: std.mem.Allocator, sock_path: []const u8, request_j
 pub const OpenedDaemonStream = struct {
     fd: posix.socket_t,
     endpoint: []u8,
+    peer_did: []u8,
+    is_hop: bool = false,
 
     pub fn deinit(self: *OpenedDaemonStream, allocator: std.mem.Allocator) void {
         compat.closeFd(self.fd);
         allocator.free(self.endpoint);
+        allocator.free(self.peer_did);
     }
 };
 
@@ -163,7 +236,7 @@ pub fn openDaemonStreamWithCap(
     try req.appendSlice(allocator, "}}");
 
     try wire.writeFrameFd(fd, req.items);
-    const resp = try wire.readFrameFd(allocator, fd, 64 * 1024);
+    const resp = try wire.readFrameFdTimeout(allocator, fd, 64 * 1024, 15_000, null);
     defer allocator.free(resp);
 
     if (daemonReplyError(allocator, resp)) |err_msg| {
@@ -173,6 +246,9 @@ pub fn openDaemonStreamWithCap(
 
     var ep: []u8 = try allocator.dupe(u8, peer_q);
     errdefer allocator.free(ep);
+    var pdid: []u8 = try allocator.dupe(u8, "");
+    errdefer allocator.free(pdid);
+    var is_hop = false;
     if (std.json.parseFromSlice(std.json.Value, allocator, resp, .{})) |parsed| {
         defer parsed.deinit();
         if (parsed.value == .object) {
@@ -184,12 +260,23 @@ pub fn openDaemonStreamWithCap(
                             ep = try allocator.dupe(u8, ev.string);
                         }
                     }
+                    if (res.array.items[0].object.get("peer_did")) |dv| {
+                        if (dv == .string and dv.string.len > 0) {
+                            allocator.free(pdid);
+                            pdid = try allocator.dupe(u8, dv.string);
+                        }
+                    }
+                    if (res.array.items[0].object.get("path")) |pv| {
+                        if (pv == .string and std.mem.startsWith(u8, pv.string, "hop:")) {
+                            is_hop = true;
+                        }
+                    }
                 }
             }
         }
     } else |_| {}
 
-    return .{ .fd = fd, .endpoint = ep };
+    return .{ .fd = fd, .endpoint = ep, .peer_did = pdid, .is_hop = is_hop };
 }
 
 // Return owned error string if the daemon replied with {"ok":false,"error":"..."}.
@@ -218,8 +305,9 @@ fn makeUnixAddr(path: []const u8) !posix.sockaddr.un {
 
 test "unix socket SO_PEERCRED framed round-trip" {
     const allocator = std.testing.allocator;
-    const path = "/tmp/knot-unix-ipc-test.sock";
-    defer compat.deleteFile(path);
+    const dir = "/tmp/knot-unix-ipc-test";
+    const path = "/tmp/knot-unix-ipc-test/knot.sock";
+    defer compat.deleteTree(dir);
 
     const srv = try bindUnixSocket(path);
     defer compat.closeFd(srv);
@@ -235,4 +323,10 @@ test "unix socket SO_PEERCRED framed round-trip" {
     const req = try wire.readFrameFd(allocator, accepted, 4096);
     defer allocator.free(req);
     try std.testing.expectEqualStrings("{\"call\":\"id\"}", req);
+}
+
+test "hardening: bindUnixSocketMode rejects shared world-writable parent dir" {
+    try std.testing.expectError(error.InvalidRuntimeDir, bindUnixSocket("/tmp/knot-shared-reject.sock"));
+    try std.testing.expectError(error.InvalidRuntimeDir, bindUnixSocket("./knot-relative-reject.sock"));
+    try std.testing.expectError(error.InvalidRuntimeDir, connectUnixSocket("/run/knot/../../tmp/evil/knot.sock"));
 }
