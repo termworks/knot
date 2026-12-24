@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.2] - 2026-12-24
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Multi-round hardening across knot
+
+## [0.7.1] - 2026-12-23
+
 ## [0.7.1] - 2026-12-23
 
 ### <!-- 1 -->🐛 Bug Fixes
