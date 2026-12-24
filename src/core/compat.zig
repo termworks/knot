@@ -89,11 +89,43 @@ pub fn dropAmbientCaps() void {
     _ = linux.prctl(47, 4, 0, 0, 0);
 }
 
-pub fn dropAllCaps() void {
-    // Drop entire bounding set BEFORE clearing effective/permitted (PR_CAPBSET_DROP requires CAP_SETPCAP).
+pub fn dropBoundingCaps() void {
     var cap: usize = 0;
     while (cap < 64) : (cap += 1) {
         const rc = linux.prctl(24, cap, 0, 0, 0); // PR_CAPBSET_DROP
+        if (linux.errno(rc) == .INVAL) break;
+    }
+}
+
+pub fn dropAllCaps() void {
+    // Drop entire bounding set BEFORE clearing effective/permitted (PR_CAPBSET_DROP requires CAP_SETPCAP).
+    dropBoundingCaps();
+    dropAmbientCaps();
+    const CapHeader = extern struct { version: u32, pid: i32 };
+    const CapData = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+    var hdr = CapHeader{ .version = 0x20080522, .pid = 0 };
+    var data = [2]CapData{
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+    };
+    _ = linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data));
+}
+
+pub fn dropCapsKeepUidSwitch() void {
+    if (getUid() != 0 and linux.geteuid() != 0) {
+        dropAllCaps();
+        return;
+    }
+    const empty_gids: [1]linux.gid_t = .{0};
+    _ = linux.setgroups(0, &empty_gids);
+    const CAP_SETGID: u5 = 6;
+    const CAP_SETUID: u5 = 7;
+    const CAP_SETPCAP: u5 = 8;
+    const keep_mask: u32 = (@as(u32, 1) << CAP_SETGID) | (@as(u32, 1) << CAP_SETUID) | (@as(u32, 1) << CAP_SETPCAP);
+    var cap: usize = 0;
+    while (cap < 64) : (cap += 1) {
+        if (cap == CAP_SETGID or cap == CAP_SETUID or cap == CAP_SETPCAP) continue;
+        const rc = linux.prctl(24, cap, 0, 0, 0);
         if (linux.errno(rc) == .INVAL) break;
     }
     dropAmbientCaps();
@@ -104,6 +136,15 @@ pub fn dropAllCaps() void {
         .{ .effective = 0, .permitted = 0, .inheritable = 0 },
         .{ .effective = 0, .permitted = 0, .inheritable = 0 },
     };
+    // Intersect keep_mask with currently permitted caps so capset never fails with EPERM.
+    if (linux.errno(linux.syscall2(.capget, @intFromPtr(&hdr), @intFromPtr(&data))) == .SUCCESS) {
+        data[0].permitted &= keep_mask;
+        data[0].effective = data[0].permitted;
+        data[0].inheritable = 0;
+        data[1] = .{ .effective = 0, .permitted = 0, .inheritable = 0 };
+    } else {
+        data[0] = .{ .effective = keep_mask, .permitted = keep_mask, .inheritable = 0 };
+    }
     _ = linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data));
 }
 
@@ -237,6 +278,20 @@ pub fn fstatFd(fd: posix.fd_t) ?PathStat {
 }
 
 pub fn readRegularFileNoFollow(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    return readRegularFileChecked(allocator, path, max_bytes, false, 0);
+}
+
+pub fn readRegularFileOwnedStrict(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize, forbid_mode_mask: u32) ![]u8 {
+    return readRegularFileChecked(allocator, path, max_bytes, true, forbid_mode_mask);
+}
+
+fn readRegularFileChecked(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    max_bytes: usize,
+    check_owner: bool,
+    forbid_mode_mask: u32,
+) ![]u8 {
     var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len == 0 or path.len >= stack_buf.len or std.mem.indexOfScalar(u8, path, 0) != null) return error.NameTooLong;
     @memcpy(stack_buf[0..path.len], path);
@@ -256,8 +311,146 @@ pub fn readRegularFileNoFollow(allocator: std.mem.Allocator, path: []const u8, m
 
     const st = fstatFd(fd) orelse return error.OpenFailed;
     if (!st.isReg()) return error.NotRegularFile;
+    if (check_owner) {
+        const my_uid = getUid();
+        if (st.uid != my_uid and (my_uid == 0 or st.uid != 0)) return error.InsecurePermissions;
+    }
+    if (forbid_mode_mask != 0 and (st.perm() & forbid_mode_mask) != 0) return error.InsecurePermissions;
     if (st.size > max_bytes) return error.FileTooLarge;
     return readAllFd(allocator, fd, max_bytes);
+}
+
+pub const PinnedParent = struct {
+    dirfd: posix.fd_t,
+    canon_dir: []u8,
+    base: []u8,
+
+    pub fn deinit(self: *PinnedParent, allocator: std.mem.Allocator) void {
+        closeFd(self.dirfd);
+        allocator.free(self.canon_dir);
+        allocator.free(self.base);
+    }
+};
+
+pub fn fdPathAlloc(allocator: std.mem.Allocator, fd: posix.fd_t) ![]u8 {
+    var link_name_buf: [64]u8 = undefined;
+    const link_name = std.fmt.bufPrint(link_name_buf[0 .. link_name_buf.len - 1], "/proc/self/fd/{d}", .{fd}) catch return error.PathTooLong;
+    link_name_buf[link_name.len] = 0;
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rc = linux.readlink(link_name_buf[0..link_name.len :0], &out_buf, out_buf.len);
+    if (linux.errno(rc) != .SUCCESS or rc == 0 or rc >= out_buf.len) return error.PathResolutionFailed;
+    return allocator.dupe(u8, out_buf[0..rc]);
+}
+
+pub fn pinParentDirNoFollow(allocator: std.mem.Allocator, path: []const u8) !PinnedParent {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return error.InvalidPath;
+    const base_raw = std.fs.path.basename(trimmed);
+    if (base_raw.len == 0 or std.mem.eql(u8, base_raw, ".") or std.mem.eql(u8, base_raw, "..") or std.mem.indexOfScalar(u8, base_raw, '/') != null) {
+        return error.InvalidPath;
+    }
+    const parent_raw = std.fs.path.dirname(trimmed) orelse ".";
+    const is_abs = parent_raw.len > 0 and parent_raw[0] == '/';
+    const start_z: [*:0]const u8 = if (is_abs) "/" else ".";
+    const start_rc = linux.open(start_z, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(start_rc) != .SUCCESS) return error.OpenFailed;
+    var cur_fd: posix.fd_t = @intCast(start_rc);
+    errdefer closeFd(cur_fd);
+
+    var it = std.mem.splitScalar(u8, if (is_abs) parent_raw[1..] else parent_raw, '/');
+    var seg_buf: [std.fs.max_name_bytes + 1]u8 = undefined;
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..") or seg.len >= seg_buf.len) return error.InvalidPath;
+        @memcpy(seg_buf[0..seg.len], seg);
+        seg_buf[seg.len] = 0;
+        const next_rc = linux.openat(
+            cur_fd,
+            seg_buf[0..seg.len :0],
+            .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            0,
+        );
+        switch (linux.errno(next_rc)) {
+            .SUCCESS => {},
+            .LOOP, .NOTDIR => return error.SymlinkBlocked,
+            .NOENT => return error.FileNotFound,
+            .ACCES, .PERM => return error.AccessDenied,
+            else => return error.OpenFailed,
+        }
+        closeFd(cur_fd);
+        cur_fd = @intCast(next_rc);
+    }
+
+    const canon_dir = try fdPathAlloc(allocator, cur_fd);
+    errdefer allocator.free(canon_dir);
+    const base = try allocator.dupe(u8, base_raw);
+    return .{ .dirfd = cur_fd, .canon_dir = canon_dir, .base = base };
+}
+
+pub fn openAtNoFollow(dirfd: posix.fd_t, name: []const u8, flags: linux.O, mode: linux.mode_t) !posix.fd_t {
+    var name_buf: [std.fs.max_name_bytes + 1]u8 = undefined;
+    if (name.len == 0 or name.len >= name_buf.len or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.indexOfScalar(u8, name, 0) != null) {
+        return error.InvalidPath;
+    }
+    @memcpy(name_buf[0..name.len], name);
+    name_buf[name.len] = 0;
+    var f = flags;
+    f.NOFOLLOW = true;
+    f.CLOEXEC = true;
+    const rc = linux.openat(dirfd, name_buf[0..name.len :0], f, mode);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {
+            const fd: posix.fd_t = @intCast(rc);
+            if (f.PATH) {
+                const st = fstatFd(fd) orelse {
+                    closeFd(fd);
+                    return error.OpenFailed;
+                };
+                if (st.isLink()) {
+                    closeFd(fd);
+                    return error.SymlinkBlocked;
+                }
+            }
+            return fd;
+        },
+        .NOENT => return error.FileNotFound,
+        .EXIST => return error.PathAlreadyExists,
+        .LOOP, .NOTDIR => return error.SymlinkBlocked,
+        .ACCES, .PERM => return error.AccessDenied,
+        else => return error.OpenFailed,
+    }
+}
+
+pub fn renameAt(old_dirfd: posix.fd_t, old_name: []const u8, new_dirfd: posix.fd_t, new_name: []const u8) !void {
+    var old_buf: [std.fs.max_name_bytes + 1]u8 = undefined;
+    var new_buf: [std.fs.max_name_bytes + 1]u8 = undefined;
+    if (old_name.len == 0 or old_name.len >= old_buf.len or new_name.len == 0 or new_name.len >= new_buf.len) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, old_name, '/') != null or std.mem.indexOfScalar(u8, new_name, '/') != null) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, old_name, 0) != null or std.mem.indexOfScalar(u8, new_name, 0) != null) return error.InvalidPath;
+    @memcpy(old_buf[0..old_name.len], old_name);
+    old_buf[old_name.len] = 0;
+    @memcpy(new_buf[0..new_name.len], new_name);
+    new_buf[new_name.len] = 0;
+    const rc = linux.renameat(old_dirfd, old_buf[0..old_name.len :0], new_dirfd, new_buf[0..new_name.len :0]);
+    if (linux.errno(rc) != .SUCCESS) return error.RenameFailed;
+}
+
+pub fn unlinkAt(dirfd: posix.fd_t, name: []const u8) void {
+    var name_buf: [std.fs.max_name_bytes + 1]u8 = undefined;
+    if (name.len == 0 or name.len >= name_buf.len or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.indexOfScalar(u8, name, 0) != null) return;
+    @memcpy(name_buf[0..name.len], name);
+    name_buf[name.len] = 0;
+    _ = linux.unlinkat(dirfd, name_buf[0..name.len :0], 0);
+}
+
+pub fn fchmodAtStrict(dirfd: posix.fd_t, name: []const u8, mode: u32) !void {
+    var name_buf: [std.fs.max_name_bytes + 1]u8 = undefined;
+    if (name.len == 0 or name.len >= name_buf.len or std.mem.indexOfScalar(u8, name, '/') != null or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidPath;
+    @memcpy(name_buf[0..name.len], name);
+    name_buf[name.len] = 0;
+    const rc = linux.fchmodat(dirfd, name_buf[0..name.len :0], mode & 0o777);
+    if (linux.errno(rc) != .SUCCESS) return error.ChmodFailed;
 }
 
 pub const FileLock = struct {
@@ -267,18 +460,18 @@ pub const FileLock = struct {
 
     fd: posix.fd_t,
 
-    pub fn acquire(allocator: std.mem.Allocator, path: []const u8) ?FileLock {
-        const lock_path = std.fmt.allocPrint(allocator, "{s}.lock", .{path}) catch return null;
+    pub fn acquireStrict(allocator: std.mem.Allocator, path: []const u8) !FileLock {
+        const lock_path = try std.fmt.allocPrint(allocator, "{s}.lock", .{path});
         defer allocator.free(lock_path);
         var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (lock_path.len == 0 or lock_path.len >= stack_buf.len or std.mem.indexOfScalar(u8, lock_path, 0) != null) return null;
+        if (lock_path.len == 0 or lock_path.len >= stack_buf.len or std.mem.indexOfScalar(u8, lock_path, 0) != null) return error.NameTooLong;
         @memcpy(stack_buf[0..lock_path.len], lock_path);
         stack_buf[lock_path.len] = 0;
         const path_z: [*:0]const u8 = stack_buf[0..lock_path.len :0];
         const rc = linux.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
-        if (linux.errno(rc) != .SUCCESS) return null;
+        if (linux.errno(rc) != .SUCCESS) return error.LockFailed;
         const fd: posix.fd_t = @intCast(rc);
-        const deadline = monoMs() + 500;
+        const deadline = monoMs() + 1500;
         while (true) {
             const frc = linux.flock(fd, LOCK_EX | LOCK_NB);
             const e = linux.errno(frc);
@@ -289,9 +482,13 @@ pub const FileLock = struct {
                 continue;
             }
             closeFd(fd);
-            return null;
+            return error.LockTimeout;
         }
         return .{ .fd = fd };
+    }
+
+    pub fn acquire(allocator: std.mem.Allocator, path: []const u8) ?FileLock {
+        return acquireStrict(allocator, path) catch null;
     }
 
     pub fn release(self: FileLock) void {
@@ -302,17 +499,27 @@ pub const FileLock = struct {
 
 pub fn killAndReap(pid: posix.pid_t) void {
     if (pid <= 1) return;
+    const WEXITED: usize = 4;
+    const WNOHANG: usize = 1;
+    const WNOWAIT: usize = 0x01000000;
+    var si: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
+    const probe0 = linux.syscall5(.waitid, 1, @intCast(pid), @intFromPtr(&si), WEXITED | WNOHANG | WNOWAIT, 0);
+    if (linux.errno(probe0) == .CHILD) return;
     var status: i32 = 0;
-    const rc0 = linux.waitpid(pid, &status, linux.W.NOHANG);
-    const e0 = linux.errno(rc0);
-    if (e0 == .CHILD or (e0 == .SUCCESS and rc0 == pid)) return;
+    if (linux.errno(probe0) == .SUCCESS and @backingInt(si.signo) != 0) {
+        _ = linux.kill(-pid, posix.SIG.KILL);
+        _ = linux.waitpid(pid, &status, linux.W.NOHANG);
+        return;
+    }
     _ = linux.kill(-pid, posix.SIG.TERM);
     _ = linux.kill(pid, posix.SIG.TERM);
     var tries: usize = 0;
     while (tries < 5) : (tries += 1) {
-        const rc = linux.waitpid(pid, &status, linux.W.NOHANG);
-        const e = linux.errno(rc);
-        if (e == .CHILD or (e == .SUCCESS and rc == pid)) return;
+        si = std.mem.zeroes(linux.siginfo_t);
+        const prc = linux.syscall5(.waitid, 1, @intCast(pid), @intFromPtr(&si), WEXITED | WNOHANG | WNOWAIT, 0);
+        const pe = linux.errno(prc);
+        if (pe == .CHILD) return;
+        if (pe == .SUCCESS and @backingInt(si.signo) != 0) break;
         sleepMs(5);
     }
     _ = linux.kill(-pid, posix.SIG.KILL);
@@ -355,37 +562,70 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: 
     return std.Io.Dir.cwd().readFileAlloc(io(), path, allocator, .limited(max_bytes));
 }
 
+pub fn mkdirpNoFollow(path: []const u8) !void {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+    const is_abs = path[0] == '/';
+    const start_z: [*:0]const u8 = if (is_abs) "/" else ".";
+    const start_rc = linux.open(start_z, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(start_rc) != .SUCCESS) return error.OpenFailed;
+    var cur_fd: posix.fd_t = @intCast(start_rc);
+    defer closeFd(cur_fd);
+
+    var it = std.mem.splitScalar(u8, if (is_abs) path[1..] else path, '/');
+    var seg_buf: [std.fs.max_name_bytes + 1]u8 = undefined;
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..") or seg.len >= seg_buf.len) return error.InvalidPath;
+        @memcpy(seg_buf[0..seg.len], seg);
+        seg_buf[seg.len] = 0;
+        const seg_z: [*:0]const u8 = seg_buf[0..seg.len :0];
+        var next_rc = linux.openat(cur_fd, seg_z, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        if (linux.errno(next_rc) == .NOENT) {
+            const mrc = linux.mkdirat(cur_fd, seg_z, 0o755);
+            const me = linux.errno(mrc);
+            if (me != .SUCCESS and me != .EXIST) return error.AccessDenied;
+            next_rc = linux.openat(cur_fd, seg_z, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        }
+        switch (linux.errno(next_rc)) {
+            .SUCCESS => {},
+            .LOOP, .NOTDIR => return error.SymlinkBlocked,
+            .ACCES, .PERM => return error.AccessDenied,
+            else => return error.OpenFailed,
+        }
+        closeFd(cur_fd);
+        cur_fd = @intCast(next_rc);
+    }
+}
+
 pub fn writeFileAtomic(allocator: std.mem.Allocator, path: []const u8, data: []const u8, mode: u32) !void {
     const safe_mode = mode & 0o777;
     if (lstatPath(path)) |existing| {
         if (existing.isLink() or existing.isSock() or existing.isDir()) return error.AccessDenied;
     }
     if (std.fs.path.dirname(path)) |parent| {
-        try mkdirp(parent);
+        mkdirpNoFollow(parent) catch |err| switch (err) {
+            error.SymlinkBlocked => return error.AccessDenied,
+            else => return err,
+        };
     }
+    var pinned = try pinParentDirNoFollow(allocator, path);
+    defer pinned.deinit(allocator);
+
     var rand_bytes: [8]u8 = undefined;
     randomBytes(&rand_bytes);
-    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp.{d}.{x}", .{
-        path,
+    const tmp_name = try std.fmt.allocPrint(allocator, ".knot-wr-{d}-{x}.tmp", .{
         getPid(),
         std.mem.readInt(u64, &rand_bytes, .big),
     });
-    defer allocator.free(tmp);
+    defer allocator.free(tmp_name);
 
-    var tmp_z_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (tmp.len >= tmp_z_buf.len) return error.NameTooLong;
-    @memcpy(tmp_z_buf[0..tmp.len], tmp);
-    tmp_z_buf[tmp.len] = 0;
-    const tmp_z: [*:0]const u8 = tmp_z_buf[0..tmp.len :0];
-
-    const open_rc = linux.open(
-        tmp_z,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+    const fd = try openAtNoFollow(
+        pinned.dirfd,
+        tmp_name,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true },
         safe_mode,
     );
-    if (linux.errno(open_rc) != .SUCCESS) return error.OpenFailed;
-    const fd: posix.fd_t = @intCast(open_rc);
-    errdefer deleteFile(tmp);
+    errdefer unlinkAt(pinned.dirfd, tmp_name);
 
     {
         defer closeFd(fd);
@@ -394,7 +634,7 @@ pub fn writeFileAtomic(allocator: std.mem.Allocator, path: []const u8, data: []c
         _ = linux.fsync(fd);
     }
 
-    try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io());
+    try renameAt(pinned.dirfd, tmp_name, pinned.dirfd, pinned.base);
 }
 
 pub fn deleteFile(path: []const u8) void {
@@ -457,12 +697,16 @@ pub fn readAllFd(allocator: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize)
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var tmp: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &tmp);
     while (out.items.len < max_bytes) {
-        const n = try readSomeFd(fd, &tmp);
-        if (n == 0) break;
-        const take = @min(n, max_bytes - out.items.len);
-        try out.appendSlice(allocator, tmp[0..take]);
+        const want = @min(tmp.len, max_bytes - out.items.len);
+        const n = try readSomeFd(fd, tmp[0..want]);
+        if (n == 0) return out.toOwnedSlice(allocator);
+        try out.appendSlice(allocator, tmp[0..n]);
     }
+    var extra: [1]u8 = undefined;
+    defer std.crypto.secureZero(u8, &extra);
+    if ((try readSomeFd(fd, &extra)) > 0) return error.FileTooLarge;
     return out.toOwnedSlice(allocator);
 }
 

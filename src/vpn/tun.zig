@@ -80,8 +80,12 @@ pub const VpnEngine = struct {
             _ = linux.fcntl(tun.fd, posix.F.SETFL, cur | 0o4000);
         }
 
-        // Drop all capabilities (including CAP_NET_ADMIN) immediately after configuring the TUN device.
-        compat.dropAllCaps();
+        // Drop CAP_NET_ADMIN immediately after configuring TUN; retain UID-switch caps if running as UID 0.
+        if (compat.getUid() == 0 or linux.geteuid() == 0) {
+            compat.dropCapsKeepUidSwitch();
+        } else {
+            compat.dropAllCaps();
+        }
 
         var routes = routes_mod.RouteTable.init(allocator);
         routes.local_ipv4 = local_ipv4;
@@ -137,6 +141,9 @@ pub const VpnEngine = struct {
             const mid = route.mesh_id orelse return false;
             const m = ms.findMeshById(mid) orelse return false;
             if (!m.hostCapAllows("vpn")) return false;
+            const p = m.roster.findPeerByDid(route.peer_did) orelse return false;
+            if (!p.isActive(compat.nowSec())) return false;
+            if (sess.has_peer_pq_pub and !p.matchesPqPub(sess.peer_pq_pub)) return false;
             if (!m.roster.evaluateAccess(mgr.config, mgr.identity.did, route.peer_did, "vpn").allowed) return false;
         } else {
             if (!mgr.allowsOutbound(route.peer_did, "vpn")) return false;
@@ -179,6 +186,23 @@ pub const VpnEngine = struct {
         const dst_ip: [4]u8 = pkt[16..20].*;
         if (isMartianIpv4(src_ip) or isMartianIpv4(dst_ip)) return;
 
+        // Verify source IP owns the longest-prefix-match route for this authenticated peer and its owning mesh allows vpn.
+        const src_route = self.routes.lookupRoute(src_ip) orelse return;
+        if (!std.mem.eql(u8, src_route.peer_did, session.peer_did)) return;
+        if (src_route.is_exit) {
+            if (isOverlayOrPrivateIpv4(src_ip, self.routes.local_overlay_net, self.routes.local_overlay_prefix)) return;
+        }
+        var src_mesh_owned = true;
+        if (mgr.mesh_store) |ms| {
+            const mid = src_route.mesh_id orelse return;
+            const m = ms.findMeshById(mid) orelse return;
+            src_mesh_owned = m.owned;
+            const pq_opt: ?[qs.PQ_PUB_LEN]u8 = if (session.has_peer_pq_pub) session.peer_pq_pub else null;
+            if (!ms.evaluateInboundInMeshForPq(mgr.config, m, session.peer_did, pq_opt, "vpn").allowed) return;
+        } else {
+            if (!mgr.allowsInbound(session.peer_did, "vpn")) return;
+        }
+
         const local_ip: [4]u8 = self.local_ipv4 orelse blk: {
             if (mgr.findPeerByDid(mgr.identity.did)) |me| {
                 if (wire.parseIpv4Literal(me.overlay_ipv4)) |lip| break :blk lip;
@@ -187,21 +211,16 @@ pub const VpnEngine = struct {
         };
         if (std.mem.eql(u8, &src_ip, &local_ip)) return;
         if (!std.mem.eql(u8, &dst_ip, &local_ip)) {
-            if (!mgr.config.vpn.exit_node and !routes_mod.matchesAnySubnet(dst_ip, mgr.config.vpn.subnets.items)) return;
-            if (self.routes.lookupIpv4(dst_ip)) |dst_owner| {
-                if (std.mem.eql(u8, dst_owner, session.peer_did)) return;
+            // Only owned meshes may forward traffic beyond this host's local overlay IP.
+            if (!src_mesh_owned) return;
+            const matched_subnet = routes_mod.matchesAnySubnet(dst_ip, mgr.config.vpn.subnets.items);
+            if (!mgr.config.vpn.exit_node and !matched_subnet) return;
+            if (isCgnatOrOverlayIpv4(dst_ip, self.routes.local_overlay_net, self.routes.local_overlay_prefix)) return;
+            if (!matched_subnet and isPrivateLanIpv4(dst_ip)) return;
+            if (self.routes.lookupRoute(dst_ip)) |dst_route| {
+                if (std.mem.eql(u8, dst_route.peer_did, session.peer_did)) return;
+                if (src_route.mesh_id != null and dst_route.mesh_id != null and !std.mem.eql(u8, src_route.mesh_id.?, dst_route.mesh_id.?)) return;
             }
-        }
-
-        // Verify source IP owns the longest-prefix-match route for this authenticated peer and its owning mesh allows vpn.
-        const src_route = self.routes.lookupRoute(src_ip) orelse return;
-        if (!std.mem.eql(u8, src_route.peer_did, session.peer_did)) return;
-        if (mgr.mesh_store) |ms| {
-            const mid = src_route.mesh_id orelse return;
-            const m = ms.findMeshById(mid) orelse return;
-            if (!ms.evaluateInboundInMesh(mgr.config, m, session.peer_did, "vpn").allowed) return;
-        } else {
-            if (!mgr.allowsInbound(session.peer_did, "vpn")) return;
         }
 
         if (self.tun.live and self.tun.fd >= 0) {
@@ -217,7 +236,29 @@ pub const VpnEngine = struct {
 fn isMartianIpv4(ip: [4]u8) bool {
     if (ip[0] == 0 or ip[0] == 127 or ip[0] >= 224) return true;
     if (ip[0] == 169 and ip[1] == 254) return true;
+    if (ip[0] == 192 and ip[1] == 0 and ip[2] == 0) return true;
     return false;
+}
+
+fn isPrivateLanIpv4(ip: [4]u8) bool {
+    if (ip[0] == 10) return true;
+    if (ip[0] == 172 and (ip[1] >= 16 and ip[1] <= 31)) return true;
+    if (ip[0] == 192 and ip[1] == 168) return true;
+    if (ip[0] == 198 and (ip[1] == 18 or ip[1] == 19)) return true;
+    return false;
+}
+
+fn isCgnatOrOverlayIpv4(ip: [4]u8, ov_net: [4]u8, ov_prefix: u8) bool {
+    if (ip[0] == 100 and (ip[1] & 0xC0) == 64) return true;
+    if (ov_prefix == 0) return false;
+    const mask: u32 = if (ov_prefix >= 32) 0xFFFFFFFF else (@as(u32, 0xFFFFFFFF) << @intCast(32 - ov_prefix));
+    const ip_u = std.mem.readInt(u32, &ip, .big);
+    const net_u = std.mem.readInt(u32, &ov_net, .big);
+    return (ip_u & mask) == (net_u & mask);
+}
+
+fn isOverlayOrPrivateIpv4(ip: [4]u8, ov_net: [4]u8, ov_prefix: u8) bool {
+    return isCgnatOrOverlayIpv4(ip, ov_net, ov_prefix) or isPrivateLanIpv4(ip);
 }
 
 fn buildTestIpv4Packet(src: [4]u8, dst: [4]u8, payload: []const u8, out: []u8) []u8 {

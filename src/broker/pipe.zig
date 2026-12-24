@@ -30,7 +30,10 @@ pub const ActivePipeStream = struct {
     rx_buf: std.ArrayList(u8) = .empty,
     pending_in: std.ArrayList(u8) = .empty,
     child: ?sandbox_mod.ChildProcess = null,
+    quic_eof: bool = false,
     remote_eof_sent: bool = false,
+    child_exited: bool = false,
+    child_exited_ms: i64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, session: *qs.PeerSession, stream_id: u64) !*ActivePipeStream {
         const s = try allocator.create(ActivePipeStream);
@@ -126,12 +129,11 @@ pub const ActivePipeStream = struct {
         }
 
         var tmp: [16384]u8 = undefined;
-        var stream_eof = false;
         var rounds: usize = 0;
-        while (rounds < 16) : (rounds += 1) {
+        while (rounds < 16 and !self.quic_eof) : (rounds += 1) {
             if (self.state == .streaming and self.pending_in.items.len > 0) break;
             const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
-                if (err == error.StreamClosed) stream_eof = true;
+                if (err == error.StreamClosed) self.quic_eof = true;
                 break;
             };
             if (n == 0) break;
@@ -179,11 +181,15 @@ pub const ActivePipeStream = struct {
                 if (self.rx_buf.items.len > 0) {
                     if (self.child) |*c| {
                         const wr_fd = if (self.transport == .fd) c.pipe_fd else c.stdin_fd;
-                        if (wr_fd >= 0) _ = self.writeOrBufferIn(wr_fd, self.rx_buf.items);
+                        if (wr_fd >= 0 and !self.writeOrBufferIn(wr_fd, self.rx_buf.items)) {
+                            self.session.transport.closeStream(self.stream_id) catch {};
+                            self.state = .done;
+                            return false;
+                        }
                     }
                     self.rx_buf.clearRetainingCapacity();
                 }
-            } else if (stream_eof) {
+            } else if (self.quic_eof) {
                 self.session.transport.closeStream(self.stream_id) catch {};
                 self.state = .done;
                 return false;
@@ -191,7 +197,7 @@ pub const ActivePipeStream = struct {
         }
 
         if (self.state == .streaming) {
-            if (stream_eof and self.pending_in.items.len == 0 and !self.remote_eof_sent) {
+            if (self.quic_eof and self.pending_in.items.len == 0 and !self.remote_eof_sent) {
                 self.remote_eof_sent = true;
                 if (self.child) |*c| {
                     if (self.transport == .fd) {
@@ -236,23 +242,20 @@ pub const ActivePipeStream = struct {
                         self.session.sendOnStreamNonblock(self.stream_id, tmp[0..rc]) catch break;
                     }
                 }
-                if (c.pollExit() != null) {
-                    if (rd_fd_ptr.* >= 0) {
-                        var fin_r: usize = 0;
-                        while (fin_r < 64) : (fin_r += 1) {
-                            const avail = self.session.streamWritableBytes(self.stream_id);
-                            if (avail == 0) break;
-                            const cap = @min(tmp.len, avail);
-                            const rc = linux.read(rd_fd_ptr.*, &tmp, cap);
-                            if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                            self.last_active_ms = now;
-                            self.session.sendOnStreamNonblock(self.stream_id, tmp[0..rc]) catch break;
+                if (!self.child_exited and c.pollExit() != null) {
+                    self.child_exited = true;
+                    self.child_exited_ms = now;
+                }
+                if (self.child_exited) {
+                    const drain_expired = (now - self.child_exited_ms) > 10_000;
+                    if (rd_fd_ptr.* < 0 or drain_expired) {
+                        if (rd_fd_ptr.* >= 0) {
+                            compat.closeFd(rd_fd_ptr.*);
+                            rd_fd_ptr.* = -1;
                         }
-                        compat.closeFd(rd_fd_ptr.*);
-                        rd_fd_ptr.* = -1;
+                        self.session.transport.closeStream(self.stream_id) catch {};
+                        self.state = .done;
                     }
-                    self.session.transport.closeStream(self.stream_id) catch {};
-                    self.state = .done;
                 }
             }
         }
@@ -293,10 +296,11 @@ pub const ActivePipeStream = struct {
 
         var cap_buf: [160]u8 = undefined;
         const cap = try std.fmt.bufPrint(&cap_buf, "pipe:{s}", .{tool_name});
-        if (!mgr.allowsInbound(self.session.peer_did, cap)) return error.AccessDenied;
+        const auth = mgr.evaluateInboundWithContextForSession(self.session, cap);
+        if (!auth.decision.allowed) return error.AccessDenied;
         if (self.auth_cap) |old| self.allocator.free(old);
         self.auth_cap = try self.allocator.dupe(u8, cap);
-        const peer = mgr.findPeerByDid(self.session.peer_did);
+        const peer = auth.peer;
         if (peer == null and !self.session.isIntroSession()) return error.AccessDenied;
 
         var argv: std.ArrayList([]const u8) = .empty;

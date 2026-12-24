@@ -116,10 +116,23 @@ local function decode_json(str)
         elseif e == 'f' then out[#out + 1] = '\f'
         elseif e == 'u' then
           local hex = str:sub(pos + 1, pos + 4)
+          if not hex:match("^%x%x%x%x$") then error("bad \\u escape") end
           pos = pos + 4
-          local code = tonumber(hex, 16) or error("bad \\u escape")
-          out[#out + 1] = (code < 256) and string.char(code)
-            or (utf8 and utf8.char(code) or "?")
+          local code = tonumber(hex, 16)
+          if code >= 0xD800 and code <= 0xDFFF then error("unsupported surrogate \\u escape") end
+          if code < 128 then
+            out[#out + 1] = string.char(code)
+          elseif utf8 and utf8.char then
+            out[#out + 1] = utf8.char(code)
+          elseif code < 0x800 then
+            out[#out + 1] = string.char(0xC0 + math.floor(code / 64), 0x80 + (code % 64))
+          else
+            out[#out + 1] = string.char(
+              0xE0 + math.floor(code / 4096),
+              0x80 + (math.floor(code / 64) % 64),
+              0x80 + (code % 64)
+            )
+          end
         else out[#out + 1] = e end
       else
         out[#out + 1] = c
@@ -211,15 +224,77 @@ local function exactly(handle, n)
   return table.concat(parts)
 end
 
+local function has_dotdot(p)
+  for seg in p:gmatch("[^/]+") do
+    if seg == ".." then return true end
+  end
+  return false
+end
+
+local function norm_path(p)
+  p = p:gsub("/+", "/")
+  repeat
+    local n
+    p, n = p:gsub("/%./", "/")
+  until n == 0
+  p = p:gsub("/%.$", "")
+  if #p == 0 then return "/" end
+  if #p > 1 then p = p:gsub("/+$", "") end
+  return p
+end
+
+local function random_hex(nbytes)
+  local ur = io.open("/dev/urandom", "rb")
+  if not ur then return nil end
+  local raw = ur:read(nbytes)
+  ur:close()
+  if not raw or #raw ~= nbytes then return nil end
+  return (raw:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
+local function is_shared_dir(d)
+  d = norm_path(d)
+  return d == "/tmp" or d == "/var/tmp" or d == "/dev/shm"
+    or d == "/run" or d == "/run/knot"
+    or d == "/var/run" or d == "/var/run/knot"
+    or d == "/"
+end
+
+local function write_private_rpc_file(sock_path, req_json)
+  local dirs = {}
+  local xdg = os.getenv("XDG_RUNTIME_DIR")
+  if xdg and #xdg > 0 and xdg:sub(1, 1) == "/" and not has_dotdot(xdg) then
+    local xd = norm_path(xdg)
+    if not is_shared_dir(xd) then dirs[#dirs + 1] = xd end
+  end
+  local sdir = norm_path(sock_path):match("^(.*)/[^/]+$")
+  if sdir and #sdir > 0 and sdir:sub(1, 1) == "/" and not has_dotdot(sdir) and not is_shared_dir(sdir) then
+    dirs[#dirs + 1] = sdir
+  end
+  local token = random_hex(16)
+  if not token then return nil end
+  for _, dir in ipairs(dirs) do
+    local name = string.format("%s/.knot-rpc-%s.tmp", dir, token)
+    local f = io.open(name, "wb")
+    if f then
+      local ok = f:write(req_json)
+      f:close()
+      if ok then return name end
+      os.remove(name)
+    end
+  end
+  return nil
+end
+
 local function send_request(sock_path, req_json, timeout_ms)
-  if type(sock_path) ~= "string" or #sock_path == 0 or sock_path:find("\0", 1, true) then
+  if type(sock_path) ~= "string" or #sock_path == 0 or sock_path:find("\0", 1, true) or has_dotdot(sock_path) then
     return nil, "invalid knot socket path"
   end
   if type(req_json) ~= "string" or req_json:find("\0", 1, true) then
     return nil, "invalid knot rpc payload"
   end
   local self_sock = _G.knot and _G.knot.__self_socket
-  if self_sock and sock_path == self_sock then
+  if self_sock and norm_path(sock_path) == norm_path(self_sock) then
     return nil, "refusing to connect to own socket"
   end
 
@@ -238,19 +313,25 @@ local function send_request(sock_path, req_json, timeout_ms)
     return body
   end
 
-  if _G.oslo and type(_G.oslo.run) == "function" then
-    local res = _G.oslo.run({ "knot", "_rpc", "--socket", sock_path, req_json, capture = true })
-    if type(res) == "table" and (res.out or res.stdout) then return res.out or res.stdout end
-    if type(res) == "string" then return res end
+  local tmp_file = write_private_rpc_file(sock_path, req_json)
+  if not tmp_file then
+    return nil, "no secure transport or private runtime directory available"
   end
   local function shell_quote(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
   end
-  local cmd = "knot _rpc --socket " .. shell_quote(sock_path) .. " " .. shell_quote(req_json)
+  local cmd = "knot _rpc --socket " .. shell_quote(sock_path) .. " --stdin < " .. shell_quote(tmp_file)
   local fh = io.popen(cmd, "r")
-  if not fh then return nil, "no transport available" end
-  local out = fh:read("*a")
+  if not fh then
+    os.remove(tmp_file)
+    return nil, "no transport available"
+  end
+  local out = fh:read(MAX_FRAME + 1)
   fh:close()
+  os.remove(tmp_file)
+  if out and #out > MAX_FRAME then
+    return nil, "reply frame exceeds 4 MiB"
+  end
   return out
 end
 
@@ -265,7 +346,11 @@ function M.sockets(opts)
 end
 
 function M.connect(opts)
-  opts = type(opts) == "table" and opts or {}
+  if type(opts) == "string" then
+    opts = { path = opts }
+  elseif type(opts) ~= "table" then
+    opts = {}
+  end
   local sock_path = opts.path or opts.socket or default_socket_path()
   local timeout_ms = opts.timeout_ms
 
@@ -283,8 +368,12 @@ function M.connect(opts)
     if not resp.ok then
       return nil, resp.error or "knot refused the call"
     end
-    local n = resp.n or (resp.result and #resp.result or 0)
-    return table.unpack(resp.result or {}, 1, n)
+    local res = type(resp.result) == "table" and resp.result or {}
+    local n = type(resp.n) == "number" and math.floor(resp.n) or #res
+    if n < 0 then n = 0 end
+    if n > #res then n = #res end
+    if n > 64 then n = 64 end
+    return table.unpack(res, 1, n)
   end
 
   return setmetatable({

@@ -104,6 +104,7 @@ const BridgedUnixStream = struct {
     sess_key: u64,
     sid: u64,
     pending_to_cfd: std.ArrayList(u8) = .empty,
+    pending_to_quic: std.ArrayList(u8) = .empty,
     cfd_eof: bool = false,
     quic_eof: bool = false,
     half_closed_ms: i64 = 0,
@@ -112,12 +113,13 @@ const BridgedUnixStream = struct {
     fn deinit(self: *BridgedUnixStream, allocator: std.mem.Allocator) void {
         compat.closeFd(self.cfd);
         self.pending_to_cfd.deinit(allocator);
+        self.pending_to_quic.deinit(allocator);
     }
 };
 
 const IpcClient = struct {
     const MAX_REQ_BYTES: usize = 64 * 1024;
-    const MAX_TX_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_TX_BYTES: usize = 8 * 1024 * 1024;
     const PARTIAL_TIMEOUT_MS: i64 = 2_000;
     const IDLE_TIMEOUT_MS: i64 = 15_000;
 
@@ -125,6 +127,7 @@ const IpcClient = struct {
     uid: u32,
     rx_buf: std.ArrayList(u8) = .empty,
     tx_buf: std.ArrayList(u8) = .empty,
+    rx_eof: bool = false,
     last_active_ms: i64,
     req_start_ms: i64 = 0,
 
@@ -225,8 +228,25 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
             continue;
         }
 
-        // 1. Local CLI Unix fd -> remote QUIC stream.
-        if (!b.cfd_eof) {
+        // 1. Local CLI Unix fd -> remote QUIC stream (flush any pipelined bytes first).
+        if (b.pending_to_quic.items.len > 0) {
+            const avail = sess.streamWritableBytes(b.sid);
+            if (avail > 0) {
+                const take = @min(b.pending_to_quic.items.len, avail);
+                sess.sendOnStreamNonblock(b.sid, b.pending_to_quic.items[0..take]) catch {
+                    b.cfd_eof = true;
+                    b.pending_to_quic.clearRetainingCapacity();
+                    if (b.half_closed_ms == 0) b.half_closed_ms = now;
+                };
+                if (!b.cfd_eof) {
+                    b.last_active_ms = now;
+                    const rem = b.pending_to_quic.items.len - take;
+                    if (rem > 0) std.mem.copyForwards(u8, b.pending_to_quic.items[0..rem], b.pending_to_quic.items[take..]);
+                    b.pending_to_quic.items.len = rem;
+                }
+            }
+        }
+        if (!b.cfd_eof and b.pending_to_quic.items.len == 0) {
             var rounds: usize = 0;
             while (rounds < 8) : (rounds += 1) {
                 const avail = sess.streamWritableBytes(b.sid);
@@ -319,8 +339,13 @@ fn ensurePeerSession(
     disp: *dispatcher.StreamDispatcher,
     peer_q: []const u8,
     allow_raw_dial: bool,
+    timeout_ms: u32,
+    bridged: ?*std.ArrayList(BridgedUnixStream),
 ) !*qs.PeerSession {
     if (mgr.findSessionByNameOrDid(peer_q)) |s| return s;
+    const budget_ms: i64 = @max(@as(i64, timeout_ms), 500);
+    const overall_deadline = compat.monoMs() + budget_ms;
+
     if (mgr.findPeer(peer_q)) |peer| {
         const peer_did = try allocator.dupe(u8, peer.did);
         defer allocator.free(peer_did);
@@ -328,28 +353,37 @@ fn ensurePeerSession(
         defer if (first_ep) |ep| allocator.free(ep);
 
         if (first_ep) |ep| {
-            if (mgr.dialExpected(ep, peer_did, null, 2500)) |s| return s else |_| {}
+            const rem = overall_deadline - compat.monoMs();
+            if (rem > 100) {
+                const d_ms: u32 = @intCast(@min(rem, 1500));
+                if (mgr.dialExpected(ep, peer_did, null, d_ms)) |s| return s else |_| {}
+            }
         }
-        if (disp.relay_client.triggerPunch(mgr, &disp.ice_mgr, peer_did)) |_| {
-            const deadline = compat.monoMs() + 3500;
-            while (compat.monoMs() < deadline) {
-                try mgr.tick(15);
-                disp.tick(mgr);
-                if (mgr.findSessionByDid(peer_did)) |s| return s;
-            }
-        } else |_| {}
-        // Direct ICE failed or timed out: fall back to blind E2E relay tunnel through gate.
-        if (disp.relay_client.initiateBridge(mgr, peer_did)) |_| {
-            const rdl = compat.monoMs() + 4000;
-            while (compat.monoMs() < rdl) {
-                try mgr.tick(15);
-                disp.tick(mgr);
-                if (mgr.findSessionByDid(peer_did)) |s| return s;
-            }
-        } else |_| {}
+        if (compat.monoMs() < overall_deadline) {
+            if (disp.relay_client.triggerPunch(mgr, &disp.ice_mgr, peer_did)) |_| {
+                const deadline = @min(overall_deadline, compat.monoMs() + 2000);
+                while (compat.monoMs() < deadline) {
+                    try mgr.tick(15);
+                    disp.tick(mgr);
+                    if (bridged) |b| pumpBridgedStreams(allocator, mgr, b);
+                    if (mgr.findSessionByDid(peer_did)) |s| return s;
+                }
+            } else |_| {}
+        }
+        if (compat.monoMs() < overall_deadline) {
+            if (disp.relay_client.initiateBridge(mgr, peer_did)) |_| {
+                while (compat.monoMs() < overall_deadline) {
+                    try mgr.tick(15);
+                    disp.tick(mgr);
+                    if (bridged) |b| pumpBridgedStreams(allocator, mgr, b);
+                    if (mgr.findSessionByDid(peer_did)) |s| return s;
+                }
+            } else |_| {}
+        }
     }
-    if (allow_raw_dial and !std.mem.startsWith(u8, peer_q, "did:") and std.mem.indexOfScalar(u8, peer_q, ':') != null) {
-        return try mgr.dial(peer_q, null, 3000);
+    const rem_raw = overall_deadline - compat.monoMs();
+    if (allow_raw_dial and rem_raw > 100 and !std.mem.startsWith(u8, peer_q, "did:") and std.mem.indexOfScalar(u8, peer_q, ':') != null) {
+        return try mgr.dial(peer_q, null, @intCast(@min(rem_raw, 2500)));
     }
     return error.PeerOffline;
 }
@@ -391,10 +425,12 @@ const OpenedResolvedStream = struct {
     sid: u64,
     endpoint: []u8,
     path: []u8,
+    peer_did: []u8,
 
     fn deinit(self: *OpenedResolvedStream, allocator: std.mem.Allocator) void {
         allocator.free(self.endpoint);
         allocator.free(self.path);
+        allocator.free(self.peer_did);
     }
 };
 
@@ -416,6 +452,7 @@ fn openResolvedStream(
     cap_opt: ?[]const u8,
     allow_raw_dial: bool,
     timeout_ms: u32,
+    bridged: ?*std.ArrayList(BridgedUnixStream),
 ) !OpenedResolvedStream {
     const eff_cap = if (cap_opt) |c| (if (c.len > 0) c else defaultCapForKind(kind)) else defaultCapForKind(kind);
 
@@ -424,20 +461,24 @@ fn openResolvedStream(
             .direct => |d| {
                 const target_did = try allocator.dupe(u8, d.peer.did);
                 defer allocator.free(target_did);
-                const sess = try ensurePeerSession(allocator, mgr, disp, target_did, allow_raw_dial);
+                const sess = try ensurePeerSession(allocator, mgr, disp, target_did, allow_raw_dial, timeout_ms, bridged);
                 const sess_key = findSessionKey(mgr, sess) orelse return error.SessionNotFound;
                 const sid = try sess.transport.openStream();
                 errdefer sess.transport.closeStream(sid) catch {};
-                try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(kind)});
+                try sess.sendOnStreamNonblock(sid, &[_]u8{@backingInt(kind)});
                 const ep_str = if (sess.transport.peer_address) |pa|
                     wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, sess.peer_name)
                 else
                     try allocator.dupe(u8, sess.peer_name);
+                errdefer allocator.free(ep_str);
+                const path_s = try allocator.dupe(u8, sess.path.asStr());
+                errdefer allocator.free(path_s);
                 return .{
                     .sess_key = sess_key,
                     .sid = sid,
                     .endpoint = ep_str,
-                    .path = try allocator.dupe(u8, sess.path.asStr()),
+                    .path = path_s,
+                    .peer_did = try allocator.dupe(u8, sess.peer_did),
                 };
             },
             .bridged => |b| {
@@ -451,7 +492,7 @@ fn openResolvedStream(
                 defer allocator.free(ad_alias);
                 const ad_mode = b.ad.mode;
 
-                const hop_sess = try ensurePeerSession(allocator, mgr, disp, via_did, false);
+                const hop_sess = try ensurePeerSession(allocator, mgr, disp, via_did, false, timeout_ms, bridged);
                 const hop_key = findSessionKey(mgr, hop_sess) orelse return error.SessionNotFound;
                 if (ad_mode == .e2e) {
                     var e2e = try bridge_mod.openE2eIntroStream(allocator, mgr, hop_sess, up_mesh_id, ad_alias, eff_cap, timeout_ms);
@@ -485,12 +526,13 @@ fn openResolvedStream(
                     const e2e_key = findSessionKey(mgr, e2e_sess) orelse return error.SessionNotFound;
                     const sid = try e2e_sess.transport.openStream();
                     errdefer e2e_sess.transport.closeStream(sid) catch {};
-                    try e2e_sess.transport.sendOnStream(sid, &[_]u8{@backingInt(kind)});
+                    try e2e_sess.sendOnStreamNonblock(sid, &[_]u8{@backingInt(kind)});
                     return .{
                         .sess_key = e2e_key,
                         .sid = sid,
                         .endpoint = try std.fmt.allocPrint(allocator, "e2e via {s}", .{via_name}),
                         .path = try allocator.dupe(u8, "e2e"),
+                        .peer_did = try allocator.dupe(u8, e2e_sess.peer_did),
                     };
                 }
                 const opened = try bridge_mod.openBastionHopStream(allocator, mgr, hop_sess, .{
@@ -507,6 +549,7 @@ fn openResolvedStream(
                     .sid = opened.sid,
                     .endpoint = try std.fmt.allocPrint(allocator, "via {s}", .{via_name}),
                     .path = try std.fmt.allocPrint(allocator, "hop:{d}", .{opened.hops}),
+                    .peer_did = try allocator.dupe(u8, ""),
                 };
             },
             .explicit_chain => |ec| {
@@ -521,7 +564,7 @@ fn openResolvedStream(
                 const hop_name = try allocator.dupe(u8, hop_dir.peer.name);
                 defer allocator.free(hop_name);
 
-                const hop_sess = try ensurePeerSession(allocator, mgr, disp, hop_did, false);
+                const hop_sess = try ensurePeerSession(allocator, mgr, disp, hop_did, false, timeout_ms, bridged);
                 const hop_key = findSessionKey(mgr, hop_sess) orelse return error.SessionNotFound;
                 const opened = try bridge_mod.openBastionHopStream(allocator, mgr, hop_sess, .{
                     .op = "hop",
@@ -537,6 +580,7 @@ fn openResolvedStream(
                     .sid = opened.sid,
                     .endpoint = try std.fmt.allocPrint(allocator, "via {s}", .{hop_name}),
                     .path = try std.fmt.allocPrint(allocator, "hop:{d}", .{opened.hops}),
+                    .peer_did = try allocator.dupe(u8, ""),
                 };
             },
             .ambiguous => return error.AmbiguousPeer,
@@ -544,20 +588,24 @@ fn openResolvedStream(
         }
     }
 
-    const sess = try ensurePeerSession(allocator, mgr, disp, peer_q, allow_raw_dial);
+    const sess = try ensurePeerSession(allocator, mgr, disp, peer_q, allow_raw_dial, timeout_ms, bridged);
     const sess_key = findSessionKey(mgr, sess) orelse return error.SessionNotFound;
     const sid = try sess.transport.openStream();
     errdefer sess.transport.closeStream(sid) catch {};
-    try sess.transport.sendOnStream(sid, &[_]u8{@backingInt(kind)});
+    try sess.sendOnStreamNonblock(sid, &[_]u8{@backingInt(kind)});
     const ep_str = if (sess.transport.peer_address) |pa|
         wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, sess.peer_name)
     else
         try allocator.dupe(u8, sess.peer_name);
+    errdefer allocator.free(ep_str);
+    const path_s = try allocator.dupe(u8, sess.path.asStr());
+    errdefer allocator.free(path_s);
     return .{
         .sess_key = sess_key,
         .sid = sid,
         .endpoint = ep_str,
-        .path = try allocator.dupe(u8, sess.path.asStr()),
+        .path = path_s,
+        .peer_did = try allocator.dupe(u8, sess.peer_did),
     };
 }
 
@@ -570,17 +618,8 @@ fn tryHandleStreamOpenInner(
     caller_uid: u32,
     root_obj: std.json.ObjectMap,
 ) !void {
-    const is_admin = isAdminIpcCaller(caller_uid);
+    if (!isAdminIpcCaller(caller_uid)) return error.AccessDenied;
     if (bridged.items.len >= MAX_BRIDGED_STREAMS) return error.TooManyStreams;
-    if (!is_admin) {
-        // Reserve 16 slots for admin callers and cap each non-admin UID to 8 concurrent bridged streams.
-        if (bridged.items.len >= MAX_BRIDGED_STREAMS - 16) return error.TooManyStreams;
-        var per_uid: usize = 0;
-        for (bridged.items) |b| if (b.uid == caller_uid) {
-            per_uid += 1;
-        };
-        if (per_uid >= 8) return error.TooManyStreams;
-    }
     const arg_v = root_obj.get("arg") orelse return error.MissingArg;
     if (arg_v != .object) return error.InvalidArg;
     const peer_q = getStr(arg_v.object, "peer") orelse return error.MissingPeer;
@@ -598,7 +637,7 @@ fn tryHandleStreamOpenInner(
         if (c.len > 0 and !bridge_mod.validateKindMatchesCap(kind, c)) return error.InvalidCapability;
     }
 
-    var opened = try openResolvedStream(allocator, mgr, disp, peer_q, kind, cap_opt, is_admin, if (is_admin) 5000 else 1500);
+    var opened = try openResolvedStream(allocator, mgr, disp, peer_q, kind, cap_opt, true, 5000, bridged);
     defer opened.deinit(allocator);
     errdefer {
         if (mgr.sessions.get(opened.sess_key)) |live| live.transport.closeStream(opened.sid) catch {};
@@ -613,6 +652,8 @@ fn tryHandleStreamOpenInner(
     try wire.jsonEscapeAppend(allocator, &out, opened.endpoint);
     try out.appendSlice(allocator, ",\"path\":");
     try wire.jsonEscapeAppend(allocator, &out, opened.path);
+    try out.appendSlice(allocator, ",\"peer_did\":");
+    try wire.jsonEscapeAppend(allocator, &out, opened.peer_did);
     try out.appendSlice(allocator, "}]}");
 
     try writeIpcFrameBounded(cfd, out.items);
@@ -650,27 +691,36 @@ fn installSignalHandlers() void {
 
 fn dialConfiguredRelays(mgr: *peer_mgr.PeerManager, rt: *const lua_runtime.LuaRuntime) void {
     if (rt.config.node_role == .relay) return;
+    var dialed: usize = 0;
     for (rt.config.relays.items) |rel| {
-        _ = mgr.dial(rel, null, 800) catch {};
+        if (dialed >= 2) return;
+        _ = mgr.dial(rel, null, 500) catch {};
+        dialed += 1;
     }
     const now_sec = compat.nowSec();
     if (mgr.mesh_store) |ms| {
         for (ms.meshes.items) |m| {
+            // Never auto-dial relays advertised by untrusted foreign joined meshes.
+            if (!m.owned) continue;
             for (m.roster.peers.items) |peer| {
+                if (dialed >= 2) return;
                 if (!peer.isActive(now_sec) or peer.role != .relay) continue;
                 if (std.mem.eql(u8, peer.did, mgr.identity.did)) continue;
                 if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
-                    _ = mgr.dialExpected(peer.endpoints.items[0], peer.did, null, 1500) catch {};
+                    _ = mgr.dialExpected(peer.endpoints.items[0], peer.did, null, 600) catch {};
+                    dialed += 1;
                 }
             }
         }
         return;
     }
     for (mgr.roster.peers.items) |peer| {
+        if (dialed >= 2) return;
         if (!peer.isActive(now_sec) or peer.role != .relay) continue;
         if (std.mem.eql(u8, peer.did, mgr.identity.did)) continue;
         if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
-            _ = mgr.dialExpected(peer.endpoints.items[0], peer.did, null, 1500) catch {};
+            _ = mgr.dialExpected(peer.endpoints.items[0], peer.did, null, 600) catch {};
+            dialed += 1;
         }
     }
 }
@@ -722,12 +772,39 @@ const LuaHookCtx = struct {
     }
 };
 
+fn isValidVpnInterfaceName(name: []const u8) bool {
+    if (name.len < 4 or name.len > 15 or !std.mem.startsWith(u8, name, "knot")) return false;
+    for (name) |ch| {
+        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_' or ch == '-')) return false;
+    }
+    return true;
+}
+
+fn isSafeNonRootCidr(cidr_str: []const u8) bool {
+    const base = identity_mod.parseCidrBase(cidr_str);
+    if (base.prefix > 30) return false;
+    // Enforce per-range minimum prefix lengths so non-root TUN cannot hijack public IPv4 space.
+    if (base.a == 100 and (base.b & 0xC0) == 64) return base.prefix >= 10;
+    if (base.a == 10) return base.prefix >= 10;
+    if (base.a == 172 and (base.b >= 16 and base.b <= 31)) return base.prefix >= 12;
+    if (base.a == 192 and base.b == 168) return base.prefix >= 16;
+    return false;
+}
+
 pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !void {
     compat.setNonDumpable();
     var parsed = try cli.parse(allocator, args, &.{ "config", "listen", "dns-port", "cidr", "join", "key-fd", "as", "allow" });
     defer parsed.deinit();
 
     const userspace = parsed.hasFlag("userspace") or !parsed.hasFlag("system");
+    // Drop file capabilities BEFORE executing user-supplied Lua when TUN is not requested.
+    if (userspace and !parsed.hasFlag("tun")) {
+        if (compat.getUid() == 0 or linux.geteuid() == 0) {
+            compat.dropCapsKeepUidSwitch();
+        } else {
+            compat.dropAllCaps();
+        }
+    }
     const ephemeral = parsed.hasFlag("ephemeral");
     var p = try paths_mod.Paths.resolve(allocator, !userspace);
     defer p.deinit();
@@ -819,17 +896,27 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     const want_tun = rt.config.node_role != .relay and ((!userspace and rt.config.vpn.enable) or parsed.hasFlag("tun"));
     if (want_tun) {
-        const cidr_base = identity_mod.parseCidrBase(rt.config.vpn.cidrStr());
-        if (vpn_tun.VpnEngine.initLive(allocator, rt.config.vpn.interface, id.overlay_ipv4, cidr_base.prefix)) |ve| {
-            vpn_engine = ve;
-            vpn_engine.?.syncRoutesFromMgr(&mgr) catch {};
-            disp.vpn_engine = &vpn_engine.?;
-        } else |err| {
-            ui.printErr(allocator, "vpn tun unavailable ({s}); continuing without TUN", .{@errorName(err)});
+        if (!isValidVpnInterfaceName(rt.config.vpn.interface)) {
+            ui.printErr(allocator, "vpn tun rejected: invalid interface name (must start with 'knot')", .{});
+        } else if (compat.getUid() != 0 and !isSafeNonRootCidr(rt.config.vpn.cidrStr())) {
+            ui.printErr(allocator, "vpn tun rejected: non-root CIDR must be within CGNAT or RFC1918", .{});
+        } else {
+            const cidr_base = identity_mod.parseCidrBase(rt.config.vpn.cidrStr());
+            if (vpn_tun.VpnEngine.initLive(allocator, rt.config.vpn.interface, id.overlay_ipv4, cidr_base.prefix)) |ve| {
+                vpn_engine = ve;
+                vpn_engine.?.syncRoutesFromMgr(&mgr) catch {};
+                disp.vpn_engine = &vpn_engine.?;
+            } else |err| {
+                ui.printErr(allocator, "vpn tun unavailable ({s}); continuing without TUN", .{@errorName(err)});
+            }
         }
     }
-    // Always drop Linux capabilities (CAP_NET_ADMIN) after TUN initialization attempt.
-    compat.dropAllCaps();
+    // Always drop CAP_NET_ADMIN / CAP_DAC_OVERRIDE after TUN setup; retain only UID-switch caps when running as UID 0.
+    if (compat.getUid() == 0 or linux.geteuid() == 0) {
+        compat.dropCapsKeepUidSwitch();
+    } else {
+        compat.dropAllCaps();
+    }
     if (rt.config.vpn.dns_enable) {
         if (vpn_dns.MagicDnsServer.bind(allocator, "127.0.0.1", rt.config.vpn.dns_port, rt.config.vpn.dns_domain)) |dns_srv| {
             const cidr_base = identity_mod.parseCidrBase(rt.config.vpn.cidrStr());
@@ -990,8 +1077,11 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
             break;
         }
 
-        // Accept new local Unix-socket IPC clients (non-blocking, capped at 8, prioritizing admin callers).
-        while (client.acceptUnixVerifiedCred(ipc_fd, true, !userspace) catch null) |acc| {
+        // Accept new local Unix-socket IPC clients (non-blocking, bounded per tick, capped at 8, prioritizing admin callers).
+        var accepted_this_tick: usize = 0;
+        while (accepted_this_tick < 16) : (accepted_this_tick += 1) {
+            const maybe_acc = client.acceptUnixVerifiedCred(ipc_fd, true, !userspace) catch continue;
+            const acc = maybe_acc orelse break;
             if (ipc_clients.items.len >= 8) {
                 var evict_idx: ?usize = null;
                 if (isAdminIpcCaller(acc.uid)) {
@@ -1039,28 +1129,34 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 i += 1;
                 continue;
             }
-            var closed = false;
-            var reads: usize = 0;
-            while (reads < 8) : (reads += 1) {
-                const rc = linux.read(ic.fd, &ipc_tmp, ipc_tmp.len);
-                const e = linux.errno(rc);
-                if (e == .AGAIN or e == .INTR) break;
-                if (e != .SUCCESS or rc == 0) {
-                    closed = true;
-                    break;
+            var read_err = false;
+            if (!ic.rx_eof) {
+                var reads: usize = 0;
+                while (reads < 8) : (reads += 1) {
+                    const rc = linux.read(ic.fd, &ipc_tmp, ipc_tmp.len);
+                    const e = linux.errno(rc);
+                    if (e == .AGAIN or e == .INTR) break;
+                    if (e != .SUCCESS) {
+                        read_err = true;
+                        break;
+                    }
+                    if (rc == 0) {
+                        ic.rx_eof = true;
+                        break;
+                    }
+                    if (ic.rx_buf.items.len == 0) ic.req_start_ms = now;
+                    ic.last_active_ms = now;
+                    if (ic.rx_buf.items.len + rc > IpcClient.MAX_REQ_BYTES + 4) {
+                        read_err = true;
+                        break;
+                    }
+                    ic.rx_buf.appendSlice(allocator, ipc_tmp[0..rc]) catch {
+                        read_err = true;
+                        break;
+                    };
                 }
-                if (ic.rx_buf.items.len == 0) ic.req_start_ms = now;
-                ic.last_active_ms = now;
-                if (ic.rx_buf.items.len + rc > IpcClient.MAX_REQ_BYTES + 4) {
-                    closed = true;
-                    break;
-                }
-                ic.rx_buf.appendSlice(allocator, ipc_tmp[0..rc]) catch {
-                    closed = true;
-                    break;
-                };
             }
-            if (closed) {
+            if (read_err) {
                 ic.deinit(allocator);
                 _ = ipc_clients.orderedRemove(i);
                 continue;
@@ -1072,6 +1168,11 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 continue;
             };
             const req = maybe_req orelse {
+                if (ic.rx_eof and ic.tx_buf.items.len == 0) {
+                    ic.deinit(allocator);
+                    _ = ipc_clients.orderedRemove(i);
+                    continue;
+                }
                 i += 1;
                 continue;
             };
@@ -1080,17 +1181,35 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
             const cfd = ic.fd;
             const cuid = ic.uid;
+            const dispatch_start = compat.monoMs();
             switch (tryHandleStreamOpen(allocator, &mgr, &disp, cfd, &bridged_streams, cuid, req)) {
                 .promoted => {
+                    if (ic.rx_buf.items.len > 0 and bridged_streams.items.len > 0) {
+                        bridged_streams.items[bridged_streams.items.len - 1].pending_to_quic.appendSlice(allocator, ic.rx_buf.items) catch {};
+                    }
                     ic.rx_buf.deinit(allocator);
                     ic.tx_buf.deinit(allocator);
                     _ = ipc_clients.orderedRemove(i);
+                    const open_elapsed = compat.monoMs() - dispatch_start;
+                    if (open_elapsed > 50) {
+                        for (ipc_clients.items) |*other_ic| {
+                            other_ic.last_active_ms += open_elapsed;
+                            if (other_ic.req_start_ms > 0) other_ic.req_start_ms += open_elapsed;
+                        }
+                    }
                     continue;
                 },
                 .errored => {
                     // Close socket after stream.open error so a partial write can never desync the framing.
                     ipc_clients.items[i].deinit(allocator);
                     _ = ipc_clients.orderedRemove(i);
+                    const open_elapsed = compat.monoMs() - dispatch_start;
+                    if (open_elapsed > 50) {
+                        for (ipc_clients.items) |*other_ic| {
+                            other_ic.last_active_ms += open_elapsed;
+                            if (other_ic.req_start_ms > 0) other_ic.req_start_ms += open_elapsed;
+                        }
+                    }
                     continue;
                 },
                 .not_stream_open => {},
@@ -1100,12 +1219,28 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 try std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});
             defer allocator.free(resp);
 
-            ipc_clients.items[i].queueFrame(allocator, resp) catch {
-                ipc_clients.items[i].deinit(allocator);
-                _ = ipc_clients.orderedRemove(i);
-                continue;
+            const dispatch_elapsed = compat.monoMs() - dispatch_start;
+            if (dispatch_elapsed > 50) {
+                for (ipc_clients.items) |*other_ic| {
+                    other_ic.last_active_ms += dispatch_elapsed;
+                    if (other_ic.req_start_ms > 0) other_ic.req_start_ms += dispatch_elapsed;
+                }
+            }
+
+            ipc_clients.items[i].queueFrame(allocator, resp) catch |qerr| {
+                if (qerr == error.FrameTooLarge) {
+                    ipc_clients.items[i].queueFrame(allocator, "{\"ok\":false,\"error\":\"ResponseTooLarge\"}") catch {
+                        ipc_clients.items[i].deinit(allocator);
+                        _ = ipc_clients.orderedRemove(i);
+                        continue;
+                    };
+                } else {
+                    ipc_clients.items[i].deinit(allocator);
+                    _ = ipc_clients.orderedRemove(i);
+                    continue;
+                }
             };
-            if (!ipc_clients.items[i].flushTx(now)) {
+            if (!ipc_clients.items[i].flushTx(compat.monoMs())) {
                 ipc_clients.items[i].deinit(allocator);
                 _ = ipc_clients.orderedRemove(i);
                 continue;
@@ -1442,27 +1577,28 @@ pub fn dispatchIpcRequest(
     if (std.mem.eql(u8, call_name, "ping")) {
         const is_admin = isAdminIpcCaller(caller_uid);
         const query = if (arg_v) |a| (if (a == .string) a.string else if (a == .object) (getStr(a.object, "peer") orelse "") else "") else "";
-        const sess = if (is_admin)
-            try ensurePeerSession(allocator, mgr, disp, query, true)
-        else
-            mgr.findSessionByNameOrDid(query) orelse return error.PeerOffline;
-        const cid_key = wire.cidKey(sess.local_cid);
-        const start_ms = compat.monoMs();
-        var pbuf: [96]u8 = undefined;
-        const ping_msg = try std.fmt.bufPrint(&pbuf, "{{\"type\":\"ping\",\"ts\":{d}}}", .{start_ms});
-        try sess.sendCtrlJson(ping_msg);
-        const deadline = start_ms + (if (is_admin) @as(i64, 2500) else @as(i64, 1000));
-        var pong_sess: ?*qs.PeerSession = null;
-        while (compat.monoMs() < deadline) {
-            try mgr.tick(10);
-            disp.tick(mgr);
-            const cur = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
-            if (cur.last_pong_ms >= start_ms) {
-                pong_sess = cur;
-                break;
+        const live = if (is_admin) blk: {
+            const sess = try ensurePeerSession(allocator, mgr, disp, query, true, 2500, bridged_streams);
+            const cid_key = wire.cidKey(sess.local_cid);
+            const start_ms = compat.monoMs();
+            var pbuf: [96]u8 = undefined;
+            const ping_msg = try std.fmt.bufPrint(&pbuf, "{{\"type\":\"ping\",\"ts\":{d}}}", .{start_ms});
+            try sess.sendCtrlJson(ping_msg);
+            const deadline = start_ms + 2500;
+            var pong_sess: ?*qs.PeerSession = null;
+            while (compat.monoMs() < deadline) {
+                try mgr.tick(10);
+                disp.tick(mgr);
+                if (bridged_streams) |bs| pumpBridgedStreams(allocator, mgr, bs);
+                if (vpn_engine) |ve| ve.pumpTunOutbound(mgr);
+                const cur = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
+                if (cur.last_pong_ms >= start_ms) {
+                    pong_sess = cur;
+                    break;
+                }
             }
-        }
-        const live = pong_sess orelse return error.PingTimeout;
+            break :blk pong_sess orelse return error.PingTimeout;
+        } else mgr.findSessionByNameOrDid(query) orelse return error.PeerOffline;
         const ep_str = if (live.transport.peer_address) |pa|
             wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, live.peer_name)
         else
@@ -1777,8 +1913,8 @@ pub fn dispatchIpcRequest(
         defer tok.deinit(allocator);
 
         if (target_invites_path) |ip| {
-            const inv_lock = compat.FileLock.acquire(allocator, ip);
-            defer if (inv_lock) |l| l.release();
+            const inv_lock = try compat.FileLock.acquireStrict(allocator, ip);
+            defer inv_lock.release();
             if (invite_mod.InviteStore.load(allocator, ip)) |fresh| {
                 target_invites.deinit();
                 target_invites.* = fresh;
@@ -2055,7 +2191,7 @@ pub fn dispatchIpcRequest(
             break :blk 15_000;
         };
 
-        var opened = try openResolvedStream(allocator, mgr, disp, peer_q, .shell, "exec", isAdminIpcCaller(caller_uid), @min(timeout_ms, 5000));
+        var opened = try openResolvedStream(allocator, mgr, disp, peer_q, .shell, "exec", isAdminIpcCaller(caller_uid), @min(timeout_ms, 5000), bridged_streams);
         defer opened.deinit(allocator);
         defer if (mgr.sessions.get(opened.sess_key)) |live| live.transport.closeStream(opened.sid) catch {};
         const sess = mgr.sessions.get(opened.sess_key) orelse return error.SessionClosed;
@@ -2083,6 +2219,7 @@ pub fn dispatchIpcRequest(
         };
         var res = try link.clientExecOnStreamWithPump(allocator, mgr, sess, opened.sid, cd, cmd, .{}, timeout_ms, &pctx, ExecPumpCtx.pump);
         defer res.deinit(allocator);
+        if (res.stdout.len + res.stderr.len > 3 * 1024 * 1024) return error.ResponseTooLarge;
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -2569,4 +2706,21 @@ fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
     if (v != .string) return null;
     return v.string;
+}
+
+test "hardening: vpn interface name and non-root CIDR validation" {
+    try std.testing.expect(isValidVpnInterfaceName("knot0"));
+    try std.testing.expect(isValidVpnInterfaceName("knot_dev-1"));
+    try std.testing.expect(!isValidVpnInterfaceName("eth0"));
+    try std.testing.expect(!isValidVpnInterfaceName("knot/0"));
+    try std.testing.expect(!isValidVpnInterfaceName("knot0123456789ab"));
+
+    try std.testing.expect(isSafeNonRootCidr("100.100.0.0/16"));
+    try std.testing.expect(isSafeNonRootCidr("100.64.0.0/10"));
+    try std.testing.expect(isSafeNonRootCidr("172.16.0.0/12"));
+    try std.testing.expect(isSafeNonRootCidr("192.168.1.0/24"));
+    try std.testing.expect(!isSafeNonRootCidr("192.168.0.0/10"));
+    try std.testing.expect(!isSafeNonRootCidr("172.16.0.0/10"));
+    try std.testing.expect(!isSafeNonRootCidr("127.0.0.0/8"));
+    try std.testing.expect(!isSafeNonRootCidr("8.8.8.0/24"));
 }

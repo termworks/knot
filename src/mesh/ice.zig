@@ -38,6 +38,7 @@ pub const CheckEntry = struct {
     cand_type: libdice.CandidateType,
     priority: u32,
     attempts: u8 = 0,
+    max_attempts: u8 = 32,
     last_sent_ms: i64 = 0,
     succeeded: bool = false,
     rtt_ms: u32 = 0,
@@ -53,9 +54,23 @@ pub const PunchState = enum {
     failed,
 };
 
+pub const EphemeralIceCred = struct {
+    target_did: []u8,
+    ufrag: [8]u8,
+    pwd: [24]u8,
+    created_ms: i64,
+
+    pub fn deinit(self: *EphemeralIceCred, allocator: std.mem.Allocator) void {
+        allocator.free(self.target_did);
+        std.crypto.secureZero(u8, &self.pwd);
+    }
+};
+
 pub const PunchAttempt = struct {
     target_did: []u8,
     target_name: []u8,
+    local_ufrag: [8]u8,
+    local_pwd: [24]u8,
     remote_ufrag: []u8,
     remote_pwd: []u8,
     controlling: bool,
@@ -72,6 +87,7 @@ pub const PunchAttempt = struct {
     pub fn deinit(self: *PunchAttempt, allocator: std.mem.Allocator) void {
         allocator.free(self.target_did);
         allocator.free(self.target_name);
+        std.crypto.secureZero(u8, &self.local_pwd);
         allocator.free(self.remote_ufrag);
         allocator.free(self.remote_pwd);
         for (self.checks.items) |*c| c.deinit(allocator);
@@ -101,8 +117,6 @@ pub const MAX_PUNCH_ATTEMPTS: usize = 32;
 
 pub const IceManager = struct {
     allocator: std.mem.Allocator,
-    local_ufrag: [8]u8,
-    local_pwd: [24]u8,
     local_port: u16,
     host_candidates: std.ArrayList(libdice.Candidate) = .empty,
     srflx_ip: ?[4]u8 = null,
@@ -111,23 +125,18 @@ pub const IceManager = struct {
     nat_type: NatType = .unknown,
     srflx_dirty: bool = false,
     pending_stun: std.ArrayList(PendingStunProbe) = .empty,
+    ephemeral_creds: std.ArrayList(EphemeralIceCred) = .empty,
     punches: std.ArrayList(*PunchAttempt) = .empty,
     extra_host_ip: ?[4]u8 = null,
     allow_public_stun: bool = false,
     allow_loopback_ice: bool = false,
     stun_rl: wire.RateLimiter = wire.RateLimiter.init(12, 200),
     global_stun_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(60, 20),
+    ice_rl: wire.RateLimiter = wire.RateLimiter.init(32, 50),
 
     pub fn init(allocator: std.mem.Allocator, local_port: u16) !IceManager {
-        var raw_ufrag: [4]u8 = undefined;
-        var raw_pwd: [12]u8 = undefined;
-        compat.randomBytes(&raw_ufrag);
-        compat.randomBytes(&raw_pwd);
-
         var mgr = IceManager{
             .allocator = allocator,
-            .local_ufrag = std.fmt.bytesToHex(raw_ufrag, .lower),
-            .local_pwd = std.fmt.bytesToHex(raw_pwd, .lower),
             .local_port = local_port,
         };
         mgr.refreshHostCandidates() catch {};
@@ -139,11 +148,134 @@ pub const IceManager = struct {
         if (self.srflx_str) |s| self.allocator.free(s);
         for (self.pending_stun.items) |*p| p.deinit(self.allocator);
         self.pending_stun.deinit(self.allocator);
+        for (self.ephemeral_creds.items) |*c| c.deinit(self.allocator);
+        self.ephemeral_creds.deinit(self.allocator);
         for (self.punches.items) |p| {
             p.deinit(self.allocator);
             self.allocator.destroy(p);
         }
         self.punches.deinit(self.allocator);
+    }
+
+    pub fn pruneUntrusted(self: *IceManager, is_trusted_ctx: anytype) void {
+        var ci: usize = 0;
+        while (ci < self.ephemeral_creds.items.len) {
+            const did = self.ephemeral_creds.items[ci].target_did;
+            if (did.len > 0 and !is_trusted_ctx.isTrustedDid(did)) {
+                var old = self.ephemeral_creds.orderedRemove(ci);
+                old.deinit(self.allocator);
+            } else {
+                ci += 1;
+            }
+        }
+        var pi: usize = 0;
+        while (pi < self.punches.items.len) {
+            if (!is_trusted_ctx.isTrustedDid(self.punches.items[pi].target_did)) {
+                const old = self.punches.orderedRemove(pi);
+                old.deinit(self.allocator);
+                self.allocator.destroy(old);
+            } else {
+                pi += 1;
+            }
+        }
+    }
+
+    pub fn revokePeer(self: *IceManager, peer_did: []const u8) void {
+        var ci: usize = 0;
+        while (ci < self.ephemeral_creds.items.len) {
+            if (std.mem.eql(u8, self.ephemeral_creds.items[ci].target_did, peer_did)) {
+                var old = self.ephemeral_creds.orderedRemove(ci);
+                old.deinit(self.allocator);
+            } else {
+                ci += 1;
+            }
+        }
+        var pi: usize = 0;
+        while (pi < self.punches.items.len) {
+            if (std.mem.eql(u8, self.punches.items[pi].target_did, peer_did)) {
+                const old = self.punches.orderedRemove(pi);
+                old.deinit(self.allocator);
+                self.allocator.destroy(old);
+            } else {
+                pi += 1;
+            }
+        }
+    }
+
+    fn pruneEphemeralCreds(self: *IceManager, now_ms: i64) void {
+        var i: usize = 0;
+        while (i < self.ephemeral_creds.items.len) {
+            if (now_ms - self.ephemeral_creds.items[i].created_ms > 30_000) {
+                var old = self.ephemeral_creds.orderedRemove(i);
+                old.deinit(self.allocator);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    const IceCredPair = struct { ufrag: [8]u8, pwd: [24]u8 };
+
+    fn issueEphemeralCred(self: *IceManager, target_did: []const u8) !IceCredPair {
+        const now = compat.monoMs();
+        self.pruneEphemeralCreds(now);
+        if (target_did.len > 0) {
+            for (self.ephemeral_creds.items) |*c| {
+                if (std.mem.eql(u8, c.target_did, target_did)) {
+                    c.created_ms = now;
+                    return .{ .ufrag = c.ufrag, .pwd = c.pwd };
+                }
+            }
+        }
+        var raw_ufrag: [4]u8 = undefined;
+        var raw_pwd: [12]u8 = undefined;
+        compat.randomBytes(&raw_ufrag);
+        compat.randomBytes(&raw_pwd);
+        const ufrag = std.fmt.bytesToHex(raw_ufrag, .lower);
+        const pwd = std.fmt.bytesToHex(raw_pwd, .lower);
+        if (self.ephemeral_creds.items.len >= MAX_PUNCH_ATTEMPTS) {
+            var old = self.ephemeral_creds.orderedRemove(0);
+            old.deinit(self.allocator);
+        }
+        try self.ephemeral_creds.append(self.allocator, .{
+            .target_did = try self.allocator.dupe(u8, target_did),
+            .ufrag = ufrag,
+            .pwd = pwd,
+            .created_ms = now,
+        });
+        return .{ .ufrag = ufrag, .pwd = pwd };
+    }
+
+    fn takeEphemeralCred(self: *IceManager, target_did: []const u8) IceCredPair {
+        const now = compat.monoMs();
+        self.pruneEphemeralCreds(now);
+        for (self.ephemeral_creds.items, 0..) |c, i| {
+            if (std.mem.eql(u8, c.target_did, target_did)) {
+                var removed = self.ephemeral_creds.orderedRemove(i);
+                const out = IceCredPair{ .ufrag = removed.ufrag, .pwd = removed.pwd };
+                removed.deinit(self.allocator);
+                return out;
+            }
+        }
+        // Fallback to most recent unnamed description cred (used by direct out-of-band description exchanges).
+        var i: usize = self.ephemeral_creds.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.ephemeral_creds.items[i].target_did.len == 0) {
+                var removed = self.ephemeral_creds.orderedRemove(i);
+                const out = IceCredPair{ .ufrag = removed.ufrag, .pwd = removed.pwd };
+                removed.deinit(self.allocator);
+                return out;
+            }
+        }
+        var raw_ufrag: [4]u8 = undefined;
+        var raw_pwd: [12]u8 = undefined;
+        compat.randomBytes(&raw_ufrag);
+        compat.randomBytes(&raw_pwd);
+        return .{
+            .ufrag = std.fmt.bytesToHex(raw_ufrag, .lower),
+            .pwd = std.fmt.bytesToHex(raw_pwd, .lower),
+        };
     }
 
     pub fn refreshHostCandidates(self: *IceManager) !void {
@@ -206,8 +338,8 @@ pub const IceManager = struct {
         });
     }
 
-    // Encode all local host + discovered srflx candidates in libdice text description format.
-    pub fn encodeLocalDescription(self: *const IceManager, allocator: std.mem.Allocator) ![]u8 {
+    // Encode local host + discovered srflx candidates using fresh per-peer ephemeral ICE credentials.
+    pub fn encodeLocalDescriptionForPeer(self: *IceManager, allocator: std.mem.Allocator, target_did: []const u8) ![]u8 {
         var cands: std.ArrayList(libdice.Candidate) = .empty;
         defer cands.deinit(allocator);
 
@@ -230,8 +362,13 @@ pub const IceManager = struct {
                 .address = addr,
             });
         }
-        const creds = try libdice.Credentials.from_slices(&self.local_ufrag, &self.local_pwd);
+        const ephem = try self.issueEphemeralCred(target_did);
+        const creds = try libdice.Credentials.from_slices(&ephem.ufrag, &ephem.pwd);
         return libdice.candidate_exchange_encode_description(allocator, creds, cands.items);
+    }
+
+    pub fn encodeLocalDescription(self: *IceManager, allocator: std.mem.Allocator) ![]u8 {
+        return self.encodeLocalDescriptionForPeer(allocator, "");
     }
 
     // Begin (or refresh) simultaneous ICE UDP hole-punching toward a remote peer's candidates.
@@ -264,11 +401,14 @@ pub const IceManager = struct {
         compat.randomBytes(&tie_bytes);
         const controlling = std.mem.order(u8, local_did, target_did) == .lt;
 
+        const local_cred = self.takeEphemeralCred(target_did);
         const p = try self.allocator.create(PunchAttempt);
         errdefer self.allocator.destroy(p);
         p.* = .{
             .target_did = try self.allocator.dupe(u8, target_did),
             .target_name = try self.allocator.dupe(u8, target_name),
+            .local_ufrag = local_cred.ufrag,
+            .local_pwd = local_cred.pwd,
             .remote_ufrag = try self.allocator.dupe(u8, creds.ufrag()),
             .remote_pwd = try self.allocator.dupe(u8, creds.password()),
             .controlling = controlling,
@@ -286,7 +426,7 @@ pub const IceManager = struct {
             }
         }.lessThan);
 
-        const allow_loopback = self.allow_loopback_ice or (if (self.srflx_ip) |ip| ip[0] == 127 else false);
+        const allow_loopback = self.allow_loopback_ice;
         for (sorted) |cand| {
             if (p.checks.items.len >= MAX_ICE_CANDIDATES) break;
             switch (cand.address) {
@@ -336,7 +476,7 @@ pub const IceManager = struct {
         const view = libdice.parse_stun_message(data) catch return false;
 
         if (libdice.stun_is_binding_request(view)) {
-            self.handleBindingRequest(udp_fd, view, src);
+            self.handleBindingRequest(udp_fd, view, data.len, src);
             return true;
         }
         if (libdice.stun_is_binding_response(view)) {
@@ -346,100 +486,119 @@ pub const IceManager = struct {
         return false;
     }
 
-    fn handleBindingRequest(self: *IceManager, udp_fd: posix.socket_t, view: libdice.StunMessageView, src: posix.sockaddr.storage) void {
+    fn handleBindingRequest(self: *IceManager, udp_fd: posix.socket_t, view: libdice.StunMessageView, raw_len: usize, src: posix.sockaddr.storage) void {
         const now_ms = compat.monoMs();
-        if (!self.stun_rl.allow(src, now_ms)) return;
-        if (!self.global_stun_rl.allow(now_ms)) return;
         const mapped = storageToStunAddr(src) orelse return;
-        const ice_info = libdice.stun_ice_parse_connectivity_check_request(view, null) catch null;
+        const has_ice_state = self.punches.items.len > 0 or self.ephemeral_creds.items.len > 0;
+        const ice_info = if (has_ice_state)
+            libdice.stun_ice_parse_connectivity_check_request(view, null) catch null
+        else
+            null;
 
         if (ice_info) |info| {
             if (info.username) |uname| {
                 const colon = std.mem.indexOfScalar(u8, uname, ':');
                 const target_ufrag = if (colon) |c| uname[0..c] else uname;
-                if (std.mem.eql(u8, target_ufrag, &self.local_ufrag)) {
-                    // Require valid MESSAGE-INTEGRITY on ICE connectivity checks.
-                    if (!info.has_message_integrity) return;
-                    const verified = libdice.stun_verify_embedded_message_integrity(view, &self.local_pwd) catch false;
-                    if (!verified) return;
-                    var resp_buf: [256]u8 = undefined;
-                    const resp = libdice.stun_ice_build_connectivity_check_success_response(&resp_buf, view.header.transaction_id, .{
-                        .xor_mapped_address = mapped,
-                        .software = "knot/libdice",
-                        .integrity_key = &self.local_pwd,
-                        .include_fingerprint = true,
-                    }) catch return;
-                    _ = wire.sendtoStorage(udp_fd, resp, src) catch {};
-
-                    if (colon) |c| {
-                        const remote_ufrag = uname[c + 1 ..];
-                        self.triggerReverseCheck(udp_fd, remote_ufrag, src);
+                const remote_ufrag = if (colon) |c| uname[c + 1 ..] else "";
+                if (info.has_message_integrity) {
+                    // Match against an active PunchAttempt first (strictly binding target_ufrag + remote_ufrag + local_pwd).
+                    for (self.punches.items) |p| {
+                        if (p.state == .failed) continue;
+                        if (!std.mem.eql(u8, target_ufrag, &p.local_ufrag)) continue;
+                        if (remote_ufrag.len == 0 or !std.mem.eql(u8, remote_ufrag, p.remote_ufrag)) continue;
+                        const verified = libdice.stun_verify_embedded_message_integrity(view, &p.local_pwd) catch false;
+                        if (!verified) return;
+                        if (!self.ice_rl.allow(src, now_ms)) return;
+                        var resp_buf: [256]u8 = undefined;
+                        const resp = libdice.stun_ice_build_connectivity_check_success_response(&resp_buf, view.header.transaction_id, .{
+                            .xor_mapped_address = mapped,
+                            .software = "knot/libdice",
+                            .integrity_key = &p.local_pwd,
+                            .include_fingerprint = true,
+                        }) catch return;
+                        _ = wire.sendtoStorage(udp_fd, resp, src) catch {};
+                        self.triggerReverseCheckForPunch(udp_fd, p, src);
+                        return;
                     }
-                    return;
+                    // Also allow an in-flight ephemeral credential before the peer's answer arrives.
+                    self.pruneEphemeralCreds(now_ms);
+                    for (self.ephemeral_creds.items) |c| {
+                        if (!std.mem.eql(u8, target_ufrag, &c.ufrag)) continue;
+                        const verified = libdice.stun_verify_embedded_message_integrity(view, &c.pwd) catch false;
+                        if (!verified) return;
+                        if (!self.ice_rl.allow(src, now_ms)) return;
+                        var resp_buf: [256]u8 = undefined;
+                        const resp = libdice.stun_ice_build_connectivity_check_success_response(&resp_buf, view.header.transaction_id, .{
+                            .xor_mapped_address = mapped,
+                            .software = "knot/libdice",
+                            .integrity_key = &c.pwd,
+                            .include_fingerprint = true,
+                        }) catch return;
+                        _ = wire.sendtoStorage(udp_fd, resp, src) catch {};
+                        return;
+                    }
                 }
             }
         }
 
-        // Only relay nodes answer unauthenticated RFC 5389 STUN Binding Requests.
-        if (!self.allow_public_stun) return;
+        // Only relay nodes answer unauthenticated RFC 5389 STUN Binding Requests; require >= 32B request for <= 1.0x reflection.
+        if (!self.allow_public_stun or raw_len < 32) return;
+        if (!self.stun_rl.allow(src, now_ms)) return;
+        if (!self.global_stun_rl.allow(now_ms)) return;
         var resp_buf: [256]u8 = undefined;
         const resp = libdice.stun_build_binding_success_response(&resp_buf, view.header.transaction_id, .{
             .xor_mapped_address = mapped,
-            .include_fingerprint = true,
+            .include_fingerprint = false,
         }) catch return;
         _ = wire.sendtoStorage(udp_fd, resp, src) catch {};
     }
 
-    fn triggerReverseCheck(self: *IceManager, udp_fd: posix.socket_t, remote_ufrag: []const u8, src: posix.sockaddr.storage) void {
+    fn triggerReverseCheckForPunch(self: *IceManager, udp_fd: posix.socket_t, p: *PunchAttempt, src: posix.sockaddr.storage) void {
+        if (p.state != .punching) return;
         if (src.family != posix.AF.INET) return;
         const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&src));
         const ip4: [4]u8 = @bitCast(sin.addr);
         const port = std.mem.bigToNative(u16, sin.port);
         if (port == 0) return;
-        const allow_loopback = self.allow_loopback_ice or (if (self.srflx_ip) |ip| ip[0] == 127 else false);
         if (ip4[0] == 127) {
-            if (!allow_loopback) return;
+            if (!self.allow_loopback_ice) return;
         } else if (wire.isDisallowedIceIpv4(ip4)) {
             return;
         }
 
         const now = compat.monoMs();
-        for (self.punches.items) |p| {
-            if (!std.mem.eql(u8, p.remote_ufrag, remote_ufrag)) continue;
-            if (p.state != .punching) continue;
-
-            // Check if src already exists in checks; if not, add it as a prflx candidate!
-            const src_str = wire.formatStorage(self.allocator, src) catch return;
-            var found_idx: ?usize = null;
-            for (p.checks.items, 0..) |c, i| {
-                if (std.mem.eql(u8, c.addr_str, src_str)) {
-                    found_idx = i;
-                    break;
-                }
+        const src_str = wire.formatStorage(self.allocator, src) catch return;
+        var found_idx: ?usize = null;
+        for (p.checks.items, 0..) |c, i| {
+            if (std.mem.eql(u8, c.addr_str, src_str)) {
+                found_idx = i;
+                break;
             }
-            if (found_idx) |fi| {
-                self.allocator.free(src_str);
+        }
+        if (found_idx) |fi| {
+            self.allocator.free(src_str);
+            if (p.checks.items[fi].attempts < p.checks.items[fi].max_attempts) {
                 self.sendIceCheck(udp_fd, p, &p.checks.items[fi], now);
-            } else {
-                if (p.checks.items.len >= MAX_ICE_CHECKS) {
-                    self.allocator.free(src_str);
-                    return;
-                }
-                var tx_id: libdice.StunTransactionId = undefined;
-                compat.randomBytes(&tx_id);
-                p.checks.append(self.allocator, .{
-                    .tx_id = tx_id,
-                    .dest = src,
-                    .addr_str = src_str,
-                    .cand_type = .prflx,
-                    .priority = libdice.candidate_compute_priority(.prflx, 65535, 1),
-                }) catch {
-                    self.allocator.free(src_str);
-                    return;
-                };
-                self.sendIceCheck(udp_fd, p, &p.checks.items[p.checks.items.len - 1], now);
             }
-            return;
+        } else {
+            if (p.checks.items.len >= MAX_ICE_CHECKS) {
+                self.allocator.free(src_str);
+                return;
+            }
+            var tx_id: libdice.StunTransactionId = undefined;
+            compat.randomBytes(&tx_id);
+            p.checks.append(self.allocator, .{
+                .tx_id = tx_id,
+                .dest = src,
+                .addr_str = src_str,
+                .cand_type = .prflx,
+                .priority = libdice.candidate_compute_priority(.prflx, 65535, 1),
+                .max_attempts = 3,
+            }) catch {
+                self.allocator.free(src_str);
+                return;
+            };
+            self.sendIceCheck(udp_fd, p, &p.checks.items[p.checks.items.len - 1], now);
         }
     }
 
@@ -459,7 +618,7 @@ pub const IceManager = struct {
                 if (parsed.xor_mapped_address) |addr| {
                     switch (addr) {
                         .ipv4 => |v4| {
-                            if (v4.port > 0 and (v4.ip[0] == 127 or !wire.isDisallowedIceIpv4(v4.ip))) {
+                            if (v4.port > 0 and ((v4.ip[0] == 127 and self.allow_loopback_ice) or !wire.isDisallowedIceIpv4(v4.ip))) {
                                 self.recordSrflx(v4.ip, v4.port);
                             }
                         },
@@ -471,7 +630,7 @@ pub const IceManager = struct {
             si += 1;
         }
 
-        // 2. Match pending ICE connectivity checks for active hole-punches.
+        // 2. Match pending ICE connectivity checks for active hole-punches (never update srflx from untrusted peer responses).
         for (self.punches.items) |p| {
             if (p.state != .punching) continue;
             for (p.checks.items) |*chk| {
@@ -479,22 +638,11 @@ pub const IceManager = struct {
                 if (!wire.SrcKey.fromStorage(chk.dest).eql(src_key)) continue;
                 const parsed = libdice.stun_parse_binding_response(view, p.remote_pwd) catch return;
                 if (!parsed.has_message_integrity) return;
-                if (parsed.xor_mapped_address) |addr| {
-                    switch (addr) {
-                        .ipv4 => |v4| {
-                            if (self.srflx_ip == null and v4.port > 0 and (v4.ip[0] == 127 or !wire.isDisallowedIceIpv4(v4.ip))) {
-                                self.recordSrflx(v4.ip, v4.port);
-                            }
-                        },
-                        .ipv6 => {},
-                    }
-                }
                 if (src.family == posix.AF.INET) {
                     const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&src));
                     const ip4: [4]u8 = @bitCast(sin.addr);
-                    const allow_lb = self.allow_loopback_ice or (if (self.srflx_ip) |s| s[0] == 127 else false);
                     if (ip4[0] == 127) {
-                        if (!allow_lb) return;
+                        if (!self.allow_loopback_ice) return;
                     } else if (wire.isDisallowedIceIpv4(ip4)) {
                         return;
                     }
@@ -514,6 +662,8 @@ pub const IceManager = struct {
     }
 
     fn recordSrflx(self: *IceManager, ip: [4]u8, port: u16) void {
+        if (ip[0] == 127 and !self.allow_loopback_ice) return;
+        if (ip[0] != 127 and wire.isDisallowedIceIpv4(ip)) return;
         if (self.srflx_ip) |prev_ip| {
             if (std.mem.eql(u8, &prev_ip, &ip) and self.srflx_port != port) {
                 self.nat_type = .symmetric;
@@ -549,8 +699,9 @@ pub const IceManager = struct {
     }
 
     fn sendIceCheck(self: *const IceManager, udp_fd: posix.socket_t, p: *const PunchAttempt, chk: *CheckEntry, now: i64) void {
+        _ = self;
         var uname_buf: [64]u8 = undefined;
-        const uname = std.fmt.bufPrint(&uname_buf, "{s}:{s}", .{ p.remote_ufrag, self.local_ufrag }) catch return;
+        const uname = std.fmt.bufPrint(&uname_buf, "{s}:{s}", .{ p.remote_ufrag, p.local_ufrag }) catch return;
 
         var pkt_buf: [256]u8 = undefined;
         const pkt = libdice.stun_ice_build_connectivity_check_request(&pkt_buf, chk.tx_id, .{
@@ -585,6 +736,7 @@ pub const IceManager = struct {
                     }
                     for (p.checks.items) |*chk| {
                         if (chk.succeeded) continue;
+                        if (chk.attempts >= chk.max_attempts) continue;
                         if (chk.attempts == 0 or (now - chk.last_sent_ms) >= 120) {
                             self.sendIceCheck(udp_fd, p, chk, now);
                         }

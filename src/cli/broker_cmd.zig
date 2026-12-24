@@ -104,18 +104,18 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
         return;
     } else |_| {}
 
-    const endpoint = blk: {
+    const target: struct { endpoint: []const u8, did: ?[]const u8 } = blk: {
         if (roster.findPeer(peer_q)) |peer| {
-            if (peer.endpoints.items.len > 0) break :blk peer.endpoints.items[0];
+            if (peer.endpoints.items.len > 0) break :blk .{ .endpoint = peer.endpoints.items[0], .did = peer.did };
         }
-        if (std.mem.indexOfScalar(u8, peer_q, ':') != null) break :blk peer_q;
+        if (std.mem.indexOfScalar(u8, peer_q, ':') != null) break :blk .{ .endpoint = peer_q, .did = null };
         ui.printErr(allocator, "unknown peer or missing endpoint: {s}", .{peer_q});
         std.process.exit(1);
     };
 
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
-    const sess = try mgr.dial(endpoint, null, 5000);
+    const sess = try mgr.dialExpected(target.endpoint, target.did, null, 5000);
 
     // If --stdio or tool has no local_cmd, bridge current stdin/stdout directly to the QUIC pipe.
     if (use_stdio) {

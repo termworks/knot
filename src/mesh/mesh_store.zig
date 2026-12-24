@@ -264,6 +264,10 @@ pub const MeshContext = struct {
         for (caps) |c| try self.host_cap.append(allocator, try allocator.dupe(u8, c));
     }
 
+    pub fn saveRoster(self: *MeshContext) !void {
+        if (self.roster_path) |rp| try self.roster.save(rp);
+    }
+
     pub fn save(self: *MeshContext, allocator: std.mem.Allocator) !void {
         if (self.roster_path) |rp| try self.roster.save(rp);
         if (self.invites_path) |ip| try self.invites.save(ip);
@@ -474,9 +478,9 @@ pub const MeshStore = struct {
         }
 
         var roster = if (rp) |rpath|
-            try roster_mod.Roster.loadOrInit(self.allocator, rpath, self.self_did)
+            try roster_mod.Roster.loadOrInitForMesh(self.allocator, rpath, self.self_did, mesh_id)
         else
-            try roster_mod.Roster.init(self.allocator, self.self_did);
+            try roster_mod.Roster.initForMesh(self.allocator, self.self_did, mesh_id);
         errdefer roster.deinit();
         roster.setSelfPqPub(self.self_pq_pub_b64) catch {};
 
@@ -521,12 +525,16 @@ pub const MeshStore = struct {
         return ctx;
     }
 
+    pub fn saveRostersOnly(self: *const MeshStore) !void {
+        for (self.meshes.items) |m| try m.saveRoster();
+    }
+
     pub fn save(self: *const MeshStore) !void {
         const sd = self.state_dir orelse return;
         const idx_path = try std.fmt.allocPrint(self.allocator, "{s}/meshes.json", .{sd});
         defer self.allocator.free(idx_path);
-        const lock = compat.FileLock.acquire(self.allocator, idx_path);
-        defer if (lock) |l| l.release();
+        const lock = try compat.FileLock.acquireStrict(self.allocator, idx_path);
+        defer lock.release();
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.allocator);
@@ -854,6 +862,80 @@ pub const MeshStore = struct {
         return self.evaluateInboundAnyMeshForPq(cfg, src_did, null, cap);
     }
 
+    pub fn shareActiveMesh(self: *const MeshStore, did_a: []const u8, did_b: []const u8) bool {
+        const now = compat.nowSec();
+        for (self.meshes.items) |m| {
+            const pa = m.roster.findPeerByDid(did_a) orelse continue;
+            if (!pa.isActive(now)) continue;
+            const pb = m.roster.findPeerByDid(did_b) orelse continue;
+            if (!pb.isActive(now)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn isActiveRelayInMesh(
+        self: *const MeshStore,
+        m: *const MeshContext,
+        relay_did: []const u8,
+        relay_pq_pub: ?[identity_mod.PQ_PUB_LEN]u8,
+    ) bool {
+        _ = self;
+        const p = m.roster.findPeerByDid(relay_did) orelse return false;
+        if (!p.isActive(compat.nowSec()) or p.role != .relay) return false;
+        if (relay_pq_pub) |pq| {
+            if (!p.matchesPqPub(pq)) return false;
+        }
+        return true;
+    }
+
+    pub fn shareActiveMeshWithRelay(
+        self: *const MeshStore,
+        relay_did: []const u8,
+        relay_pq_pub: ?[identity_mod.PQ_PUB_LEN]u8,
+        target_did: []const u8,
+    ) bool {
+        const now = compat.nowSec();
+        for (self.meshes.items) |m| {
+            if (!self.isActiveRelayInMesh(m, relay_did, relay_pq_pub)) continue;
+            const tp = m.roster.findPeerByDid(target_did) orelse continue;
+            if (tp.isActive(now)) return true;
+        }
+        return false;
+    }
+
+    pub const InboundAuthContext = struct {
+        decision: roster_mod.AccessDecision,
+        mesh: ?*const MeshContext = null,
+        peer: ?*const roster_mod.PeerEntry = null,
+    };
+
+    pub fn evaluateInboundWithContextForPq(
+        self: *const MeshStore,
+        cfg: *const config_mod.Config,
+        src_did: []const u8,
+        peer_pq_pub: ?[identity_mod.PQ_PUB_LEN]u8,
+        cap: []const u8,
+    ) InboundAuthContext {
+        var last_deny = roster_mod.AccessDecision{ .allowed = false, .reason = "unknown-peer" };
+        // Prefer owned meshes first so local admin/tags are never shadowed by a joined foreign mesh.
+        for (self.meshes.items) |m| {
+            if (!m.owned) continue;
+            const peer = m.roster.findPeerByDid(src_did) orelse continue;
+            const dec = self.evaluateInboundInMeshForPq(cfg, m, src_did, peer_pq_pub, cap);
+            if (dec.allowed) return .{ .decision = dec, .mesh = m, .peer = peer };
+            last_deny = dec;
+        }
+        for (self.meshes.items) |m| {
+            if (m.owned) continue;
+            const peer = m.roster.findPeerByDid(src_did) orelse continue;
+            const dec = self.evaluateInboundInMeshForPq(cfg, m, src_did, peer_pq_pub, cap);
+            if (dec.allowed) return .{ .decision = dec, .mesh = m, .peer = peer };
+            last_deny = dec;
+        }
+        return .{ .decision = last_deny };
+    }
+
     pub fn evaluateInboundAnyMeshForPq(
         self: *const MeshStore,
         cfg: *const config_mod.Config,
@@ -861,14 +943,7 @@ pub const MeshStore = struct {
         peer_pq_pub: ?[identity_mod.PQ_PUB_LEN]u8,
         cap: []const u8,
     ) roster_mod.AccessDecision {
-        var last_deny = roster_mod.AccessDecision{ .allowed = false, .reason = "unknown-peer" };
-        for (self.meshes.items) |m| {
-            if (m.roster.findPeerByDid(src_did) == null) continue;
-            const dec = self.evaluateInboundInMeshForPq(cfg, m, src_did, peer_pq_pub, cap);
-            if (dec.allowed) return dec;
-            last_deny = dec;
-        }
-        return last_deny;
+        return self.evaluateInboundWithContextForPq(cfg, src_did, peer_pq_pub, cap).decision;
     }
 
     pub const BridgeParams = struct {
@@ -886,7 +961,7 @@ pub const MeshStore = struct {
     pub fn addBridge(self: *MeshStore, params: BridgeParams) !void {
         if (!roster_mod.isValidPolicyId(params.id)) return error.InvalidBridgeId;
         if (!wire.isSafeLabel(params.target_selector, 128) or !wire.isSafeLabel(params.upstream_src, 128)) return error.InvalidBridge;
-        if (params.alias.len > 0 and (!wire.isSafeLabel(params.alias, 64) or std.mem.indexOfAny(u8, params.alias, "/@") != null)) return error.InvalidBridge;
+        if (params.alias.len > 0 and (!wire.isSafePeerName(params.alias, 64) or std.mem.indexOfAny(u8, params.alias, "/@") != null)) return error.InvalidBridge;
         if (params.allow.len == 0 or params.allow.len > MAX_BRIDGE_ALLOW) return error.InvalidBridge;
         for (params.allow) |c| {
             if (!config_mod.isValidCapability(c)) return error.InvalidCapability;
@@ -1004,6 +1079,8 @@ pub const MeshStore = struct {
                     if (!ad.isActive(now_sec)) continue;
                     if (!std.mem.eql(u8, ad.upstream_mesh_id, tm.id)) continue;
                     if (std.mem.eql(u8, ad.via_did, peer_did)) continue;
+                    const via_peer = tm.roster.findPeerByDid(ad.via_did) orelse continue;
+                    if (!via_peer.isActive(now_sec)) continue;
                     if (ad.hops >= MAX_BRIDGE_HOPS) continue;
                     if (!std.mem.eql(u8, rule.target_selector, "*") and !std.mem.eql(u8, rule.target_selector, ad.alias)) continue;
 
@@ -1090,14 +1167,38 @@ pub const MeshStore = struct {
     ) !bool {
         if (!wire.isStrictHex(upstream_mesh_id, 16, 16)) return false;
 
+        const target_is_owned = if (self.findMeshById(upstream_mesh_id)) |um| um.owned else false;
+        const MAX_JOINED_ADS_PER_MESH: usize = 64;
+
         var existing_count: usize = 0;
+        var mesh_other_count: usize = 0;
         for (self.advertised.items) |*ad| {
-            if (std.mem.eql(u8, ad.via_did, via_did) and std.mem.eql(u8, ad.upstream_mesh_id, upstream_mesh_id)) {
-                existing_count += 1;
+            if (std.mem.eql(u8, ad.upstream_mesh_id, upstream_mesh_id)) {
+                if (std.mem.eql(u8, ad.via_did, via_did)) {
+                    existing_count += 1;
+                } else {
+                    mesh_other_count += 1;
+                }
             }
         }
         const other_count = self.advertised.items.len - existing_count;
-        const max_new = @min(MAX_BRIDGE_ADS_PER_PEER, MAX_TOTAL_ADVERTISED -| other_count);
+        // Evict oldest joined-mesh ads if an owned mesh needs capacity under MAX_TOTAL_ADVERTISED.
+        if (target_is_owned and other_count + MAX_BRIDGE_ADS_PER_PEER > MAX_TOTAL_ADVERTISED) {
+            var ev_i: usize = 0;
+            while (ev_i < self.advertised.items.len and (self.advertised.items.len - existing_count) + MAX_BRIDGE_ADS_PER_PEER > MAX_TOTAL_ADVERTISED) {
+                const ad = &self.advertised.items[ev_i];
+                const ad_owned = if (self.findMeshById(ad.upstream_mesh_id)) |m| m.owned else false;
+                if (!ad_owned) {
+                    ad.deinit(self.allocator);
+                    _ = self.advertised.orderedRemove(ev_i);
+                } else {
+                    ev_i += 1;
+                }
+            }
+        }
+        const cur_other = self.advertised.items.len - existing_count;
+        const mesh_cap = if (target_is_owned) MAX_BRIDGE_ADS_PER_PEER else @min(MAX_BRIDGE_ADS_PER_PEER, MAX_JOINED_ADS_PER_MESH -| mesh_other_count);
+        const max_new = @min(mesh_cap, MAX_TOTAL_ADVERTISED -| cur_other);
 
         var next_entries: std.ArrayList(AdvertisedPeer) = .empty;
         errdefer {
@@ -1111,7 +1212,7 @@ pub const MeshStore = struct {
             if (item != .object) continue;
             const o = item.object;
             const alias_s = getStr(o, "alias") orelse continue;
-            if (!wire.isSafeLabel(alias_s, 64) or std.mem.indexOfAny(u8, alias_s, "/@") != null) continue;
+            if (!wire.isSafePeerName(alias_s, 64) or std.mem.indexOfAny(u8, alias_s, "/@") != null) continue;
             var dup_alias = false;
             for (next_entries.items) |*ne| {
                 if (std.mem.eql(u8, ne.alias, alias_s)) {
@@ -1200,6 +1301,19 @@ pub const MeshStore = struct {
         }
     }
 
+    pub fn dropAdvertisedFromPeerInMesh(self: *MeshStore, via_did: []const u8, mesh_id: []const u8) void {
+        var i: usize = 0;
+        while (i < self.advertised.items.len) {
+            const ad = &self.advertised.items[i];
+            if (std.mem.eql(u8, ad.via_did, via_did) and std.mem.eql(u8, ad.upstream_mesh_id, mesh_id)) {
+                ad.deinit(self.allocator);
+                _ = self.advertised.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Authorize an incoming 0x60 bridge hop request from `src_did` inside `upstream_mesh_id`.
     pub fn matchBridgeForHop(
         self: *MeshStore,
@@ -1242,6 +1356,8 @@ pub const MeshStore = struct {
                         if (!ad.isActive(now_sec) or ad.mode != .hop) continue;
                         if (!std.mem.eql(u8, ad.upstream_mesh_id, tm.id)) continue;
                         if (std.mem.eql(u8, ad.via_did, src_did)) continue;
+                        const via_peer = tm.roster.findPeerByDid(ad.via_did) orelse continue;
+                        if (!via_peer.isActive(now_sec)) continue;
                         if (!ad.allowsCap(cap)) continue;
                         if (!std.mem.eql(u8, rule.target_selector, "*") and !std.mem.eql(u8, rule.target_selector, ad.alias)) continue;
                         const expected_alias = if (rule.alias.len > 0) rule.alias else ad.alias;
@@ -1294,16 +1410,26 @@ pub const MeshStore = struct {
                     }
                 }
                 if (mesh_ad) |ad| return .{ .bridged = .{ .ad = ad } };
+                return .not_found;
             }
-            // Also allow `bob@tron` where `tron` is the bridging hop's verified roster name.
-            var hop_ad: ?*const AdvertisedPeer = null;
+            // Also allow `bob@tron` where `tron` is the bridging hop's verified roster name (preferring owned meshes).
+            var owned_hop_ad: ?*const AdvertisedPeer = null;
+            var owned_hop_ambig = false;
+            var joined_hop_ad: ?*const AdvertisedPeer = null;
+            var joined_hop_ambig = false;
             for (self.advertised.items) |*ad| {
-                if (ad.isActive(now_sec) and std.mem.eql(u8, ad.via_name, mesh_part) and std.mem.eql(u8, ad.alias, name_part)) {
-                    if (hop_ad != null) return .ambiguous;
-                    hop_ad = ad;
+                if (!ad.isActive(now_sec) or !std.mem.eql(u8, ad.via_name, mesh_part) or !std.mem.eql(u8, ad.alias, name_part)) continue;
+                const ad_owned = if (self.findMeshById(ad.upstream_mesh_id)) |m| m.owned else false;
+                if (ad_owned) {
+                    if (owned_hop_ad != null) owned_hop_ambig = true else owned_hop_ad = ad;
+                } else {
+                    if (joined_hop_ad != null) joined_hop_ambig = true else joined_hop_ad = ad;
                 }
             }
-            if (hop_ad) |ad| return .{ .bridged = .{ .ad = ad } };
+            if (owned_hop_ambig) return .ambiguous;
+            if (owned_hop_ad) |ad| return .{ .bridged = .{ .ad = ad } };
+            if (joined_hop_ambig) return .ambiguous;
+            if (joined_hop_ad) |ad| return .{ .bridged = .{ .ad = ad } };
             return .not_found;
         }
 
@@ -1316,50 +1442,101 @@ pub const MeshStore = struct {
             }
         }
 
-        // 4. Direct match across all other meshes (deduplicated by peer DID).
-        var found_mesh: ?*MeshContext = null;
-        var found_peer: ?*const roster_mod.PeerEntry = null;
+        // 4. Exact direct match across other owned meshes (deduplicated by peer DID).
+        var owned_mesh: ?*MeshContext = null;
+        var owned_peer: ?*const roster_mod.PeerEntry = null;
         for (self.meshes.items) |m| {
+            if (!m.owned) continue;
             for (m.roster.peers.items) |*p| {
                 if (!p.isActive(now_sec) or std.mem.eql(u8, p.did, self.self_did)) continue;
                 if (std.mem.eql(u8, p.name, query) or std.mem.eql(u8, p.did, query)) {
-                    if (found_peer) |fp| {
+                    if (owned_peer) |fp| {
                         if (!std.mem.eql(u8, fp.did, p.did)) return .ambiguous;
                     } else {
-                        found_mesh = m;
-                        found_peer = p;
+                        owned_mesh = m;
+                        owned_peer = p;
                     }
                 }
             }
         }
-        if (found_peer) |fp| return .{ .direct = .{ .mesh = found_mesh.?, .peer = fp } };
+        if (owned_peer) |fp| return .{ .direct = .{ .mesh = owned_mesh.?, .peer = fp } };
 
-        // 5. Fuzzy prefix match across direct peers before bridged ads (prevents bridged shadowing).
-        var pfx_mesh: ?*MeshContext = null;
-        var pfx_peer: ?*const roster_mod.PeerEntry = null;
+        // 5. Prefix direct match across owned meshes before owned bridged ads.
+        var owned_pfx_mesh: ?*MeshContext = null;
+        var owned_pfx_peer: ?*const roster_mod.PeerEntry = null;
         for (self.meshes.items) |m| {
+            if (!m.owned) continue;
             if (m.roster.findPeer(query)) |p| {
                 if (!p.isActive(now_sec) or std.mem.eql(u8, p.did, self.self_did)) continue;
-                if (pfx_peer) |pp| {
+                if (owned_pfx_peer) |pp| {
                     if (!std.mem.eql(u8, pp.did, p.did)) return .ambiguous;
                 } else {
-                    pfx_mesh = m;
-                    pfx_peer = p;
+                    owned_pfx_mesh = m;
+                    owned_pfx_peer = p;
                 }
             }
         }
-        if (pfx_peer) |pp| return .{ .direct = .{ .mesh = pfx_mesh.?, .peer = pp } };
+        if (owned_pfx_peer) |pp| return .{ .direct = .{ .mesh = owned_pfx_mesh.?, .peer = pp } };
 
-        // 6. Unique match across advertised bridged peers.
-        var found_ad: ?*const AdvertisedPeer = null;
+        // 6. Exact bridged ads from owned meshes (before any untrusted joined-mesh peers).
+        var owned_ad: ?*const AdvertisedPeer = null;
+        var owned_ad_ambig = false;
         for (self.advertised.items) |*ad| {
-            if (!ad.isActive(now_sec)) continue;
-            if (std.mem.eql(u8, ad.alias, query)) {
-                if (found_ad != null) return .ambiguous;
-                found_ad = ad;
+            if (!ad.isActive(now_sec) or !std.mem.eql(u8, ad.alias, query)) continue;
+            const ad_owned = if (self.findMeshById(ad.upstream_mesh_id)) |m| m.owned else false;
+            if (!ad_owned) continue;
+            if (owned_ad != null) owned_ad_ambig = true else owned_ad = ad;
+        }
+        if (owned_ad_ambig) return .ambiguous;
+        if (owned_ad) |ad| return .{ .bridged = .{ .ad = ad } };
+
+        // 7. Exact direct match across joined meshes (deduplicated by peer DID).
+        var joined_mesh: ?*MeshContext = null;
+        var joined_peer: ?*const roster_mod.PeerEntry = null;
+        for (self.meshes.items) |m| {
+            if (m.owned) continue;
+            for (m.roster.peers.items) |*p| {
+                if (!p.isActive(now_sec) or std.mem.eql(u8, p.did, self.self_did)) continue;
+                if (std.mem.eql(u8, p.name, query) or std.mem.eql(u8, p.did, query)) {
+                    if (joined_peer) |fp| {
+                        if (!std.mem.eql(u8, fp.did, p.did)) return .ambiguous;
+                    } else {
+                        joined_mesh = m;
+                        joined_peer = p;
+                    }
+                }
             }
         }
-        if (found_ad) |ad| return .{ .bridged = .{ .ad = ad } };
+        if (joined_peer) |fp| return .{ .direct = .{ .mesh = joined_mesh.?, .peer = fp } };
+
+        // 8. Prefix direct match across joined meshes before joined bridged ads.
+        var joined_pfx_mesh: ?*MeshContext = null;
+        var joined_pfx_peer: ?*const roster_mod.PeerEntry = null;
+        for (self.meshes.items) |m| {
+            if (m.owned) continue;
+            if (m.roster.findPeer(query)) |p| {
+                if (!p.isActive(now_sec) or std.mem.eql(u8, p.did, self.self_did)) continue;
+                if (joined_pfx_peer) |pp| {
+                    if (!std.mem.eql(u8, pp.did, p.did)) return .ambiguous;
+                } else {
+                    joined_pfx_mesh = m;
+                    joined_pfx_peer = p;
+                }
+            }
+        }
+        if (joined_pfx_peer) |pp| return .{ .direct = .{ .mesh = joined_pfx_mesh.?, .peer = pp } };
+
+        // 9. Exact bridged ads from joined meshes.
+        var joined_ad: ?*const AdvertisedPeer = null;
+        var joined_ad_ambig = false;
+        for (self.advertised.items) |*ad| {
+            if (!ad.isActive(now_sec) or !std.mem.eql(u8, ad.alias, query)) continue;
+            const ad_owned = if (self.findMeshById(ad.upstream_mesh_id)) |m| m.owned else false;
+            if (ad_owned) continue;
+            if (joined_ad != null) joined_ad_ambig = true else joined_ad = ad;
+        }
+        if (joined_ad_ambig) return .ambiguous;
+        if (joined_ad) |ad| return .{ .bridged = .{ .ad = ad } };
         return .not_found;
     }
 };

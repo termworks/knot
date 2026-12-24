@@ -14,6 +14,7 @@ const wire = @import("../mesh/wire.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const share_mod = @import("../mesh/share.zig");
 const forward = @import("../proxy/forward.zig");
+const link = @import("../fleet/link.zig");
 const client = @import("client.zig");
 
 var g_share_stop = std.atomic.Value(bool).init(false);
@@ -49,11 +50,11 @@ fn detectTerminalSize() struct { rows: u16, cols: u16 } {
     return .{ .rows = 24, .cols = 80 };
 }
 
-fn resolveEndpoint(roster: *const roster_mod.Roster, query: []const u8) ?[]const u8 {
+fn resolveEndpoint(roster: *const roster_mod.Roster, query: []const u8) ?struct { endpoint: []const u8, did: ?[]const u8 } {
     if (roster.findPeer(query)) |peer| {
-        if (peer.endpoints.items.len > 0) return peer.endpoints.items[0];
+        if (peer.endpoints.items.len > 0) return .{ .endpoint = peer.endpoints.items[0], .did = peer.did };
     }
-    if (std.mem.indexOfScalar(u8, query, ':') != null) return query;
+    if (std.mem.indexOfScalar(u8, query, ':') != null) return .{ .endpoint = query, .did = null };
     return null;
 }
 
@@ -124,8 +125,42 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 
     if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot p nc <peer> <port|host:port|unix:/path>  |  knot p nc -l  |  knot p nc <knot-share://...>", .{});
-        ui.printHintStderr(allocator, "run `knot p nc -h` for examples", .{});
+        if (compat.getenv("KNOT_SHARE_URI")) |ev| {
+            const trimmed = std.mem.trim(u8, ev, " \t\r\n'\"");
+            if (share_mod.ShareToken.isShareUri(trimmed)) {
+                var tok = try share_mod.ShareToken.fromUri(allocator, trimmed);
+                defer tok.deinit(allocator);
+                if (tok.kind == .sh) {
+                    ui.printErr(allocator, "this share token is for a shell (`--sh`); connect with `knot p share connect`", .{});
+                    std.process.exit(2);
+                }
+                var sc = try share_mod.ShareClient.connect(allocator, &tok, timeout_ms);
+                defer sc.deinit();
+                try sc.runStdioPipe(posix.STDIN_FILENO, posix.STDOUT_FILENO, &g_share_stop);
+                return;
+            }
+        }
+        if ((posix.tcgetattr(posix.STDIN_FILENO) catch null) != null) {
+            if (compat.readFromClipboard(allocator)) |clip| {
+                defer {
+                    std.crypto.secureZero(u8, clip);
+                    allocator.free(clip);
+                }
+                const trimmed = std.mem.trim(u8, clip, " \t\r\n'\"");
+                if (share_mod.ShareToken.isShareUri(trimmed)) {
+                    var tok = try share_mod.ShareToken.fromUri(allocator, trimmed);
+                    defer tok.deinit(allocator);
+                    if (tok.kind != .sh) {
+                        var sc = try share_mod.ShareClient.connect(allocator, &tok, timeout_ms);
+                        defer sc.deinit();
+                        try sc.runStdioPipe(posix.STDIN_FILENO, posix.STDOUT_FILENO, &g_share_stop);
+                        return;
+                    }
+                }
+            }
+        }
+        ui.printErr(allocator, "usage: knot p nc <peer> <port|host:port|unix:/path>  |  knot p nc -l  |  knot p nc [knot-share://...]", .{});
+        ui.printHintStderr(allocator, "pass a share URI, set KNOT_SHARE_URI, or run `knot p nc -h` for examples", .{});
         std.process.exit(2);
     }
 
@@ -189,7 +224,7 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const ep = resolveEndpoint(&roster, peer_q) orelse return error.PeerEndpointUnknown;
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
-    const sess = try mgr.dial(ep, null, timeout_ms);
+    const sess = try mgr.dialExpected(ep.endpoint, ep.did, null, timeout_ms);
     const cid_key = wire.cidKey(sess.local_cid);
     const sid = try forward.openProxyStream(allocator, &mgr, sess, remote.kind, remote.target, timeout_ms);
 
@@ -533,8 +568,18 @@ fn runShareGuest(
                 allocator.free(res.stdout);
                 allocator.free(res.stderr);
             }
-            compat.writeStdout(res.stdout);
-            compat.writeStderr(res.stderr);
+            if ((posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null) {
+                var out_f = link.Osc44xxxFilter{};
+                out_f.writeFiltered(allocator, res.stdout);
+            } else {
+                compat.writeStdout(res.stdout);
+            }
+            if ((posix.tcgetattr(posix.STDERR_FILENO) catch null) != null) {
+                var err_f = link.Osc44xxxFilter{};
+                err_f.writeFilteredStderr(allocator, res.stderr);
+            } else {
+                compat.writeStderr(res.stderr);
+            }
             if (res.exit_code != 0) std.process.exit(res.exit_code);
             return;
         }

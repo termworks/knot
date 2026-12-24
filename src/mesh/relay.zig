@@ -40,6 +40,7 @@ pub const ActiveRelayStream = struct {
     rx_buf: std.ArrayList(u8) = .empty,
     partner_sess: ?*qs.PeerSession = null,
     partner_sid: u64 = 0,
+    is_control: bool = false,
     bridging: bool = false,
     done: bool = false,
     last_active_ms: i64 = 0,
@@ -268,7 +269,8 @@ pub const RelayService = struct {
 
     /// Handle incoming STUN packets (0x00..0x3F) on the unified UDP port via libdice.
     pub fn handleRawUdp(self: *RelayService, fd: posix.socket_t, data: []const u8, src: posix.sockaddr.storage) void {
-        if (data.len < 20 or (data[0] & 0xC0) != 0) return;
+        // Require >= 32B request for 32B response so reflection is <= 1.0x.
+        if (data.len < 32 or (data[0] & 0xC0) != 0) return;
         const now = compat.monoMs();
         if (!self.stun_rl.allow(src, now)) return;
         if (!self.global_stun_rl.allow(now)) return;
@@ -294,7 +296,7 @@ pub const RelayService = struct {
         var resp_buf: [256]u8 = undefined;
         const resp = libdice.stun_build_binding_success_response(&resp_buf, view.header.transaction_id, .{
             .xor_mapped_address = mapped,
-            .include_fingerprint = true,
+            .include_fingerprint = false,
         }) catch return;
         _ = wire.sendtoStorage(fd, resp, src) catch {};
     }
@@ -373,7 +375,8 @@ pub const RelayService = struct {
         var si: usize = 0;
         while (si < self.pending_signals.items.len) {
             const sig = self.pending_signals.items[si];
-            if (now - sig.created_ms > SIGNAL_TTL_MS or !mgr.isTrustedDid(sig.from_did)) {
+            const cross_mesh = if (mgr.mesh_store) |ms| !ms.shareActiveMesh(sig.from_did, sig.target_did) else false;
+            if (now - sig.created_ms > SIGNAL_TTL_MS or !mgr.isTrustedDid(sig.from_did) or cross_mesh) {
                 const old = self.pending_signals.orderedRemove(si);
                 self.allocator.free(old.target_did);
                 self.allocator.free(old.from_did);
@@ -467,6 +470,18 @@ pub const RelayService = struct {
         var i: usize = 0;
         while (i < self.streams.items.len) {
             const s = self.streams.items[i];
+            if (s.bridging and !s.done) {
+                if (s.partner_sess) |ps| {
+                    const pair_ok = if (mgr.mesh_store) |ms|
+                        ms.shareActiveMesh(s.session.peer_did, ps.peer_did)
+                    else
+                        mgr.isTrustedDid(s.session.peer_did) and mgr.isTrustedDid(ps.peer_did);
+                    if (!pair_ok) {
+                        self.markPartnerDone(s.partner_sess, s.partner_sid);
+                        s.done = true;
+                    }
+                }
+            }
             if (s.done or (now - s.last_active_ms) > STREAM_IDLE_TIMEOUT_MS) {
                 if (s.bridging) self.markPartnerDone(s.partner_sess, s.partner_sid);
                 s.session.transport.closeStream(s.stream_id) catch {};
@@ -567,6 +582,7 @@ pub const RelayService = struct {
         const op = getStr(obj, "op") orelse return error.MissingOp;
 
         if (std.mem.eql(u8, op, "register")) {
+            s.is_control = true;
             const ice_desc = getStr(obj, "ice") orelse "";
             if (ice_desc.len > 8192) return error.FrameTooLarge;
             const ep = getStr(obj, "endpoint") orelse blk: {
@@ -589,6 +605,9 @@ pub const RelayService = struct {
             const target = getStr(obj, "target") orelse return error.MissingTarget;
             for (self.records.items) |r| {
                 if (std.mem.eql(u8, r.did, target) or std.mem.eql(u8, r.name, target)) {
+                    if (mgr.mesh_store) |ms| {
+                        if (!ms.shareActiveMesh(s.session.peer_did, r.did)) continue;
+                    }
                     var out: std.ArrayList(u8) = .empty;
                     defer out.deinit(self.allocator);
                     try out.appendSlice(self.allocator, "{\"ok\":true,\"did\":");
@@ -609,11 +628,30 @@ pub const RelayService = struct {
             const payload = getStr(obj, "payload") orelse "";
             if (payload.len > MAX_SIGNAL_PAYLOAD) return error.FrameTooLarge;
             if (!mgr.isTrustedDid(target)) return error.TargetOffline;
+            if (mgr.mesh_store) |ms| {
+                if (!ms.shareActiveMesh(s.session.peer_did, target)) return error.TargetOffline;
+            }
+            // Rate-limit signal_send per sender session even across stream cycling and immediate pushes.
+            const sig_now = compat.monoMs();
+            if (s.session.last_sig_ms == 0) {
+                s.session.last_sig_ms = sig_now;
+            } else if (sig_now > s.session.last_sig_ms) {
+                const refill: i64 = @divFloor(sig_now - s.session.last_sig_ms, 250);
+                if (refill > 0) {
+                    s.session.sig_tokens = @intCast(@min(@as(i64, s.session.sig_tokens) + refill, 8));
+                    s.session.last_sig_ms += refill * 250;
+                }
+            }
+            if (s.session.sig_tokens == 0) {
+                try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":false,\"error\":\"rate_limited\"}");
+                return;
+            }
+            s.session.sig_tokens -= 1;
 
-            // Push immediately if the target has an open non-bridging 0x50 control stream.
+            // Push immediately ONLY onto a target's registered control stream (never onto an in-flight bridge stream).
             var pushed = false;
             for (self.streams.items) |other| {
-                if (other.bridging or other.done) continue;
+                if (!other.is_control or other.bridging or other.done) continue;
                 if (std.mem.eql(u8, other.session.peer_did, target)) {
                     var push_msg: std.ArrayList(u8) = .empty;
                     defer push_msg.deinit(self.allocator);
@@ -650,8 +688,9 @@ pub const RelayService = struct {
         }
 
         if (std.mem.eql(u8, op, "signal_poll")) {
+            s.is_control = true;
             var idx: usize = 0;
-            while (idx < self.pending_signals.items.len) : (idx += 1) {
+            while (idx < self.pending_signals.items.len) {
                 const sig = self.pending_signals.items[idx];
                 if (std.mem.eql(u8, sig.target_did, s.session.peer_did)) {
                     const taken = self.pending_signals.orderedRemove(idx);
@@ -659,6 +698,10 @@ pub const RelayService = struct {
                         self.allocator.free(taken.target_did);
                         self.allocator.free(taken.from_did);
                         self.allocator.free(taken.payload);
+                    }
+                    if (!mgr.isTrustedDid(taken.from_did)) continue;
+                    if (mgr.mesh_store) |ms| {
+                        if (!ms.shareActiveMesh(taken.from_did, s.session.peer_did)) continue;
                     }
                     var out: std.ArrayList(u8) = .empty;
                     defer out.deinit(self.allocator);
@@ -670,6 +713,7 @@ pub const RelayService = struct {
                     try s.session.writeFrameNonblock(s.stream_id, out.items);
                     return;
                 }
+                idx += 1;
             }
             try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true,\"empty\":true}");
             return;
@@ -734,6 +778,9 @@ pub const RelayService = struct {
             const target_sess = mgr.findSessionByNameOrDid(target) orelse return error.TargetOffline;
             if (target_sess == s.session) return error.InvalidBridgeTarget;
             if (!mgr.isTrustedDid(target_sess.peer_did)) return error.TargetOffline;
+            if (mgr.mesh_store) |ms| {
+                if (!ms.shareActiveMesh(s.session.peer_did, target_sess.peer_did)) return error.TargetOffline;
+            }
 
             var target_bridges: usize = 0;
             for (self.streams.items) |existing| {
@@ -811,6 +858,9 @@ pub const RelayTunnel = struct {
     is_rendezvous: bool = false,
     is_e2e_intro: bool = false,
     dial_pending: bool = false,
+    expires_at: i64 = 0,
+    hs_frag_tokens: u8 = 24,
+    last_hs_frag_ms: i64 = 0,
     started_ms: i64,
     last_active_ms: i64 = 0,
     rx_buf: std.ArrayList(u8) = .empty,
@@ -846,6 +896,7 @@ pub const RelayClient = struct {
     last_direct_upgrade_ms: i64 = 0,
     last_invite_sync_ms: i64 = 0,
     last_relay_failover_ms: i64 = 0,
+    last_stream_reset_ms: i64 = 0,
     failover_idx: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) RelayClient {
@@ -873,13 +924,24 @@ pub const RelayClient = struct {
     pub fn dropSession(self: *RelayClient, dead: *qs.PeerSession) void {
         if (dead.confirmed) {
             if (self.relay_did) |rd| {
-                if (std.mem.eql(u8, rd, dead.peer_did)) self.resetStream();
+                if (std.mem.eql(u8, rd, dead.peer_did)) self.resetStream(null, false);
             }
         }
+        const dead_loopback_port: ?u16 = blk: {
+            if (dead.path != .relay) break :blk null;
+            const pa = dead.transport.peer_address orelse break :blk null;
+            if (pa.family != posix.AF.INET) break :blk null;
+            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pa));
+            if (std.mem.bigToNative(u32, sin.addr) != 0x7f000001) break :blk null;
+            break :blk std.mem.bigToNative(u16, sin.port);
+        };
         var i: usize = 0;
         while (i < self.tunnels.items.len) {
-            if (self.tunnels.items[i].relay_sess == dead) {
-                self.tunnels.items[i].deinit();
+            const t = self.tunnels.items[i];
+            const matches_dead_port = if (dead_loopback_port) |p| p == t.local_port else false;
+            if (t.relay_sess == dead or matches_dead_port) {
+                if (t.relay_sess != dead) t.relay_sess.transport.closeStream(t.stream_id) catch {};
+                t.deinit();
                 _ = self.tunnels.orderedRemove(i);
             } else {
                 i += 1;
@@ -972,20 +1034,21 @@ pub const RelayClient = struct {
         return bound.bound_port;
     }
 
-    // Open a blind E2E relay bridge stream through the connected relay toward `target_did`.
+    // Open a blind E2E relay bridge stream through a mesh-authorized relay toward `target_did`.
     pub fn initiateBridge(self: *RelayClient, mgr: *peer_mgr.PeerManager, target_did: []const u8) !void {
         if (self.hasTunnelForDid(target_did)) return;
         if (self.tunnels.items.len >= MAX_RELAY_TUNNELS) return error.TooManyStreams;
-        const relay_sess = mgr.findRelaySession() orelse return error.NoRelayConnected;
+        const relay_sess = mgr.findRelaySessionForPeer(target_did) orelse return error.NoRelayConnected;
         const sid = try relay_sess.transport.openStream();
-        try relay_sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.relay)});
+        errdefer relay_sess.transport.closeStream(sid) catch {};
+        try relay_sess.sendOnStreamNonblock(sid, &[_]u8{@backingInt(wire.StreamKind.relay)});
 
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(self.allocator);
         try req.appendSlice(self.allocator, "{\"op\":\"bridge\",\"target\":");
         try wire.jsonEscapeAppend(self.allocator, &req, target_did);
         try req.append(self.allocator, '}');
-        try wire.writeFrameQuic(&relay_sess.transport, sid, req.items);
+        try relay_sess.writeFrameNonblock(sid, req.items);
 
         const bound = try wire.bindUdpSocket("127.0.0.1", 0);
         errdefer compat.closeFd(bound.fd);
@@ -1175,6 +1238,7 @@ pub const RelayClient = struct {
                                             self.allocator.free(t.peer_did);
                                             t.peer_did = self.allocator.dupe(u8, from_did) catch "";
                                             t.is_e2e_intro = true;
+                                            t.expires_at = compat.nowSec() + 305;
                                             t.state = .bridging;
                                             t.last_active_ms = now;
                                             accepted = true;
@@ -1182,12 +1246,14 @@ pub const RelayClient = struct {
                                     }
                                 }
                             } else if (is_rdv) {
-                                const from_relay = mgr.findRelaySession() == t.relay_sess or
-                                    (if (mgr.findPeerByDid(t.relay_sess.peer_did)) |rp| rp.isActive(compat.nowSec()) and rp.role == .relay else false);
-                                if (from_relay) if (getStr(p.value.object, "token_hash")) |th_hex| {
+                                if (getStr(p.value.object, "token_hash")) |th_hex| {
                                     const now_sec = compat.nowSec();
+                                    const relay_pq: ?[qs.PQ_PUB_LEN]u8 = if (t.relay_sess.has_peer_pq_pub) t.relay_sess.peer_pq_pub else null;
                                     if (mgr.mesh_store) |ms| {
                                         outer: for (ms.meshes.items) |m| {
+                                            const mesh_rel_ok = ms.isActiveRelayInMesh(m, t.relay_sess.peer_did, relay_pq) or
+                                                (m.owned and mgr.isConfiguredRelaySession(t.relay_sess));
+                                            if (!mesh_rel_ok) continue;
                                             for (m.invites.tokens.items) |tok| {
                                                 if (now_sec < tok.expires_at) {
                                                     const expected_hex = tok.tokenHashHex();
@@ -1202,24 +1268,34 @@ pub const RelayClient = struct {
                                             }
                                         }
                                     } else {
-                                        for (mgr.invites.tokens.items) |tok| {
-                                            if (now_sec < tok.expires_at) {
-                                                const expected_hex = tok.tokenHashHex();
-                                                if (std.mem.eql(u8, &expected_hex, th_hex)) {
-                                                    t.is_rendezvous = true;
-                                                    t.state = .bridging;
-                                                    t.last_active_ms = now;
-                                                    accepted = true;
-                                                    break;
+                                        const from_relay = mgr.findRelaySession() == t.relay_sess or
+                                            (if (mgr.findPeerByDid(t.relay_sess.peer_did)) |rp| rp.isActive(now_sec) and rp.role == .relay else false);
+                                        if (from_relay) {
+                                            for (mgr.invites.tokens.items) |tok| {
+                                                if (now_sec < tok.expires_at) {
+                                                    const expected_hex = tok.tokenHashHex();
+                                                    if (std.mem.eql(u8, &expected_hex, th_hex)) {
+                                                        t.is_rendezvous = true;
+                                                        t.state = .bridging;
+                                                        t.last_active_ms = now;
+                                                        accepted = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                };
+                                }
                             } else if (getStr(p.value.object, "from")) |from_did| {
-                                const from_relay = mgr.findRelaySession() == t.relay_sess or
-                                    (if (mgr.findPeerByDid(t.relay_sess.peer_did)) |rp| rp.isActive(compat.nowSec()) and rp.role == .relay else false);
-                                if (from_relay and mgr.isTrustedDid(from_did)) {
+                                const relay_pq: ?[qs.PQ_PUB_LEN]u8 = if (t.relay_sess.has_peer_pq_pub) t.relay_sess.peer_pq_pub else null;
+                                const allowed_bridge = if (mgr.mesh_store) |ms|
+                                    ms.shareActiveMeshWithRelay(t.relay_sess.peer_did, relay_pq, from_did) or
+                                        (mgr.isConfiguredRelaySession(t.relay_sess) and isPeerInOwnedMesh(ms, from_did))
+                                else
+                                    (mgr.findRelaySession() == t.relay_sess or
+                                        (if (mgr.findPeerByDid(t.relay_sess.peer_did)) |rp| rp.isActive(compat.nowSec()) and rp.role == .relay else false)) and
+                                        mgr.isTrustedDid(from_did);
+                                if (allowed_bridge) {
                                     self.allocator.free(t.peer_did);
                                     t.peer_did = self.allocator.dupe(u8, from_did) catch "";
                                     t.state = .bridging;
@@ -1230,6 +1306,23 @@ pub const RelayClient = struct {
                         }
                     }
                     if (!accepted) {
+                        t.relay_sess.transport.closeStream(t.stream_id) catch {};
+                        t.state = .done;
+                    }
+                }
+            }
+
+            if (t.state == .bridging) {
+                // Enforce revocation, trust removal, E2E intro expiry, and handshake timeout on unestablished initiator tunnels.
+                if (t.is_e2e_intro) {
+                    if (mgr.isRevokedInAnyMesh(t.peer_did) or (t.expires_at > 0 and compat.nowSec() >= t.expires_at)) {
+                        t.relay_sess.transport.closeStream(t.stream_id) catch {};
+                        t.state = .done;
+                    }
+                } else if (!t.is_rendezvous and t.peer_did.len > 0) {
+                    if (!mgr.isTrustedDid(t.peer_did) or
+                        (t.is_initiator and !t.dial_pending and (now - t.started_ms) > 8_000 and mgr.findSessionByDid(t.peer_did) == null))
+                    {
                         t.relay_sess.transport.closeStream(t.stream_id) catch {};
                         t.state = .done;
                     }
@@ -1264,7 +1357,47 @@ pub const RelayClient = struct {
                             _ = wire.sendtoStorage(t.local_fd, pkt_slice, local_mgr_dest) catch {};
                         }
                     } else if (is_hs) {
-                        _ = wire.sendtoStorage(t.local_fd, pkt_slice, local_mgr_dest) catch {};
+                        // Enforce handshake packet direction and inner HandshakeMode (including fragment 0 of 0xC3).
+                        const expected_mode: u8 = if (t.is_e2e_intro)
+                            @backingInt(qs.HandshakeMode.intro)
+                        else if (t.is_rendezvous)
+                            @backingInt(qs.HandshakeMode.join)
+                        else
+                            @backingInt(qs.HandshakeMode.connect);
+                        const mode_ok = blk: {
+                            if (b0 == wire.PACKET_SERVER_HELLO) break :blk t.is_initiator;
+                            if (b0 == wire.PACKET_CLIENT_HELLO) {
+                                if (t.is_initiator or pkt_slice.len < 5) break :blk false;
+                                break :blk pkt_slice[4] == expected_mode;
+                            }
+                            if (b0 == wire.PACKET_HANDSHAKE_FRAG) {
+                                if (!wire.HandshakeReassembler.isValidFragmentHeader(pkt_slice)) break :blk false;
+                                if (pkt_slice[8] == 0) {
+                                    if (pkt_slice.len < wire.HANDSHAKE_FRAG_HDR_LEN + 5) break :blk false;
+                                    const inner_b0 = pkt_slice[wire.HANDSHAKE_FRAG_HDR_LEN];
+                                    if (t.is_initiator) break :blk inner_b0 == wire.PACKET_SERVER_HELLO;
+                                    if (inner_b0 != wire.PACKET_CLIENT_HELLO) break :blk false;
+                                    break :blk pkt_slice[wire.HANDSHAKE_FRAG_HDR_LEN + 4] == expected_mode;
+                                }
+                                break :blk true;
+                            }
+                            break :blk false;
+                        };
+                        if (mode_ok) {
+                            if (t.last_hs_frag_ms == 0) {
+                                t.last_hs_frag_ms = now;
+                            } else if (now > t.last_hs_frag_ms) {
+                                const refill: i64 = @divFloor(now - t.last_hs_frag_ms, 25);
+                                if (refill > 0) {
+                                    t.hs_frag_tokens = @intCast(@min(@as(i64, t.hs_frag_tokens) + refill, 24));
+                                    t.last_hs_frag_ms += refill * 25;
+                                }
+                            }
+                            if (t.hs_frag_tokens > 0) {
+                                t.hs_frag_tokens -= 1;
+                                _ = wire.sendtoStorage(t.local_fd, pkt_slice, local_mgr_dest) catch {};
+                            }
+                        }
                     }
                     const rem = t.rx_buf.items.len - (2 + pkt_len);
                     if (rem > 0) {
@@ -1324,11 +1457,15 @@ pub const RelayClient = struct {
         }
     }
 
-    fn resetStream(self: *RelayClient) void {
+    fn resetStream(self: *RelayClient, sess_opt: ?*qs.PeerSession, backoff: bool) void {
+        if (self.stream_id) |old_sid| {
+            if (sess_opt) |s| s.transport.closeStream(old_sid) catch {};
+        }
         if (self.relay_did) |d| self.allocator.free(d);
         self.relay_did = null;
         self.stream_id = null;
         self.rx_buf.clearRetainingCapacity();
+        if (backoff) self.last_stream_reset_ms = compat.monoMs();
     }
 
     pub fn tick(self: *RelayClient, mgr: *peer_mgr.PeerManager, ice: *ice_mod.IceManager) void {
@@ -1336,7 +1473,7 @@ pub const RelayClient = struct {
         const now = compat.monoMs();
 
         const relay_sess = mgr.findRelaySession() orelse {
-            self.resetStream();
+            self.resetStream(null, false);
             // Even before QUIC session completes, fire STUN probes to configured relays.
             if (mgr.config.relays.items.len > 0 and (self.last_stun_ms == 0 or now - self.last_stun_ms >= 15_000)) {
                 self.last_stun_ms = now;
@@ -1363,31 +1500,42 @@ pub const RelayClient = struct {
             }
         }
 
-        // Open persistent 0x50 control stream to relay if needed.
+        // Open persistent 0x50 control stream to relay if needed (with 2s backoff after stream errors).
         const need_open = self.stream_id == null or self.relay_did == null or !std.mem.eql(u8, self.relay_did.?, relay_sess.peer_did);
         if (need_open) {
-            self.resetStream();
+            if (self.last_stream_reset_ms > 0 and (now - self.last_stream_reset_ms) < 2_000) return;
+            const prev_sess = if (self.relay_did) |old_did| mgr.findSessionByDid(old_did) else null;
+            self.resetStream(prev_sess, false);
             const sid = relay_sess.transport.openStream() catch return;
-            relay_sess.transport.sendOnStream(sid, &[_]u8{@backingInt(wire.StreamKind.relay)}) catch return;
+            relay_sess.sendOnStreamNonblock(sid, &[_]u8{@backingInt(wire.StreamKind.relay)}) catch {
+                relay_sess.transport.closeStream(sid) catch {};
+                self.last_stream_reset_ms = now;
+                return;
+            };
             self.relay_did = self.allocator.dupe(u8, relay_sess.peer_did) catch return;
             self.stream_id = sid;
             self.last_register_ms = 0;
+            self.last_stream_reset_ms = 0;
         }
         const sid = self.stream_id orelse return;
 
-        // Register our srflx endpoint + libdice ICE candidates on the relay.
+        // Register our srflx endpoint on the relay (without exposing ICE credentials).
         if (self.last_register_ms == 0 or ice.srflx_dirty or now - self.last_register_ms >= 25_000) {
             self.sendRegister(relay_sess, sid, ice) catch {};
             ice.srflx_dirty = false;
             self.last_register_ms = now;
         }
 
-        // Register active pending invite hashes across all meshes on the relay for blind NAT-to-NAT join rendezvous.
+        // Register active pending invite hashes ONLY for meshes authorized on this relay.
         if (self.last_invite_sync_ms == 0 or now - self.last_invite_sync_ms >= 5_000) {
             self.last_invite_sync_ms = now;
             const now_sec = compat.nowSec();
+            const relay_pq: ?[qs.PQ_PUB_LEN]u8 = if (relay_sess.has_peer_pq_pub) relay_sess.peer_pq_pub else null;
             if (mgr.mesh_store) |ms| {
                 for (ms.meshes.items) |m| {
+                    const mesh_rel_ok = ms.isActiveRelayInMesh(m, relay_sess.peer_did, relay_pq) or
+                        (m.owned and mgr.isConfiguredRelaySession(relay_sess));
+                    if (!mesh_rel_ok) continue;
                     for (m.invites.tokens.items) |tok| {
                         if (now_sec >= tok.expires_at) continue;
                         const hex_hash = tok.tokenHashHex();
@@ -1396,8 +1544,8 @@ pub const RelayClient = struct {
                             hex_hash,
                             tok.expires_at,
                         }) catch continue;
-                        wire.writeFrameQuic(&relay_sess.transport, sid, imsg) catch {
-                            self.resetStream();
+                        relay_sess.writeFrameNonblock(sid, imsg) catch {
+                            self.resetStream(relay_sess, true);
                             return;
                         };
                     }
@@ -1411,8 +1559,8 @@ pub const RelayClient = struct {
                         hex_hash,
                         tok.expires_at,
                     }) catch continue;
-                    wire.writeFrameQuic(&relay_sess.transport, sid, imsg) catch {
-                        self.resetStream();
+                    relay_sess.writeFrameNonblock(sid, imsg) catch {
+                        self.resetStream(relay_sess, true);
                         return;
                     };
                 }
@@ -1421,8 +1569,8 @@ pub const RelayClient = struct {
 
         // Poll queued signals if any arrived before our control stream opened.
         if (self.last_poll_ms == 0 or now - self.last_poll_ms >= 1000) {
-            wire.writeFrameQuic(&relay_sess.transport, sid, "{\"op\":\"signal_poll\"}") catch {
-                self.resetStream();
+            relay_sess.writeFrameNonblock(sid, "{\"op\":\"signal_poll\"}") catch {
+                self.resetStream(relay_sess, true);
                 return;
             };
             self.last_poll_ms = now;
@@ -1433,20 +1581,20 @@ pub const RelayClient = struct {
         var drained: usize = 0;
         while (drained < 64 * 1024) {
             const n = relay_sess.transport.receiveFromStream(sid, &tmp) catch |err| {
-                if (err == error.StreamClosed) self.resetStream();
+                if (err == error.StreamClosed) self.resetStream(relay_sess, true);
                 return;
             };
             if (n == 0) break;
             drained += n;
             if (self.rx_buf.items.len + n > 256 * 1024 + 4) {
-                self.resetStream();
+                self.resetStream(relay_sess, true);
                 return;
             }
             self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
         }
         while (true) {
             const maybe_frame = wire.tryPopFrameFromBuffer(self.allocator, &self.rx_buf, 256 * 1024) catch {
-                self.resetStream();
+                self.resetStream(relay_sess, true);
                 return;
             };
             const frame = maybe_frame orelse break;
@@ -1454,12 +1602,16 @@ pub const RelayClient = struct {
             self.handleRelayMessage(mgr, relay_sess, sid, ice, frame) catch {};
         }
 
-        // Proactively initiate ICE hole-punching to offline peers across all meshes, or fall back to blind relay when punch failed.
+        // Proactively initiate ICE hole-punching to offline peers ONLY in meshes authorized on this relay.
         if (self.last_auto_punch_ms == 0 or now - self.last_auto_punch_ms >= 10_000) {
             self.last_auto_punch_ms = now;
             const now_sec = compat.nowSec();
+            const relay_pq: ?[qs.PQ_PUB_LEN]u8 = if (relay_sess.has_peer_pq_pub) relay_sess.peer_pq_pub else null;
             if (mgr.mesh_store) |ms| {
                 for (ms.meshes.items) |m| {
+                    const mesh_rel_ok = ms.isActiveRelayInMesh(m, relay_sess.peer_did, relay_pq) or
+                        (m.owned and mgr.isConfiguredRelaySession(relay_sess));
+                    if (!mesh_rel_ok) continue;
                     self.autoPunchRoster(mgr, relay_sess, sid, ice, &m.roster, now_sec);
                 }
             } else {
@@ -1467,12 +1619,16 @@ pub const RelayClient = struct {
             }
         }
 
-        // Periodically attempt direct ICE upgrade for any peer currently on a relayed path.
+        // Periodically attempt direct ICE upgrade for relayed peers ONLY in meshes authorized on this relay.
         if (now - self.last_direct_upgrade_ms >= 30_000) {
             self.last_direct_upgrade_ms = now;
             const now_sec = compat.nowSec();
+            const relay_pq: ?[qs.PQ_PUB_LEN]u8 = if (relay_sess.has_peer_pq_pub) relay_sess.peer_pq_pub else null;
             if (mgr.mesh_store) |ms| {
                 for (ms.meshes.items) |m| {
+                    const mesh_rel_ok = ms.isActiveRelayInMesh(m, relay_sess.peer_did, relay_pq) or
+                        (m.owned and mgr.isConfiguredRelaySession(relay_sess));
+                    if (!mesh_rel_ok) continue;
                     self.directUpgradeRoster(mgr, relay_sess, sid, ice, &m.roster, now_sec);
                 }
             } else {
@@ -1500,7 +1656,7 @@ pub const RelayClient = struct {
                 if (ice.lastPunchFailed(peer.did)) {
                     self.initiateBridge(mgr, peer.did) catch {};
                 } else {
-                    self.sendIceSignal(relay_sess, sid, ice, peer.did, "ice_offer") catch {};
+                    self.sendIceSignal(mgr, relay_sess, sid, ice, peer.did, "ice_offer") catch {};
                 }
             }
         }
@@ -1520,7 +1676,7 @@ pub const RelayClient = struct {
             if (std.mem.eql(u8, peer.did, mgr.identity.did)) continue;
             if (mgr.findSessionByDid(peer.did)) |sess| {
                 if (sess.path == .relay and !ice.hasActivePunch(peer.did) and std.mem.order(u8, mgr.identity.did, peer.did) == .lt) {
-                    self.sendIceSignal(relay_sess, sid, ice, peer.did, "ice_offer") catch {};
+                    self.sendIceSignal(mgr, relay_sess, sid, ice, peer.did, "ice_offer") catch {};
                 }
             }
         }
@@ -1531,7 +1687,9 @@ pub const RelayClient = struct {
         var candidates: std.ArrayList(struct { ep: []const u8, did: ?[]const u8 }) = .empty;
         defer candidates.deinit(self.allocator);
         if (mgr.mesh_store) |ms| {
+            // Only auto-dial relays from owned meshes (never let untrusted foreign meshes hijack the global relay).
             for (ms.meshes.items) |m| {
+                if (!m.owned) continue;
                 for (m.roster.peers.items) |p| {
                     if (!p.isActive(now_sec) or p.role != .relay) continue;
                     if (std.mem.eql(u8, p.did, mgr.identity.did)) continue;
@@ -1549,6 +1707,20 @@ pub const RelayClient = struct {
                 }
             }
         }
+        var resolved_eps: std.ArrayList([]u8) = .empty;
+        defer {
+            for (resolved_eps.items) |ep| self.allocator.free(ep);
+            resolved_eps.deinit(self.allocator);
+        }
+        for (mgr.configured_relay_keys.items) |rk| {
+            if (rk.family != posix.AF.INET) continue;
+            const ep = std.fmt.allocPrint(self.allocator, "{d}.{d}.{d}.{d}:{d}", .{ rk.ip[0], rk.ip[1], rk.ip[2], rk.ip[3], rk.port }) catch continue;
+            resolved_eps.append(self.allocator, ep) catch {
+                self.allocator.free(ep);
+                continue;
+            };
+            candidates.append(self.allocator, .{ .ep = ep, .did = null }) catch {};
+        }
         for (mgr.config.relays.items) |rel| {
             candidates.append(self.allocator, .{ .ep = rel, .did = null }) catch {};
         }
@@ -1556,19 +1728,24 @@ pub const RelayClient = struct {
         const idx = self.failover_idx % candidates.items.len;
         self.failover_idx +%= 1;
         const c = candidates.items[idx];
-        _ = mgr.dialExpected(c.ep, c.did, null, 1200) catch {};
+        mgr.startDialExpectedAsync(c.ep, c.did, 1500, null, 0) catch {};
     }
 
     pub fn triggerPunch(self: *RelayClient, mgr: *peer_mgr.PeerManager, ice: *ice_mod.IceManager, target_did: []const u8) !void {
         const relay_sess = mgr.findRelaySession() orelse return error.NoRelayConnected;
+        const rdid = self.relay_did orelse return error.NoRelayStream;
+        if (!std.mem.eql(u8, rdid, relay_sess.peer_did)) return error.NoRelayStream;
         const sid = self.stream_id orelse return error.NoRelayStream;
-        try self.sendIceSignal(relay_sess, sid, ice, target_did, "ice_offer");
+        if (mgr.mesh_store) |ms| {
+            const relay_pq: ?[qs.PQ_PUB_LEN]u8 = if (relay_sess.has_peer_pq_pub) relay_sess.peer_pq_pub else null;
+            const authorized = ms.shareActiveMeshWithRelay(relay_sess.peer_did, relay_pq, target_did) or
+                (mgr.isConfiguredRelaySession(relay_sess) and isPeerInOwnedMesh(ms, target_did));
+            if (!authorized) return error.NoRelayConnected;
+        }
+        try self.sendIceSignal(mgr, relay_sess, sid, ice, target_did, "ice_offer");
     }
 
     fn sendRegister(self: *RelayClient, sess: *qs.PeerSession, sid: u64, ice: *const ice_mod.IceManager) !void {
-        const desc = try ice.encodeLocalDescription(self.allocator);
-        defer self.allocator.free(desc);
-
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.allocator);
         try out.appendSlice(self.allocator, "{\"op\":\"register\"");
@@ -1576,29 +1753,41 @@ pub const RelayClient = struct {
             try out.appendSlice(self.allocator, ",\"endpoint\":");
             try wire.jsonEscapeAppend(self.allocator, &out, ep);
         }
-        try out.appendSlice(self.allocator, ",\"ice\":");
-        try wire.jsonEscapeAppend(self.allocator, &out, desc);
-        try out.append(self.allocator, '}');
-        try wire.writeFrameQuic(&sess.transport, sid, out.items);
+        try out.appendSlice(self.allocator, ",\"ice\":\"\"}");
+        try sess.writeFrameNonblock(sid, out.items);
     }
 
     fn sendIceSignal(
         self: *RelayClient,
+        mgr: *const peer_mgr.PeerManager,
         sess: *qs.PeerSession,
         sid: u64,
-        ice: *const ice_mod.IceManager,
+        ice: *ice_mod.IceManager,
         target_did: []const u8,
         kind: []const u8,
     ) !void {
-        const desc = try ice.encodeLocalDescription(self.allocator);
+        const desc = try ice.encodeLocalDescriptionForPeer(self.allocator, target_did);
         defer self.allocator.free(desc);
+        const ts = compat.nowSec();
+        const sig_input = try std.fmt.allocPrint(self.allocator, "knot-ice/1\n{s}\n{s}\n{s}\n{d}\n{s}", .{
+            mgr.identity.did, target_did, kind, ts, desc,
+        });
+        defer self.allocator.free(sig_input);
+        const sig = try mgr.identity.sign(sig_input);
+        var sig_b64_buf: [128]u8 = undefined;
+        const sig_b64 = std.base64.standard.Encoder.encode(&sig_b64_buf, &sig);
 
+        var nbuf: [32]u8 = undefined;
         var payload: std.ArrayList(u8) = .empty;
         defer payload.deinit(self.allocator);
         try payload.appendSlice(self.allocator, "{\"type\":");
         try wire.jsonEscapeAppend(self.allocator, &payload, kind);
+        try payload.appendSlice(self.allocator, ",\"ts\":");
+        try payload.appendSlice(self.allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{ts}));
         try payload.appendSlice(self.allocator, ",\"ice\":");
         try wire.jsonEscapeAppend(self.allocator, &payload, desc);
+        try payload.appendSlice(self.allocator, ",\"sig\":");
+        try wire.jsonEscapeAppend(self.allocator, &payload, sig_b64);
         try payload.append(self.allocator, '}');
 
         var frame: std.ArrayList(u8) = .empty;
@@ -1608,7 +1797,7 @@ pub const RelayClient = struct {
         try frame.appendSlice(self.allocator, ",\"payload\":");
         try wire.jsonEscapeAppend(self.allocator, &frame, payload.items);
         try frame.append(self.allocator, '}');
-        try wire.writeFrameQuic(&sess.transport, sid, frame.items);
+        try sess.writeFrameNonblock(sid, frame.items);
         if (std.mem.eql(u8, kind, "ice_offer")) {
             self.recordPendingOffer(target_did, compat.monoMs());
         }
@@ -1656,20 +1845,44 @@ pub const RelayClient = struct {
             break :blk from_did;
         };
 
-        // Ignore self-signals and signals from untrusted/revoked DIDs.
+        // Ignore self-signals, untrusted DIDs, and cross-mesh signals from unauthorized relays.
         if (std.mem.eql(u8, from_did, mgr.identity.did)) return;
         if (!mgr.isTrustedDid(from_did)) return;
+        if (mgr.mesh_store) |ms| {
+            const relay_pq: ?[qs.PQ_PUB_LEN]u8 = if (relay_sess.has_peer_pq_pub) relay_sess.peer_pq_pub else null;
+            const authorized_rel = ms.shareActiveMeshWithRelay(relay_sess.peer_did, relay_pq, from_did) or
+                (mgr.isConfiguredRelaySession(relay_sess) and isPeerInOwnedMesh(ms, from_did));
+            if (!authorized_rel) return;
+        }
 
         const inner = std.json.parseFromSlice(std.json.Value, self.allocator, payload_str, .{}) catch return;
         defer inner.deinit();
         if (inner.value != .object) return;
         const kind = getStr(inner.value.object, "type") orelse return;
         const remote_ice = getStr(inner.value.object, "ice") orelse return;
+        const sig_b64 = getStr(inner.value.object, "sig") orelse return;
+        const ts_v = inner.value.object.get("ts") orelse return;
+        if (ts_v != .integer) return;
+        const now_sec = compat.nowSec();
+        const ts_diff = std.math.sub(i64, now_sec, ts_v.integer) catch return;
+        if (ts_diff > 60 or ts_diff < -60) return;
+
+        // Verify sender's Ed25519 signature so a compromised blind relay cannot forge ICE offers/answers.
+        var sig: [64]u8 = undefined;
+        const dec_len = std.base64.standard.Decoder.calcSizeForSlice(sig_b64) catch return;
+        if (dec_len != 64) return;
+        std.base64.standard.Decoder.decode(&sig, sig_b64) catch return;
+        const sig_input = std.fmt.allocPrint(self.allocator, "knot-ice/1\n{s}\n{s}\n{s}\n{d}\n{s}", .{
+            from_did, mgr.identity.did, kind, ts_v.integer, remote_ice,
+        }) catch return;
+        defer self.allocator.free(sig_input);
+        const identity_mod = @import("identity.zig");
+        if (!identity_mod.verifyDidSignature(self.allocator, from_did, sig_input, sig)) return;
 
         if (std.mem.eql(u8, kind, "ice_offer")) {
             if (ice.hasActivePunch(from_did)) return;
             if (!self.allowOffer(from_did, compat.monoMs())) return;
-            self.sendIceSignal(relay_sess, sid, ice, from_did, "ice_answer") catch {};
+            self.sendIceSignal(mgr, relay_sess, sid, ice, from_did, "ice_answer") catch {};
             ice.startPunch(mgr.identity.did, from_did, from_name, remote_ice) catch {};
         } else if (std.mem.eql(u8, kind, "ice_answer")) {
             const now_ms = compat.monoMs();
@@ -1695,6 +1908,17 @@ pub const RelayClient = struct {
     }
 };
 
+fn isPeerInOwnedMesh(ms: *const @import("mesh_store.zig").MeshStore, peer_did: []const u8) bool {
+    const now = compat.nowSec();
+    for (ms.meshes.items) |m| {
+        if (!m.owned) continue;
+        if (m.roster.findPeerByDid(peer_did)) |p| {
+            if (p.isActive(now)) return true;
+        }
+    }
+    return false;
+}
+
 /// Probe our reflexive IP:port via STUN binding request to a knot relay using libdice.
 pub fn stunDiscoverSelf(allocator: std.mem.Allocator, udp_fd: posix.socket_t, relay_addr: []const u8, timeout_ms: u32) ![]u8 {
     const hp = try wire.parseHostPort(relay_addr, 7443);
@@ -1706,7 +1930,7 @@ pub fn stunDiscoverSelf(allocator: std.mem.Allocator, udp_fd: posix.socket_t, re
     compat.randomBytes(&tx_id);
 
     var req_buf: [128]u8 = undefined;
-    const req = try libdice.stun_build_binding_request(&req_buf, tx_id, null, null);
+    const req = try libdice.stun_build_binding_request(&req_buf, tx_id, null, "knot/libdice");
     _ = try wire.sendtoStorage(udp_fd, req, dest);
 
     const deadline = compat.monoMs() + @as(i64, timeout_ms);

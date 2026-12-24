@@ -161,6 +161,7 @@ fn buildDnsResponseEx(
             name_len += 1;
         }
         for (query[pos .. pos + label_len]) |ch| {
+            if (ch == '.' or ch < 0x21 or ch > 0x7e) return error.InvalidQuery;
             name_buf[name_len] = std.ascii.toLower(ch);
             name_len += 1;
         }
@@ -218,7 +219,8 @@ fn buildDnsResponseEx(
                     }
                 }
             } else {
-                // Unqualified `<label>.<domain>`: personal mesh first, then default mesh, then other owned meshes, then unambiguous joined meshes.
+                // Unqualified `<label>.<domain>`: ALL owned meshes first (personal -> owned default -> other owned),
+                // then default joined mesh, then unambiguous non-default joined meshes.
                 const personal_id = mesh_store_mod.computeMeshId(store.self_did, &store.self_pq_pub_bytes);
                 if (store.findMeshById(&personal_id)) |pm| {
                     if (pm.hostCapAllows("vpn")) {
@@ -230,10 +232,10 @@ fn buildDnsResponseEx(
                 }
                 if (matched_ips.items.len == 0 and !std.mem.eql(u8, store.default_mesh_id, &personal_id)) {
                     if (store.findMeshById(store.default_mesh_id)) |dm| {
-                        if (dm.hostCapAllows("vpn")) {
-                            try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, false, ov_net, ov_prefix, !dm.owned, reserved_ips.items, &matched_ips);
+                        if (dm.owned and dm.hostCapAllows("vpn")) {
+                            try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, false, ov_net, ov_prefix, false, reserved_ips.items, &matched_ips);
                             if (matched_ips.items.len == 0) {
-                                try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, true, ov_net, ov_prefix, !dm.owned, reserved_ips.items, &matched_ips);
+                                try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, true, ov_net, ov_prefix, false, reserved_ips.items, &matched_ips);
                             }
                         }
                     }
@@ -254,31 +256,37 @@ fn buildDnsResponseEx(
                         if (matched_ips.items.len > 0) break;
                     }
                 }
-                if (matched_ips.items.len == 0) {
-                    // Joined meshes: refuse ambiguous name collisions across distinct joined meshes.
-                    var joined_mesh_hits: usize = 0;
-                    for (store.meshes.items) |m| {
-                        if (m.owned or !m.hostCapAllows("vpn")) continue;
-                        if (std.mem.eql(u8, m.id, store.default_mesh_id)) continue;
-                        const before = matched_ips.items.len;
-                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, false, ov_net, ov_prefix, true, reserved_ips.items, &matched_ips);
-                        if (matched_ips.items.len > before) joined_mesh_hits += 1;
-                    }
-                    if (joined_mesh_hits > 1) {
-                        matched_ips.clearRetainingCapacity();
+                // Consult a joined default mesh only after ALL owned meshes have been checked.
+                if (matched_ips.items.len == 0 and !std.mem.eql(u8, store.default_mesh_id, &personal_id)) {
+                    if (store.findMeshById(store.default_mesh_id)) |dm| {
+                        if (!dm.owned and dm.hostCapAllows("vpn")) {
+                            try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, false, ov_net, ov_prefix, true, reserved_ips.items, &matched_ips);
+                            if (matched_ips.items.len == 0) {
+                                try collectDnsMatchesFromRoster(allocator, &dm.roster, label, now_sec, true, ov_net, ov_prefix, true, reserved_ips.items, &matched_ips);
+                            }
+                        }
                     }
                 }
                 if (matched_ips.items.len == 0) {
-                    var joined_tag_hits: usize = 0;
+                    // Non-default joined meshes: refuse any cross-mesh ambiguity across BOTH names and tags combined.
+                    var joined_any_hits: usize = 0;
                     for (store.meshes.items) |m| {
                         if (m.owned or !m.hostCapAllows("vpn")) continue;
                         if (std.mem.eql(u8, m.id, store.default_mesh_id)) continue;
-                        const before = matched_ips.items.len;
-                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, true, ov_net, ov_prefix, true, reserved_ips.items, &matched_ips);
-                        if (matched_ips.items.len > before) joined_tag_hits += 1;
-                    }
-                    if (joined_tag_hits > 1) {
-                        matched_ips.clearRetainingCapacity();
+                        var m_ips: std.ArrayList([4]u8) = .empty;
+                        defer m_ips.deinit(allocator);
+                        try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, false, ov_net, ov_prefix, true, reserved_ips.items, &m_ips);
+                        if (m_ips.items.len == 0) {
+                            try collectDnsMatchesFromRoster(allocator, &m.roster, label, now_sec, true, ov_net, ov_prefix, true, reserved_ips.items, &m_ips);
+                        }
+                        if (m_ips.items.len > 0) {
+                            joined_any_hits += 1;
+                            if (joined_any_hits == 1) {
+                                for (m_ips.items) |ip4| try appendUniqueIp(allocator, &matched_ips, ip4);
+                            } else {
+                                matched_ips.clearRetainingCapacity();
+                            }
+                        }
                     }
                 }
             }
@@ -543,4 +551,46 @@ test "MagicDNS multi-mesh hardening blocks arbitrary IPv4, host_cap bypass, qual
     const q6 = buildTestQuery("db.m1.knot", QTYPE_A, &qbuf);
     const r7 = try buildDnsResponseMeshStore(allocator, qbuf[0..q6], "knot", &ms, &rbuf);
     try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, r7[6..8], .big));
+
+    // 7. Embedded dot inside a single DNS wire label is rejected with InvalidQuery.
+    var raw_dot_q: [64]u8 = undefined;
+    @memset(&raw_dot_q, 0);
+    raw_dot_q[0] = 0xAB;
+    raw_dot_q[1] = 0xCD;
+    raw_dot_q[5] = 1;
+    var p: usize = 12;
+    const evil_lbl = "a.self";
+    raw_dot_q[p] = evil_lbl.len;
+    p += 1;
+    @memcpy(raw_dot_q[p .. p + evil_lbl.len], evil_lbl);
+    p += evil_lbl.len;
+    raw_dot_q[p] = 4;
+    p += 1;
+    @memcpy(raw_dot_q[p .. p + 4], "knot");
+    p += 4;
+    raw_dot_q[p] = 0;
+    p += 1;
+    std.mem.writeInt(u16, raw_dot_q[p..][0..2], QTYPE_A, .big);
+    p += 2;
+    std.mem.writeInt(u16, raw_dot_q[p..][0..2], 1, .big);
+    p += 2;
+    try std.testing.expectError(error.InvalidQuery, buildDnsResponseMeshStore(allocator, raw_dot_q[0..p], "knot", &ms, &rbuf));
+
+    // 8. Even when a joined mesh is set as default_mesh and defines a peer with the same name "srv",
+    //    an owned mesh still takes precedence.
+    var id_m1_srv = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x69));
+    defer id_m1_srv.deinit();
+    var j1f = try j1.roster.issue(&id_m1, .{
+        .action = .trust,
+        .subject_did = id_m1_srv.did,
+        .subject_pq_pub = id_m1_srv.pq_pub_bytes,
+        .subject_name = "srv",
+        .overlay_ipv4 = id_m1_srv.overlayIpv4Str(),
+    });
+    j1f.deinit(allocator);
+    try ms.setDefaultMesh(j1.id);
+    const q8 = buildTestQuery("srv.knot", QTYPE_A, &qbuf);
+    const r8 = try buildDnsResponseMeshStore(allocator, qbuf[0..q8], "knot", &ms, &rbuf);
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, r8[6..8], .big));
+    try std.testing.expectEqualSlices(u8, &id_m1b.overlay_ipv4, r8[r8.len - 4 ..]);
 }

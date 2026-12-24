@@ -166,7 +166,8 @@ pub const IntroToken = struct {
     pub fn verify(self: *const IntroToken, allocator: std.mem.Allocator) bool {
         if (self.version != 2) return false;
         if (!wire.isStrictHex(self.mesh_id, 16, 16)) return false;
-        if (self.isExpired(compat.nowSec())) return false;
+        const now = compat.nowSec();
+        if (self.isExpired(now) or self.expires_at > now + 300) return false;
         if (self.allow.items.len == 0 or self.allow.items.len > MAX_INTRO_ALLOW) return false;
         for (self.allow.items) |c| {
             if (!config_mod.isValidCapability(c)) return false;
@@ -355,7 +356,18 @@ pub fn checkFirstFramePin(allocator: std.mem.Allocator, kind: wire.StreamKind, c
                 0x03, 0x04, 0x19 => "cp",
                 else => return .deny,
             };
-            return if (config_mod.capMatches(cap, req_cap)) .ok else .deny;
+            if (!config_mod.capMatches(cap, req_cap)) return .deny;
+            if (msg_byte == 0x02) {
+                // Decode complete req_pty frame and deny resume/resumable flags so hop guests cannot hijack bastion PTYs.
+                const plen: usize = std.mem.readInt(u32, buf[1..5], .big);
+                if (plen > MAX_CTRL_FRAME) return .deny;
+                if (buf.len < 5 + plen) return .need_more;
+                const link_mod = @import("../fleet/link.zig");
+                var dec = link_mod.decodePtyReqExt(allocator, buf[5 .. 5 + plen]) catch return .deny;
+                defer dec.ext.deinit(allocator);
+                if (dec.ext.resume_latest or dec.ext.resume_id.len > 0 or dec.ext.resumable) return .deny;
+            }
+            return .ok;
         },
         .pipe => {
             if (buf.len < 4) return .need_more;
@@ -379,7 +391,11 @@ pub fn checkFirstFramePin(allocator: std.mem.Allocator, kind: wire.StreamKind, c
             defer parsed.deinit();
             if (parsed.value != .object) return .deny;
             const pk = getStr(parsed.value.object, "kind") orelse "tcp";
-            if (std.mem.eql(u8, cap, "proxy")) return .ok;
+            if (std.mem.eql(u8, pk, "reverse_listen") or std.mem.eql(u8, pk, "reverse_claim")) return .deny;
+            if (std.mem.eql(u8, cap, "proxy")) {
+                if (std.mem.eql(u8, pk, "tcp") or std.mem.eql(u8, pk, "unix") or std.mem.eql(u8, pk, "expose")) return .ok;
+                return .deny;
+            }
             if (std.mem.eql(u8, pk, "expose")) {
                 const svc = getStr(parsed.value.object, "service") orelse return .deny;
                 var req_buf: [160]u8 = undefined;
@@ -409,6 +425,7 @@ pub const ActiveBridgeStream = struct {
     state: BridgeState = .awaiting_req,
     inner_kind: wire.StreamKind = .shell,
     is_e2e_blind: bool = false,
+    intro_expires_at: i64 = 0,
     upstream_mesh_id: []u8,
     target_alias: []u8,
     cap: []u8,
@@ -531,7 +548,13 @@ pub const BridgeDispatcher = struct {
                 continue;
             }
 
-            if (s.state == .splicing and !s.is_e2e_blind and s.inner_kind != .shell and (now - s.last_active_ms) > IDLE_TIMEOUT_MS) {
+            if (s.state == .splicing and s.is_e2e_blind and s.intro_expires_at > 0 and compat.nowSec() >= s.intro_expires_at) {
+                s.closeBoth();
+                s.deinit();
+                _ = self.streams.orderedRemove(i);
+                continue;
+            }
+            if (s.state == .splicing and (s.is_e2e_blind or s.inner_kind != .shell) and (now - s.last_active_ms) > IDLE_TIMEOUT_MS) {
                 s.closeBoth();
                 s.deinit();
                 _ = self.streams.orderedRemove(i);
@@ -553,9 +576,24 @@ pub const BridgeDispatcher = struct {
                     continue;
                 };
                 const m_live = ms.matchBridgeForHop(s.upstream_mesh_id, s.up_sess.peer_did, s.target_alias, s.cap);
-                const still_valid = mgr.isTrustedDid(s.up_sess.peer_did) and
-                    (if (s.down_sess) |ds| mgr.isTrustedDid(ds.peer_did) else false) and
-                    (if (m_live) |ml| (ml.rule.mode == .e2e) == s.is_e2e_blind else false);
+                const down_ok = blk: {
+                    const ml = m_live orelse break :blk false;
+                    if ((ml.rule.mode == .e2e) != s.is_e2e_blind) break :blk false;
+                    const ds = s.down_sess orelse break :blk false;
+                    const target_match = if (ml.direct_peer) |tp|
+                        std.mem.eql(u8, tp.did, ds.peer_did)
+                    else if (ml.next_ad) |ad|
+                        std.mem.eql(u8, ad.via_did, ds.peer_did)
+                    else
+                        false;
+                    if (!target_match) break :blk false;
+                    if (!mgr.isTrustedDid(ds.peer_did)) break :blk false;
+                    const dp = ml.target_mesh.roster.findPeerByDid(ds.peer_did) orelse break :blk false;
+                    if (!dp.isActive(compat.nowSec())) break :blk false;
+                    if (ds.has_peer_pq_pub and !dp.matchesPqPub(ds.peer_pq_pub)) break :blk false;
+                    break :blk true;
+                };
+                const still_valid = mgr.isTrustedDid(s.up_sess.peer_did) and down_ok;
                 if (!still_valid) {
                     s.closeBoth();
                     s.deinit();
@@ -709,6 +747,7 @@ pub const BridgeDispatcher = struct {
             s.down_sess = down_sess;
             s.down_sid = dsid;
             s.is_e2e_blind = true;
+            s.intro_expires_at = intro.expires_at;
             s.state = .splicing;
             return;
         }
@@ -739,8 +778,11 @@ pub const BridgeDispatcher = struct {
         if (match.next_ad) |ad| {
             // Transitive multi-hop chain: open downstream 0x60 stream to `ad.via_did` with ttl - 1.
             if (ttl <= 1) return error.HopLimitExceeded;
+            const via_peer = match.target_mesh.roster.findPeerByDid(ad.via_did) orelse return error.AccessDenied;
+            if (!via_peer.isActive(compat.nowSec())) return error.AccessDenied;
             const down_sess = mgr.findSessionByDid(ad.via_did) orelse return error.TargetOffline;
             if (down_sess.transport.isRemoteClosed()) return error.TargetOffline;
+            if (down_sess.has_peer_pq_pub and !via_peer.matchesPqPub(down_sess.peer_pq_pub)) return error.AccessDenied;
             const dsid = try down_sess.transport.openStream();
             errdefer down_sess.transport.closeStream(dsid) catch {};
             try down_sess.sendOnStreamNonblock(dsid, &[_]u8{@backingInt(wire.StreamKind.bridge)});
@@ -1202,7 +1244,65 @@ test "bridge: first-frame capability pinning blocks escalation and IntroToken re
     parsed4.dst_pq_pin[0] ^= 0xff;
     try std.testing.expect(!parsed4.verify(allocator));
 
+    // Oversized future expires_at (>300s) is rejected even with valid signatures.
+    var long_tok = try IntroToken.sign(allocator, &id_v, "0123456789abcdef", id_src.did, id_src.pq_pub_bytes, id_dst.did, id_dst.pq_pin, &.{"exec"}, 60);
+    defer long_tok.deinit(allocator);
+    long_tok.expires_at = compat.nowSec() + 3600;
+    const long_msg = try long_tok.signingBytes(allocator);
+    defer allocator.free(long_msg);
+    long_tok.ed_sig = try id_v.sign(long_msg);
+    long_tok.pq_sig = try id_v.signPq(long_msg);
+    try std.testing.expect(!long_tok.verify(allocator));
+
     // Delimiter-injected capability in JSON is rejected on parse.
     const bad_cap_json = "{\"v\":2,\"id\":\"00112233445566778899aabbccddeeff\",\"mesh_id\":\"0123456789abcdef\",\"voucher_did\":\"did:key:a\",\"voucher_pq_pub\":\"AA==\",\"src_did\":\"did:key:b\",\"src_pq_pub\":\"AA==\",\"dst_did\":\"did:key:c\",\"dst_pq_pin\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"allow\":[\"pipe:foo,*\"],\"expires_at\":9999999999,\"ed_sig\":\"AA==\",\"pq_sig\":\"AA==\"}";
     try std.testing.expectError(error.InvalidIntroToken, IntroToken.fromJson(allocator, bad_cap_json));
+
+    // 4. Hop-mode req_pty rejects resumable/resume_latest/resume_id and permits non-resumable PTYs.
+    const link = @import("../fleet/link.zig");
+    const pty_resumable = try link.encodePtyReqExt(allocator, .{ .rows = 24, .cols = 80 }, "xterm-256color", "", "", .{ .resumable = true });
+    defer allocator.free(pty_resumable);
+    var pty_res_frame = try allocator.alloc(u8, 5 + pty_resumable.len);
+    defer allocator.free(pty_res_frame);
+    pty_res_frame[0] = 0x02;
+    std.mem.writeInt(u32, pty_res_frame[1..5], @intCast(pty_resumable.len), .big);
+    @memcpy(pty_res_frame[5..], pty_resumable);
+    try std.testing.expectEqual(PinResult.deny, checkFirstFramePin(allocator, .shell, "shell", pty_res_frame));
+
+    const pty_resume_latest = try link.encodePtyReqExt(allocator, .{ .rows = 24, .cols = 80 }, "xterm-256color", "", "", .{ .resumable = false, .resume_latest = true });
+    defer allocator.free(pty_resume_latest);
+    var pty_rl_frame = try allocator.alloc(u8, 5 + pty_resume_latest.len);
+    defer allocator.free(pty_rl_frame);
+    pty_rl_frame[0] = 0x02;
+    std.mem.writeInt(u32, pty_rl_frame[1..5], @intCast(pty_resume_latest.len), .big);
+    @memcpy(pty_rl_frame[5..], pty_resume_latest);
+    try std.testing.expectEqual(PinResult.deny, checkFirstFramePin(allocator, .shell, "shell", pty_rl_frame));
+
+    const pty_nonres = try link.encodePtyReqExt(allocator, .{ .rows = 24, .cols = 80 }, "xterm-256color", "", "", .{ .resumable = false });
+    defer allocator.free(pty_nonres);
+    var pty_ok_frame = try allocator.alloc(u8, 5 + pty_nonres.len);
+    defer allocator.free(pty_ok_frame);
+    pty_ok_frame[0] = 0x02;
+    std.mem.writeInt(u32, pty_ok_frame[1..5], @intCast(pty_nonres.len), .big);
+    @memcpy(pty_ok_frame[5..], pty_nonres);
+    try std.testing.expectEqual(PinResult.ok, checkFirstFramePin(allocator, .shell, "shell", pty_ok_frame));
+
+    // 5. Hop-mode proxy rejects reverse_listen/reverse_claim and permits outbound tcp/unix/expose.
+    const rev_json = "{\"kind\":\"reverse_listen\",\"proto\":\"tcp\",\"bind\":\"127.0.0.1:443\"}";
+    var rev_frame: [4 + rev_json.len]u8 = undefined;
+    std.mem.writeInt(u32, rev_frame[0..4], rev_json.len, .big);
+    @memcpy(rev_frame[4..], rev_json);
+    try std.testing.expectEqual(PinResult.deny, checkFirstFramePin(allocator, .proxy, "proxy", &rev_frame));
+
+    const claim_json = "{\"kind\":\"reverse_claim\",\"listener_id\":\"a\",\"conn_id\":\"b\"}";
+    var claim_frame: [4 + claim_json.len]u8 = undefined;
+    std.mem.writeInt(u32, claim_frame[0..4], claim_json.len, .big);
+    @memcpy(claim_frame[4..], claim_json);
+    try std.testing.expectEqual(PinResult.deny, checkFirstFramePin(allocator, .proxy, "proxy", &claim_frame));
+
+    const tcp_json = "{\"kind\":\"tcp\",\"target\":\"127.0.0.1:8080\"}";
+    var tcp_frame: [4 + tcp_json.len]u8 = undefined;
+    std.mem.writeInt(u32, tcp_frame[0..4], tcp_json.len, .big);
+    @memcpy(tcp_frame[4..], tcp_json);
+    try std.testing.expectEqual(PinResult.ok, checkFirstFramePin(allocator, .proxy, "proxy", &tcp_frame));
 }

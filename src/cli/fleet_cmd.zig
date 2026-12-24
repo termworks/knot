@@ -85,18 +85,26 @@ fn tryDaemonExec(
 const PeerTarget = struct {
     name: []u8,
     endpoint: []u8,
+    did: ?[]u8 = null,
 
     fn deinit(self: *PeerTarget, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         allocator.free(self.endpoint);
+        if (self.did) |d| allocator.free(d);
     }
 };
 
 fn resolvePeerEndpoint(allocator: std.mem.Allocator, roster: *const roster_mod.Roster, query: []const u8) !PeerTarget {
     if (roster.findPeer(query)) |p| {
+        const name = try allocator.dupe(u8, p.name);
+        errdefer allocator.free(name);
+        const ep = try allocator.dupe(u8, if (p.endpoints.items.len > 0) p.endpoints.items[0] else "");
+        errdefer allocator.free(ep);
+        const did = try allocator.dupe(u8, p.did);
         return .{
-            .name = try allocator.dupe(u8, p.name),
-            .endpoint = try allocator.dupe(u8, if (p.endpoints.items.len > 0) p.endpoints.items[0] else ""),
+            .name = name,
+            .endpoint = ep,
+            .did = did,
         };
     }
     if (std.mem.indexOfScalar(u8, query, ':') != null) {
@@ -238,25 +246,33 @@ fn parseGraceSec(raw: []const u8) !u32 {
 }
 
 pub fn handleShell(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    const code = try handleShellInner(allocator, args);
+    const code = try handleShellInner(allocator, null, args);
     if (code != 0) std.process.exit(code);
 }
 
-fn handleShellInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 {
+pub fn handleShellForPeer(allocator: std.mem.Allocator, explicit_peer: []const u8, args: []const []const u8) !void {
+    const code = try handleShellInner(allocator, explicit_peer, args);
+    if (code != 0) std.process.exit(code);
+}
+
+fn handleShellInner(allocator: std.mem.Allocator, explicit_peer: ?[]const u8, args: []const []const u8) !u8 {
     var parsed = try cli.parse(allocator, args, &.{ "config", "cd", "timeout", "shell", "env", "grace", "forward", "expose" });
     defer parsed.deinit();
 
-    if (parsed.positionals.items.len == 0) {
-        ui.printErr(allocator, "usage: knot <peer> [--cd DIR] [--shell SH] [--env K=V] [--resume [ID]] [--forward SPEC] [--expose SPEC] [-- CMD...]", .{});
-        ui.printHintStderr(allocator, "run `knot -h` for examples", .{});
-        return 2;
-    }
-    const peer_q = parsed.positionals.items[0];
+    const peer_q = if (explicit_peer) |ep| ep else blk: {
+        if (parsed.positionals.items.len == 0) {
+            ui.printErr(allocator, "usage: knot <peer> [--cd DIR] [--shell SH] [--env K=V] [--resume [ID]] [--forward SPEC] [--expose SPEC] [-- CMD...]", .{});
+            ui.printHintStderr(allocator, "run `knot -h` for examples", .{});
+            return 2;
+        }
+        break :blk parsed.positionals.items[0];
+    };
+    const extra_start: usize = if (explicit_peer != null) 0 else 1;
     var resume_id: []const u8 = parsed.getValue("resume") orelse "";
     var resume_latest = parsed.hasFlag("resume");
-    if (parsed.positionals.items.len > 1) {
-        const extra = parsed.positionals.items[1];
-        if (resume_latest and resume_id.len == 0 and parsed.positionals.items.len == 2 and wire.isStrictHex(extra, 32, 32)) {
+    if (parsed.positionals.items.len > extra_start) {
+        const extra = parsed.positionals.items[extra_start];
+        if (resume_latest and resume_id.len == 0 and parsed.positionals.items.len == extra_start + 1 and wire.isStrictHex(extra, 32, 32)) {
             resume_id = extra;
             resume_latest = false;
         } else {
@@ -379,23 +395,26 @@ fn handleShellInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 
                 const alloc = std.heap.c_allocator;
                 const reopened = client.openDaemonStream(alloc, self.sock_path, self.peer, .shell) catch return null;
                 alloc.free(reopened.endpoint);
+                alloc.free(reopened.peer_did);
                 return reopened.fd;
             }
         };
         var rctx = ReconnectCtx{ .sock_path = sock, .peer = peer_q };
 
+        const eff_resumable = resumable and cmd.len == 0 and !ds.is_hop;
         return link.clientPtyOverFdExt(allocator, ds.fd, .{
             .cd = cd,
             .cmd = cmd,
             .shell = shell,
             .env = env_pairs.items,
-            .resumable = resumable and cmd.len == 0,
-            .resume_id = resume_id,
-            .resume_latest = resume_latest,
+            .resumable = eff_resumable,
+            .resume_id = if (ds.is_hop) "" else resume_id,
+            .resume_latest = if (ds.is_hop) false else resume_latest,
             .grace_sec = grace_sec,
             .peer_label = peer_q,
+            .peer_did = ds.peer_did,
             .reconnect_ctx = &rctx,
-            .reconnect_fn = if (resumable and cmd.len == 0) ReconnectCtx.reopen else null,
+            .reconnect_fn = if (eff_resumable) ReconnectCtx.reopen else null,
         });
     } else |err| {
         if (err != error.DaemonNotRunning) {
@@ -423,7 +442,7 @@ fn handleShellInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 
 
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
-    const sess = try mgr.dial(target.endpoint, null, 5000);
+    const sess = try mgr.dialExpected(target.endpoint, target.did, null, 5000);
 
     if (!want_tty and cmd.len > 0) {
         var res = try link.clientExecExt(allocator, &mgr, sess, cd, cmd, .{
@@ -431,8 +450,18 @@ fn handleShellInner(allocator: std.mem.Allocator, args: []const []const u8) !u8 
             .env = env_pairs.items,
         }, timeout_ms);
         defer res.deinit(allocator);
-        compat.writeStdout(res.stdout);
-        compat.writeStderr(res.stderr);
+        if ((posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null) {
+            var out_f = link.Osc44xxxFilter{};
+            out_f.writeFiltered(allocator, res.stdout);
+        } else {
+            compat.writeStdout(res.stdout);
+        }
+        if ((posix.tcgetattr(posix.STDERR_FILENO) catch null) != null) {
+            var err_f = link.Osc44xxxFilter{};
+            err_f.writeFilteredStderr(allocator, res.stderr);
+        } else {
+            compat.writeStderr(res.stderr);
+        }
         return res.exit_code;
     }
 
@@ -499,6 +528,7 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
             try targets.append(allocator, .{
                 .name = try allocator.dupe(u8, peer.name),
                 .endpoint = try allocator.dupe(u8, if (peer.endpoints.items.len > 0) peer.endpoints.items[0] else ""),
+                .did = try allocator.dupe(u8, peer.did),
             });
         }
     } else {
@@ -615,7 +645,7 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 if (peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0")) |mgr_v| {
                     var mgr = mgr_v;
                     defer mgr.deinit();
-                    if (mgr.dial(t.endpoint, null, 4000)) |sess| {
+                    if (mgr.dialExpected(t.endpoint, t.did, null, 4000)) |sess| {
                         if (link.clientExec(allocator, &mgr, sess, cd, cmd, timeout_ms)) |res| {
                             outcomes[i] = .{
                                 .ok = true,
@@ -669,8 +699,37 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
             else
                 std.fmt.bufPrint(&exit_buf, "exit {d}", .{ec}) catch "failed";
             ui.printHeadingBadge(allocator, t.name, exit_label, if (ec == 0) .ok else .bad, outcomes[i].endpoint);
-            compat.writeStdout(outcomes[i].stdout);
-            compat.writeStderr(outcomes[i].stderr);
+            const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
+            const stderr_tty = (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
+            if (targets.items.len > 1) {
+                if (stdout_tty) {
+                    const safe_out = try sanitizeMultilineTerminalOutput(allocator, outcomes[i].stdout);
+                    defer allocator.free(safe_out);
+                    compat.writeStdout(safe_out);
+                } else {
+                    compat.writeStdout(outcomes[i].stdout);
+                }
+                if (stderr_tty) {
+                    const safe_err = try sanitizeMultilineTerminalOutput(allocator, outcomes[i].stderr);
+                    defer allocator.free(safe_err);
+                    compat.writeStderr(safe_err);
+                } else {
+                    compat.writeStderr(outcomes[i].stderr);
+                }
+            } else {
+                if (stdout_tty) {
+                    var out_f = link.Osc44xxxFilter{};
+                    out_f.writeFiltered(allocator, outcomes[i].stdout);
+                } else {
+                    compat.writeStdout(outcomes[i].stdout);
+                }
+                if (stderr_tty) {
+                    var err_f = link.Osc44xxxFilter{};
+                    err_f.writeFilteredStderr(allocator, outcomes[i].stderr);
+                } else {
+                    compat.writeStderr(outcomes[i].stderr);
+                }
+            }
         }
     }
 
@@ -807,6 +866,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             .label = "pull",
             .json_progress = json_out,
             .file_label = spec.path,
+            .timeout_ms = timeout_ms,
         });
         return;
     }
@@ -829,12 +889,15 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             var list_res = tryDaemonExec(allocator, sock, sr.peer, sr.path, "find . -type f -print0", timeout_ms) orelse return error.RemoteCpFailed;
             defer list_res.deinit(allocator);
             if (list_res.exit_code != 0) return error.RemoteCpFailed;
+            if (list_res.stdout.len > 512 * 1024) return error.TooManyFiles;
             var total_bytes: u64 = 0;
             var file_count: usize = 0;
             var skipped_count: usize = 0;
+            var entries_seen: usize = 0;
             var it = std.mem.splitScalar(u8, list_res.stdout, 0);
             while (it.next()) |raw_rel| {
-                if (file_count + skipped_count >= 4096) return error.TooManyFiles;
+                entries_seen += 1;
+                if (entries_seen > 4096) return error.TooManyFiles;
                 const rel = if (std.mem.startsWith(u8, raw_rel, "./")) raw_rel[2..] else raw_rel;
                 if (!isSafeRelativePath(rel)) continue;
                 const spath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ sr.path, rel });
@@ -863,6 +926,8 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                         } else |_| {}
                     }
                 }
+                if (total_bytes >= link.ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
+                const remaining_budget = link.ActiveShellStream.MAX_CP_BYTES - total_bytes;
                 var s_stream = try client.openDaemonStreamWithCap(allocator, sock, sr.peer, .shell, "cp");
                 defer s_stream.deinit(allocator);
                 var d_stream = try client.openDaemonStreamWithCap(allocator, sock, dr.peer, .shell, "cp");
@@ -872,6 +937,8 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                     .json_progress = json_out,
                     .file_label = rel,
                     .total_hint = size_hint,
+                    .timeout_ms = timeout_ms,
+                    .max_bytes = remaining_budget,
                 });
                 file_count += 1;
             }
@@ -983,6 +1050,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                     .label = lbl,
                     .json_progress = json_out,
                     .file_label = rel,
+                    .timeout_ms = timeout_ms,
                 });
                 pushed_count += 1;
             }
@@ -1030,6 +1098,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 .label = "push",
                 .json_progress = json_out,
                 .file_label = src,
+                .timeout_ms = timeout_ms,
             });
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
             if (json_out) {
@@ -1062,7 +1131,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
         var target = try resolvePeerEndpoint(allocator, &roster, peer_q);
         defer target.deinit(allocator);
-        const sess = try mgr.dial(target.endpoint, null, 5000);
+        const sess = try mgr.dialExpected(target.endpoint, target.did, null, 5000);
         const bytes = try link.clientCpPush(allocator, &mgr, sess, src, remote_path, timeout_ms);
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
         if (json_out) {
@@ -1080,22 +1149,34 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const remote_path = sr.path;
         const start = compat.nowMs();
         if (recursive and remoteIsDir(allocator, sock, peer_q, remote_path)) {
+            const clean_dst = std.mem.trimEnd(u8, dst, "/");
+            if (clean_dst.len == 0) return error.InvalidPath;
+            if (compat.lstatPath(clean_dst)) |dst_st| {
+                if (dst_st.isLink()) return error.AccessDenied;
+            }
             var list_res = tryDaemonExec(allocator, sock, peer_q, remote_path, "find . -type f -print0", timeout_ms) orelse return error.RemoteCpFailed;
             defer list_res.deinit(allocator);
             if (list_res.exit_code != 0) return error.RemoteCpFailed;
+            if (list_res.stdout.len > 512 * 1024) return error.TooManyFiles;
             var total_bytes: u64 = 0;
             var file_count: usize = 0;
             var skipped_count: usize = 0;
+            var entries_seen: usize = 0;
             var it = std.mem.splitScalar(u8, list_res.stdout, 0);
             while (it.next()) |raw_rel| {
-                if (file_count + skipped_count >= 4096) return error.TooManyFiles;
+                entries_seen += 1;
+                if (entries_seen > 4096) return error.TooManyFiles;
                 const rel = if (std.mem.startsWith(u8, raw_rel, "./")) raw_rel[2..] else raw_rel;
                 if (!isSafeRelativePath(rel)) continue;
-                if (hasSymlinkSegment(allocator, dst, rel)) continue;
+                if (hasSymlinkSegment(allocator, clean_dst, rel)) continue;
                 const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
                 defer allocator.free(rpath);
-                const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, rel });
+                const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dst, rel });
                 defer allocator.free(lpath);
+                // Block malicious remote peers from overwriting local knot/ssh/shell secrets on recursive pull.
+                if (link.isForbiddenLocalCpPath(allocator, lpath)) continue;
+                if (total_bytes >= link.ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
+                const remaining_budget = link.ActiveShellStream.MAX_CP_BYTES - total_bytes;
                 if (update_only) {
                     if (compat.lstatPath(lpath)) |lst| {
                         if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |sds_val| {
@@ -1116,6 +1197,8 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                     .label = "pull",
                     .json_progress = json_out,
                     .file_label = rel,
+                    .timeout_ms = timeout_ms,
+                    .max_bytes = remaining_budget,
                 });
                 file_count += 1;
             }
@@ -1138,6 +1221,13 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             }
             return;
         }
+        if (!std.mem.eql(u8, dst, "-")) {
+            const clean_dst = std.mem.trimEnd(u8, dst, "/");
+            if (compat.lstatPath(clean_dst)) |dst_st| {
+                if (dst_st.isLink()) return error.AccessDenied;
+            }
+            if (link.isForbiddenLocalCpPath(allocator, clean_dst)) return error.AccessDenied;
+        }
         if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
@@ -1145,6 +1235,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 .label = "pull",
                 .json_progress = json_out,
                 .file_label = remote_path,
+                .timeout_ms = timeout_ms,
             });
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
             if (json_out and !std.mem.eql(u8, dst, "-")) {
@@ -1177,7 +1268,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
         var target = try resolvePeerEndpoint(allocator, &roster, peer_q);
         defer target.deinit(allocator);
-        const sess = try mgr.dial(target.endpoint, null, 5000);
+        const sess = try mgr.dialExpected(target.endpoint, target.did, null, 5000);
         const bytes = try link.clientCpPull(allocator, &mgr, sess, remote_path, dst, timeout_ms);
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
         if (json_out) {
@@ -1381,13 +1472,74 @@ fn sanitizeTerminalText(allocator: std.mem.Allocator, raw: []const u8, max_len: 
     return out;
 }
 
+fn sanitizeMultilineTerminalOutput(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        const c = raw[i];
+        if (c == 0x1b) {
+            if (i + 1 < raw.len) {
+                const n = raw[i + 1];
+                if (n == '[') {
+                    i += 2;
+                    while (i < raw.len and !(raw[i] >= 0x40 and raw[i] <= 0x7e)) : (i += 1) {}
+                    continue;
+                } else if (n == ']' or n == 'P' or n == '_' or n == '^') {
+                    i += 2;
+                    while (i < raw.len) : (i += 1) {
+                        if (raw[i] == 0x07) break;
+                        if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '\\') {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+        // Strip UTF-8 encoded C1 controls (U+0080..U+009F = 0xC2 0x80..0x9F).
+        if (c == 0xC2 and i + 1 < raw.len and raw[i + 1] >= 0x80 and raw[i + 1] <= 0x9f) {
+            i += 1;
+            continue;
+        }
+        // Preserve valid multi-byte UTF-8 sequences intact (including continuation bytes in 0x80..0x9F).
+        if (c >= 0xC2) {
+            const seq_len: usize = if ((c & 0xE0) == 0xC0) 2 else if ((c & 0xF0) == 0xE0) 3 else if ((c & 0xF8) == 0xF0) 4 else 0;
+            if (seq_len >= 2 and i + seq_len <= raw.len) {
+                var valid_utf8 = true;
+                for (raw[i + 1 .. i + seq_len]) |cb| {
+                    if ((cb & 0xC0) != 0x80) {
+                        valid_utf8 = false;
+                        break;
+                    }
+                }
+                if (valid_utf8) {
+                    try out.appendSlice(allocator, raw[i .. i + seq_len]);
+                    i += seq_len - 1;
+                    continue;
+                }
+            }
+            continue;
+        }
+        if (c == '\n' or c == '\t' or (c >= 0x20 and c < 0x7f)) {
+            try out.append(allocator, c);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn hasSymlinkSegment(allocator: std.mem.Allocator, dst: []const u8, rel: []const u8) bool {
-    if (compat.lstatPath(dst)) |dst_st| {
+    const clean_dst = std.mem.trimEnd(u8, dst, "/");
+    if (clean_dst.len == 0) return true;
+    if (compat.lstatPath(clean_dst)) |dst_st| {
         if (dst_st.isLink()) return true;
     }
     var cur: std.ArrayList(u8) = .empty;
     defer cur.deinit(allocator);
-    cur.appendSlice(allocator, dst) catch return true;
+    cur.appendSlice(allocator, clean_dst) catch return true;
     var segs = std.mem.splitScalar(u8, rel, '/');
     while (segs.next()) |seg| {
         if (seg.len == 0) continue;
@@ -1403,7 +1555,22 @@ fn hasSymlinkSegment(allocator: std.mem.Allocator, dst: []const u8, rel: []const
 fn isSafeRelativePath(rel: []const u8) bool {
     if (rel.len == 0 or rel.len > 1024) return false;
     if (rel[0] == '/' or rel[0] == '\\') return false;
-    if (std.mem.indexOfScalar(u8, rel, 0) != null) return false;
+    var i: usize = 0;
+    while (i < rel.len) : (i += 1) {
+        const c = rel[i];
+        if (c < 0x20 or c == 0x7f) return false;
+        if (c == 0xC2 and i + 1 < rel.len and rel[i + 1] >= 0x80 and rel[i + 1] <= 0x9f) return false;
+        if (c >= 0xC2) {
+            const seq_len: usize = if ((c & 0xE0) == 0xC0) 2 else if ((c & 0xF0) == 0xE0) 3 else if ((c & 0xF8) == 0xF0) 4 else return false;
+            if (i + seq_len > rel.len) return false;
+            for (rel[i + 1 .. i + seq_len]) |cb| {
+                if ((cb & 0xC0) != 0x80) return false;
+            }
+            i += seq_len - 1;
+        } else if (c >= 0x80) {
+            return false;
+        }
+    }
     var segs = std.mem.splitScalar(u8, rel, '/');
     while (segs.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;

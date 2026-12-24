@@ -172,7 +172,7 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
             };
             var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
             defer mgr.deinit();
-            const sess = try mgr.dial(ep, null, 5000);
+            const sess = try mgr.dialExpected(ep.endpoint, ep.did, null, 5000);
             const cid_key = wire.cidKey(sess.local_cid);
 
             var rev = try forward.openReverseListenStream(allocator, &mgr, sess, mapping.local, 5000);
@@ -293,7 +293,7 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
         };
         var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
         defer mgr.deinit();
-        const sess = try mgr.dial(ep, null, 5000);
+        const sess = try mgr.dialExpected(ep.endpoint, ep.did, null, 5000);
         const cid_key = wire.cidKey(sess.local_cid);
 
         var active: std.ArrayList(forward.QuicBridge) = .empty;
@@ -415,9 +415,21 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     compat.printStdout(allocator, "  {s}listen{s}         {s}{s}:{d}{s}\n", .{ st.mute(), st.reset(), st.ok(), hp.host, srv.port, st.reset() });
     ui.printFactColored(allocator, "via peer", .accent, peer_q);
     compat.writeStdout("\n");
-    ui.printHint(allocator, "use with: ALL_PROXY=socks5h://{s}:{d} curl https://ifconfig.me", .{ hp.host, srv.port });
+    ui.printHint(allocator, "use with: ALL_PROXY=socks5://{s}:{d} curl https://ifconfig.me", .{ hp.host, srv.port });
 
     if (use_daemon) {
+        const PendingDaemonSocks = struct {
+            fd: posix.socket_t,
+            started_ms: i64,
+            stage: enum { greeting, request } = .greeting,
+            buf: [512]u8 = undefined,
+            len: usize = 0,
+        };
+        var pending: std.ArrayList(PendingDaemonSocks) = .empty;
+        defer {
+            for (pending.items) |pc| compat.closeFd(pc.fd);
+            pending.deinit(allocator);
+        }
         var active: std.ArrayList(forward.FdBridge) = .empty;
         defer {
             for (active.items) |c| {
@@ -427,41 +439,155 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
             active.deinit(allocator);
         }
         while (!g_tunnel_stop.load(.acquire)) {
-            while (forward.acceptTcpNonblock(srv.listen_fd)) |cfd| {
-                if (active.items.len >= 64) {
+            const now = compat.monoMs();
+            var accepted: usize = 0;
+            while (accepted < 8) : (accepted += 1) {
+                const cfd = forward.acceptTcpNonblock(srv.listen_fd) orelse break;
+                if (active.items.len + pending.items.len >= 64) {
                     compat.closeFd(cfd);
                     continue;
                 }
-                var target = socks5.handshakeServer(allocator, cfd) catch {
+                pending.append(allocator, .{ .fd = cfd, .started_ms = now }) catch {
                     compat.closeFd(cfd);
-                    continue;
                 };
-                defer target.deinit(allocator);
-                const target_str = target.formatHostPort(allocator) catch {
-                    compat.closeFd(cfd);
+            }
+            var pi: usize = 0;
+            while (pi < pending.items.len) {
+                const pc = &pending.items[pi];
+                if (now - pc.started_ms > 5_000) {
+                    compat.closeFd(pc.fd);
+                    _ = pending.orderedRemove(pi);
                     continue;
-                };
-                defer allocator.free(target_str);
+                }
+                if (pc.len < pc.buf.len) {
+                    const rc = linux.read(pc.fd, pc.buf[pc.len..].ptr, pc.buf.len - pc.len);
+                    const e = linux.errno(rc);
+                    if (e == .SUCCESS) {
+                        if (rc == 0) {
+                            compat.closeFd(pc.fd);
+                            _ = pending.orderedRemove(pi);
+                            continue;
+                        }
+                        pc.len += rc;
+                    } else if (e != .AGAIN and e != .INTR) {
+                        compat.closeFd(pc.fd);
+                        _ = pending.orderedRemove(pi);
+                        continue;
+                    }
+                }
+                if (pc.stage == .greeting) {
+                    if (pc.len >= 2) {
+                        if (pc.buf[0] != 0x05) {
+                            compat.closeFd(pc.fd);
+                            _ = pending.orderedRemove(pi);
+                            continue;
+                        }
+                        const need: usize = 2 + @as(usize, pc.buf[1]);
+                        if (pc.len >= need) {
+                            forward.writeNonblockWithRetry(pc.fd, &[_]u8{ 0x05, 0x00 }) catch {
+                                compat.closeFd(pc.fd);
+                                _ = pending.orderedRemove(pi);
+                                continue;
+                            };
+                            const rem = pc.len - need;
+                            if (rem > 0) std.mem.copyForwards(u8, pc.buf[0..rem], pc.buf[need..pc.len]);
+                            pc.len = rem;
+                            pc.stage = .request;
+                        }
+                    }
+                    pi += 1;
+                    continue;
+                }
+                if (pc.len >= 4) {
+                    if (pc.buf[0] != 0x05 or pc.buf[1] != 0x01) {
+                        socks5.sendReply(pc.fd, 0x07) catch {};
+                        compat.closeFd(pc.fd);
+                        _ = pending.orderedRemove(pi);
+                        continue;
+                    }
+                    const atyp = pc.buf[3];
+                    var tbuf: [300]u8 = undefined;
+                    var target_opt: ?[]const u8 = null;
+                    var need: usize = 0;
+                    if (atyp == 0x01) {
+                        need = 10;
+                        if (pc.len >= need) {
+                            const port = std.mem.readInt(u16, pc.buf[8..10], .big);
+                            if (port == 0) {
+                                socks5.sendReply(pc.fd, 0x05) catch {};
+                                compat.closeFd(pc.fd);
+                                _ = pending.orderedRemove(pi);
+                                continue;
+                            }
+                            target_opt = std.fmt.bufPrint(&tbuf, "{d}.{d}.{d}.{d}:{d}", .{ pc.buf[4], pc.buf[5], pc.buf[6], pc.buf[7], port }) catch null;
+                        }
+                    } else if (atyp == 0x03) {
+                        if (pc.len >= 5) {
+                            const dlen: usize = pc.buf[4];
+                            if (dlen == 0) {
+                                socks5.sendReply(pc.fd, 0x08) catch {};
+                                compat.closeFd(pc.fd);
+                                _ = pending.orderedRemove(pi);
+                                continue;
+                            }
+                            need = 5 + dlen + 2;
+                            if (pc.len >= need) {
+                                const dom = pc.buf[5 .. 5 + dlen];
+                                const dom_ok = std.mem.eql(u8, dom, "localhost") or wire.parseIpv4Literal(dom) != null;
+                                const port = std.mem.readInt(u16, pc.buf[5 + dlen ..][0..2], .big);
+                                if (!dom_ok or port == 0) {
+                                    socks5.sendReply(pc.fd, if (!dom_ok) 0x08 else 0x05) catch {};
+                                    compat.closeFd(pc.fd);
+                                    _ = pending.orderedRemove(pi);
+                                    continue;
+                                }
+                                target_opt = std.fmt.bufPrint(&tbuf, "{s}:{d}", .{ dom, port }) catch null;
+                            }
+                        }
+                    } else {
+                        socks5.sendReply(pc.fd, 0x08) catch {};
+                        compat.closeFd(pc.fd);
+                        _ = pending.orderedRemove(pi);
+                        continue;
+                    }
+                    if (target_opt) |target_str| {
+                        const cfd = pc.fd;
+                        const extra_len = pc.len - need;
+                        var extra_copy: [512]u8 = undefined;
+                        if (extra_len > 0) @memcpy(extra_copy[0..extra_len], pc.buf[need..pc.len]);
+                        _ = pending.orderedRemove(pi);
 
-                var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
-                    socks5.sendReply(cfd, 0x05) catch {};
-                    compat.closeFd(cfd);
-                    continue;
-                };
-                forward.openProxyOverFd(allocator, ds.fd, "tcp", target_str) catch {
-                    ds.deinit(allocator);
-                    socks5.sendReply(cfd, 0x05) catch {};
-                    compat.closeFd(cfd);
-                    continue;
-                };
-                socks5.sendReply(cfd, 0x00) catch {
-                    ds.deinit(allocator);
-                    compat.closeFd(cfd);
-                    continue;
-                };
-                const sfd = ds.fd;
-                allocator.free(ds.endpoint);
-                try active.append(allocator, .{ .local_fd = cfd, .stream_fd = sfd });
+                        var ds = client.openDaemonStream(allocator, sock, peer_q, .proxy) catch {
+                            socks5.sendReply(cfd, 0x05) catch {};
+                            compat.closeFd(cfd);
+                            continue;
+                        };
+                        forward.openProxyOverFd(allocator, ds.fd, "tcp", target_str) catch {
+                            ds.deinit(allocator);
+                            socks5.sendReply(cfd, 0x05) catch {};
+                            compat.closeFd(cfd);
+                            continue;
+                        };
+                        socks5.sendReply(cfd, 0x00) catch {
+                            ds.deinit(allocator);
+                            compat.closeFd(cfd);
+                            continue;
+                        };
+                        if (extra_len > 0) {
+                            forward.writeNonblockWithRetry(ds.fd, extra_copy[0..extra_len]) catch {
+                                ds.deinit(allocator);
+                                compat.closeFd(cfd);
+                                continue;
+                            };
+                        }
+                        const sfd = ds.fd;
+                        allocator.free(ds.endpoint);
+                        allocator.free(ds.peer_did);
+                        try active.append(allocator, .{ .local_fd = cfd, .stream_fd = sfd });
+                        continue;
+                    }
+                }
+                pi += 1;
             }
             var i: usize = 0;
             while (i < active.items.len) {
@@ -473,7 +599,7 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
                     i += 1;
                 }
             }
-            compat.sleepMs(if (active.items.len > 0) 2 else 10);
+            compat.sleepMs(if (active.items.len > 0 or pending.items.len > 0) 2 else 10);
         }
         return;
     }
@@ -495,7 +621,7 @@ pub fn handleProxy(allocator: std.mem.Allocator, args: []const []const u8) !void
     };
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &roster, &invites, "0.0.0.0:0");
     defer mgr.deinit();
-    const sess = try mgr.dial(ep, null, 5000);
+    const sess = try mgr.dialExpected(ep.endpoint, ep.did, null, 5000);
     const cid_key = wire.cidKey(sess.local_cid);
 
     while (!g_tunnel_stop.load(.acquire)) {
@@ -538,6 +664,7 @@ pub fn runForwardDaemonLoop(
             };
             const sfd = ds.fd;
             allocator.free(ds.endpoint);
+            allocator.free(ds.peer_did);
             try active.append(allocator, .{ .local_fd = cfd, .stream_fd = sfd });
         }
         var i: usize = 0;
@@ -606,6 +733,7 @@ pub fn runReverseDaemonLoop(
                 };
                 const sfd = ds.fd;
                 allocator.free(ds.endpoint);
+                allocator.free(ds.peer_did);
                 try active.append(allocator, .{ .local_fd = lfd, .stream_fd = sfd });
             }
         }
@@ -624,10 +752,10 @@ pub fn runReverseDaemonLoop(
     }
 }
 
-fn resolveEndpoint(roster: *const roster_mod.Roster, query: []const u8) ?[]const u8 {
+fn resolveEndpoint(roster: *const roster_mod.Roster, query: []const u8) ?struct { endpoint: []const u8, did: ?[]const u8 } {
     if (roster.findPeer(query)) |peer| {
-        if (peer.endpoints.items.len > 0) return peer.endpoints.items[0];
+        if (peer.endpoints.items.len > 0) return .{ .endpoint = peer.endpoints.items[0], .did = peer.did };
     }
-    if (std.mem.indexOfScalar(u8, query, ':') != null) return query;
+    if (std.mem.indexOfScalar(u8, query, ':') != null) return .{ .endpoint = query, .did = null };
     return null;
 }

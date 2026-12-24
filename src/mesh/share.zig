@@ -182,10 +182,16 @@ pub const ShareToken = struct {
 
     pub fn toUri(self: *const ShareToken, allocator: std.mem.Allocator) ![]u8 {
         const json = try self.toJson(allocator);
-        defer allocator.free(json);
+        defer {
+            std.crypto.secureZero(u8, json);
+            allocator.free(json);
+        }
         const enc_len = std.base64.url_safe_no_pad.Encoder.calcSize(json.len);
         const enc = try allocator.alloc(u8, enc_len);
-        defer allocator.free(enc);
+        defer {
+            std.crypto.secureZero(u8, enc);
+            allocator.free(enc);
+        }
         _ = std.base64.url_safe_no_pad.Encoder.encode(enc, json);
         return std.fmt.allocPrint(allocator, "{s}{s}/{s}", .{ SHARE_URI_PREFIX, self.host_addr, enc });
     }
@@ -379,11 +385,14 @@ pub fn detectLocalIpv4(allocator: std.mem.Allocator) ![]u8 {
 
 const SharePipeStream = struct {
     const IDLE_TIMEOUT_MS: i64 = 120_000;
+    const CONNECT_TIMEOUT_MS: i64 = 5_000;
 
     session: *qs.PeerSession,
     stream_id: u64,
     local_fd: posix.socket_t,
     last_active_ms: i64,
+    connecting: bool = false,
+    connect_started_ms: i64 = 0,
     quic_eof: bool = false,
     local_eof: bool = false,
 
@@ -391,12 +400,30 @@ const SharePipeStream = struct {
         if (self.local_fd >= 0) compat.closeFd(self.local_fd);
     }
 
+    fn failAndClose(self: *SharePipeStream) bool {
+        self.session.transport.closeStream(self.stream_id) catch {};
+        return false;
+    }
+
     fn tick(self: *SharePipeStream) bool {
         const now = compat.monoMs();
-        if (now - self.last_active_ms > IDLE_TIMEOUT_MS) {
-            self.session.transport.closeStream(self.stream_id) catch {};
-            return false;
+        if (self.connecting) {
+            if (now - self.connect_started_ms > CONNECT_TIMEOUT_MS) return self.failAndClose();
+            var pfds = [_]posix.pollfd{.{ .fd = self.local_fd, .events = posix.POLL.OUT, .revents = 0 }};
+            const prc = linux.poll(&pfds, 1, 0);
+            if (linux.errno(prc) == .SUCCESS and prc > 0) {
+                if ((pfds[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) return self.failAndClose();
+                var so_err: c_int = 0;
+                var optlen: posix.socklen_t = @sizeOf(c_int);
+                const grc = linux.getsockopt(self.local_fd, posix.SOL.SOCKET, posix.SO.ERROR, std.mem.asBytes(&so_err).ptr, &optlen);
+                if (linux.errno(grc) != .SUCCESS or so_err != 0) return self.failAndClose();
+                self.connecting = false;
+                self.last_active_ms = now;
+            } else {
+                return true;
+            }
         }
+        if (now - self.last_active_ms > IDLE_TIMEOUT_MS) return self.failAndClose();
         var tmp: [16384]u8 = undefined;
         if (!self.quic_eof) {
             var rounds: usize = 0;
@@ -410,7 +437,7 @@ const SharePipeStream = struct {
                 };
                 if (n == 0) break;
                 self.last_active_ms = now;
-                forward.writeNonblockWithRetry(self.local_fd, tmp[0..n]) catch return false;
+                forward.writeNonblockWithRetry(self.local_fd, tmp[0..n]) catch return self.failAndClose();
             }
         }
         if (!self.local_eof) {
@@ -428,7 +455,7 @@ const SharePipeStream = struct {
                     break;
                 }
                 self.last_active_ms = now;
-                self.session.sendOnStreamNonblock(self.stream_id, tmp[0..rc]) catch return false;
+                self.session.sendOnStreamNonblock(self.stream_id, tmp[0..rc]) catch return self.failAndClose();
             }
         }
         return !(self.quic_eof and self.local_eof);
@@ -519,7 +546,12 @@ const ShareShellStream = struct {
     created_ms: i64,
     last_active_ms: i64,
     rx_buf: std.ArrayList(u8) = .empty,
+    pending_in: std.ArrayList(u8) = .empty,
+    stdin_eof_pending: bool = false,
     child_pid: posix.pid_t = 0,
+    child_exited: bool = false,
+    child_exit_code: u8 = 0,
+    child_exited_ms: i64 = 0,
     stdin_fd: posix.fd_t = -1,
     stdout_fd: posix.fd_t = -1,
     stderr_fd: posix.fd_t = -1,
@@ -545,11 +577,60 @@ const ShareShellStream = struct {
             self.child_pid = -1;
         }
         self.rx_buf.deinit(self.allocator);
+        self.pending_in.deinit(self.allocator);
         if (self.stdin_fd >= 0) compat.closeFd(self.stdin_fd);
         if (self.stdout_fd >= 0) compat.closeFd(self.stdout_fd);
         if (self.stderr_fd >= 0) compat.closeFd(self.stderr_fd);
         if (self.pty) |*p| p.deinit();
         self.allocator.destroy(self);
+    }
+
+    fn flushPendingIn(self: *ShareShellStream) void {
+        if (self.pending_in.items.len == 0 or self.stdin_fd < 0) return;
+        const wrc = linux.write(self.stdin_fd, self.pending_in.items.ptr, self.pending_in.items.len);
+        const we = linux.errno(wrc);
+        if (we == .AGAIN or we == .INTR) return;
+        if (we != .SUCCESS or wrc == 0) {
+            self.pending_in.clearRetainingCapacity();
+            compat.closeFd(self.stdin_fd);
+            self.stdin_fd = -1;
+            return;
+        }
+        const written: usize = @intCast(wrc);
+        if (written >= self.pending_in.items.len) {
+            self.pending_in.clearRetainingCapacity();
+        } else {
+            const rem = self.pending_in.items.len - written;
+            std.mem.copyForwards(u8, self.pending_in.items[0..rem], self.pending_in.items[written..]);
+            self.pending_in.items.len = rem;
+        }
+    }
+
+    fn writeOrBufferStdin(self: *ShareShellStream, data: []const u8) void {
+        if (data.len == 0 or self.stdin_fd < 0) return;
+        self.flushPendingIn();
+        if (self.stdin_fd < 0) return;
+        if (self.pending_in.items.len > 0) {
+            if (self.pending_in.items.len + data.len <= 256 * 1024) {
+                self.pending_in.appendSlice(self.allocator, data) catch {};
+            }
+            return;
+        }
+        const wrc = linux.write(self.stdin_fd, data.ptr, data.len);
+        const we = linux.errno(wrc);
+        if (we == .AGAIN or we == .INTR) {
+            if (data.len <= 256 * 1024) self.pending_in.appendSlice(self.allocator, data) catch {};
+            return;
+        }
+        if (we != .SUCCESS or wrc == 0) {
+            compat.closeFd(self.stdin_fd);
+            self.stdin_fd = -1;
+            return;
+        }
+        const written: usize = @intCast(wrc);
+        if (written < data.len and data.len - written <= 256 * 1024) {
+            self.pending_in.appendSlice(self.allocator, data[written..]) catch {};
+        }
     }
 
     fn tick(self: *ShareShellStream) bool {
@@ -564,6 +645,14 @@ const ShareShellStream = struct {
             self.session.transport.closeStream(self.stream_id) catch {};
             self.mode = .done;
             return false;
+        }
+        if (self.mode == .exec_running) {
+            self.flushPendingIn();
+            if (self.stdin_eof_pending and self.pending_in.items.len == 0 and self.stdin_fd >= 0) {
+                compat.closeFd(self.stdin_fd);
+                self.stdin_fd = -1;
+                self.stdin_eof_pending = false;
+            }
         }
 
         var tmp: [8192]u8 = undefined;
@@ -603,8 +692,12 @@ const ShareShellStream = struct {
         }
 
         if (stream_eof and self.mode == .exec_running and self.stdin_fd >= 0) {
-            compat.closeFd(self.stdin_fd);
-            self.stdin_fd = -1;
+            if (self.pending_in.items.len == 0) {
+                compat.closeFd(self.stdin_fd);
+                self.stdin_fd = -1;
+            } else {
+                self.stdin_eof_pending = true;
+            }
         }
 
         switch (self.mode) {
@@ -645,19 +738,16 @@ const ShareShellStream = struct {
             },
             .exec_running => switch (frame.msg_type) {
                 .data => {
-                    if (self.stdin_fd >= 0 and frame.payload.len > 0) {
-                        const wrc = linux.write(self.stdin_fd, frame.payload.ptr, frame.payload.len);
-                        const we = linux.errno(wrc);
-                        if (we != .SUCCESS and we != .AGAIN and we != .INTR) {
-                            compat.closeFd(self.stdin_fd);
-                            self.stdin_fd = -1;
-                        }
-                    }
+                    self.writeOrBufferStdin(frame.payload);
                 },
                 .eof => {
                     if (self.stdin_fd >= 0) {
-                        compat.closeFd(self.stdin_fd);
-                        self.stdin_fd = -1;
+                        if (self.pending_in.items.len == 0) {
+                            compat.closeFd(self.stdin_fd);
+                            self.stdin_fd = -1;
+                        } else {
+                            self.stdin_eof_pending = true;
+                        }
                     }
                 },
                 else => {},
@@ -741,48 +831,40 @@ const ShareShellStream = struct {
                 self.sendAttachedNonblock(.stderr, buf[0..rc]) catch {};
             }
         }
-        var status: i32 = 0;
-        const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
-        if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
-            self.child_pid = 0;
-            if (self.stdout_fd >= 0) {
-                var drain: usize = 0;
-                while (drain < 64) : (drain += 1) {
-                    const avail = self.session.streamWritableBytes(self.stream_id);
-                    if (avail < 32) break;
-                    const cap = @min(buf.len, avail - 16);
-                    const rc = linux.read(self.stdout_fd, &buf, cap);
-                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    self.sendAttachedNonblock(.data, buf[0..rc]) catch break;
-                }
-                compat.closeFd(self.stdout_fd);
-                self.stdout_fd = -1;
+        if (!self.child_exited and self.child_pid > 0) {
+            var status: i32 = 0;
+            const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
+            if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
+                self.child_pid = 0;
+                const ustatus: u32 = @bitCast(status);
+                self.child_exit_code = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
+                self.child_exited = true;
+                self.child_exited_ms = compat.monoMs();
             }
-            if (self.stderr_fd >= 0) {
-                var drain: usize = 0;
-                while (drain < 64) : (drain += 1) {
-                    const avail = self.session.streamWritableBytes(self.stream_id);
-                    if (avail < 32) break;
-                    const cap = @min(buf.len, avail - 16);
-                    const rc = linux.read(self.stderr_fd, &buf, cap);
-                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    self.sendAttachedNonblock(.stderr, buf[0..rc]) catch break;
+        }
+        if (self.child_exited) {
+            const drain_expired = (compat.monoMs() - self.child_exited_ms) > 10_000;
+            if ((self.stdout_fd < 0 and self.stderr_fd < 0) or drain_expired) {
+                const sent_fin = blk: {
+                    self.session.writeStreamEofAndExitNonblock(
+                        self.stream_id,
+                        @backingInt(attached.MsgType.eof),
+                        @backingInt(attached.MsgType.exit),
+                        self.child_exit_code,
+                    ) catch break :blk false;
+                    break :blk true;
+                };
+                if (sent_fin or drain_expired) {
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.mode = .done;
                 }
-                compat.closeFd(self.stderr_fd);
-                self.stderr_fd = -1;
             }
-            const ustatus: u32 = @bitCast(status);
-            const code: u8 = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
-            const exit_b = [_]u8{code};
-            self.sendAttachedNonblock(.eof, "") catch {};
-            self.sendAttachedNonblock(.exit, &exit_b) catch {};
-            self.session.transport.closeStream(self.stream_id) catch {};
-            self.mode = .done;
         }
     }
 
     fn pumpPty(self: *ShareShellStream) void {
         var buf: [8192]u8 = undefined;
+        var pty_eof = false;
         if (self.pty) |*p| {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
@@ -792,33 +874,42 @@ const ShareShellStream = struct {
                 const rc = linux.read(p.master_fd, &buf, cap);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
-                if (e != .SUCCESS or rc == 0) break;
+                if (e != .SUCCESS or rc == 0) {
+                    pty_eof = true;
+                    break;
+                }
                 self.last_active_ms = compat.monoMs();
-                self.sendAttachedNonblock(.data, buf[0..rc]) catch {};
+                self.sendAttachedNonblock(.data, buf[0..rc]) catch break;
             }
         }
-        var status: i32 = 0;
-        const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
-        if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
-            self.child_pid = 0;
-            if (self.pty) |*p| {
-                var drain: usize = 0;
-                while (drain < 64) : (drain += 1) {
-                    const avail = self.session.streamWritableBytes(self.stream_id);
-                    if (avail < 32) break;
-                    const cap = @min(buf.len, avail - 16);
-                    const rc = linux.read(p.master_fd, &buf, cap);
-                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    self.sendAttachedNonblock(.data, buf[0..rc]) catch break;
+        if (!self.child_exited and self.child_pid > 0) {
+            var status: i32 = 0;
+            const wrc = linux.waitpid(self.child_pid, &status, linux.W.NOHANG);
+            if (linux.errno(wrc) == .SUCCESS and wrc > 0) {
+                self.child_pid = 0;
+                const ustatus: u32 = @bitCast(status);
+                self.child_exit_code = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
+                self.child_exited = true;
+                self.child_exited_ms = compat.monoMs();
+            }
+        }
+        if (self.child_exited) {
+            const drain_expired = (compat.monoMs() - self.child_exited_ms) > 10_000;
+            if (pty_eof or drain_expired or (compat.monoMs() - self.child_exited_ms) > 250) {
+                const sent_fin = blk: {
+                    self.session.writeStreamEofAndExitNonblock(
+                        self.stream_id,
+                        @backingInt(attached.MsgType.eof),
+                        @backingInt(attached.MsgType.exit),
+                        self.child_exit_code,
+                    ) catch break :blk false;
+                    break :blk true;
+                };
+                if (sent_fin or drain_expired) {
+                    self.session.transport.closeStream(self.stream_id) catch {};
+                    self.mode = .done;
                 }
             }
-            const ustatus: u32 = @bitCast(status);
-            const code: u8 = if ((ustatus & 0x7f) == 0) @intCast((ustatus >> 8) & 0xff) else @intCast(128 + (ustatus & 0x7f));
-            const exit_b = [_]u8{code};
-            self.sendAttachedNonblock(.eof, "") catch {};
-            self.sendAttachedNonblock(.exit, &exit_b) catch {};
-            self.session.transport.closeStream(self.stream_id) catch {};
-            self.mode = .done;
         }
     }
 };
@@ -989,7 +1080,26 @@ pub const ShareServer = struct {
             for (frames.items) |f| self.handleCtrlPingOnly(sess, f);
 
             while (sess.transport.acceptRemoteStream()) |sid| {
-                self.acceptShareStream(sess, sid);
+                self.acceptShareStream(sess, sid, true);
+            }
+            var pai: usize = 0;
+            while (pai < sess.pending_accept_streams.items.len) {
+                const pa = sess.pending_accept_streams.items[pai];
+                var op_b: [1]u8 = undefined;
+                const rn = sess.transport.receiveFromStream(pa.sid, &op_b) catch {
+                    sess.transport.closeStream(pa.sid) catch {};
+                    _ = sess.pending_accept_streams.orderedRemove(pai);
+                    continue;
+                };
+                if (rn == 1) {
+                    _ = sess.pending_accept_streams.orderedRemove(pai);
+                    self.dispatchShareOp(sess, pa.sid, op_b[0]);
+                } else if (now - pa.created_ms > 5_000) {
+                    sess.transport.closeStream(pa.sid) catch {};
+                    _ = sess.pending_accept_streams.orderedRemove(pai);
+                } else {
+                    pai += 1;
+                }
             }
             sess.transport.flush() catch {};
         }
@@ -1075,8 +1185,7 @@ pub const ShareServer = struct {
     fn handleUdpPacket(self: *ShareServer, data: []const u8, src: posix.sockaddr.storage) void {
         const b0 = data[0];
         if (b0 == wire.PACKET_HANDSHAKE_FRAG) {
-            if (data.len < wire.HANDSHAKE_FRAG_HDR_LEN) return;
-            if (!std.mem.eql(u8, data[1..4], &wire.HANDSHAKE_MAGIC)) return;
+            if (!wire.HandshakeReassembler.isValidFragmentHeaderForSrc(data, src)) return;
             const now_ms = compat.monoMs();
             if (!self.frag_rl.allow(src, now_ms)) return;
             if (!self.global_frag_rl.allow(now_ms)) return;
@@ -1228,51 +1337,85 @@ pub const ShareServer = struct {
         }
     }
 
-    fn acceptShareStream(self: *ShareServer, sess: *qs.PeerSession, sid: u64) void {
+    fn acceptShareStream(self: *ShareServer, sess: *qs.PeerSession, sid: u64, allow_queue: bool) void {
         var op_buf: [1]u8 = undefined;
-        const n = sess.transport.receiveFromStream(sid, &op_buf) catch 0;
-        if (n != 1) {
+        const n = sess.transport.receiveFromStream(sid, &op_buf) catch {
             sess.transport.closeStream(sid) catch {};
             return;
+        };
+        if (n != 1) {
+            if (allow_queue and sess.pending_accept_streams.items.len < 32) {
+                sess.pending_accept_streams.append(sess.allocator, .{ .sid = sid, .created_ms = compat.monoMs() }) catch {
+                    sess.transport.closeStream(sid) catch {};
+                };
+            } else {
+                sess.transport.closeStream(sid) catch {};
+            }
+            return;
         }
-        const op = op_buf[0];
+        self.dispatchShareOp(sess, sid, op_buf[0]);
+    }
 
+    fn dispatchShareOp(self: *ShareServer, sess: *qs.PeerSession, sid: u64, op: u8) void {
         switch (self.target) {
             .tcp => |t| {
                 if (op != OP_DATA or self.pipes.items.len >= MAX_SHARE_STREAMS) {
                     sess.transport.closeStream(sid) catch {};
                     return;
                 }
-                const fd = forward.connectTcpIpv4(t.host, t.port) catch {
+                const ip = if (std.mem.eql(u8, t.host, "localhost"))
+                    [4]u8{ 127, 0, 0, 1 }
+                else
+                    wire.parseIpv4Literal(t.host) orelse {
+                        sess.transport.closeStream(sid) catch {};
+                        return;
+                    };
+                const sin = posix.sockaddr.in{
+                    .family = posix.AF.INET,
+                    .port = std.mem.nativeToBig(u16, t.port),
+                    .addr = @bitCast(ip),
+                };
+                const started = forward.startConnectTcpNonblock(sin) catch {
                     sess.transport.closeStream(sid) catch {};
                     return;
                 };
+                const now_ms = compat.monoMs();
                 self.pipes.append(self.allocator, .{
                     .session = sess,
                     .stream_id = sid,
-                    .local_fd = fd,
-                    .last_active_ms = compat.monoMs(),
+                    .local_fd = started.fd,
+                    .last_active_ms = now_ms,
+                    .connecting = started.in_progress,
+                    .connect_started_ms = if (started.in_progress) now_ms else 0,
                 }) catch {
-                    compat.closeFd(fd);
+                    compat.closeFd(started.fd);
                     sess.transport.closeStream(sid) catch {};
                 };
             },
             .unix => |u| {
-                if (op != OP_DATA or self.pipes.items.len >= MAX_SHARE_STREAMS or forward.isForbiddenUnixTarget(self.allocator, u)) {
+                if (op != OP_DATA or self.pipes.items.len >= MAX_SHARE_STREAMS) {
                     sess.transport.closeStream(sid) catch {};
                     return;
                 }
-                const fd = forward.connectUnixSocket(self.allocator, u) catch {
+                const canon = forward.resolveSafeUnixTarget(self.allocator, u) catch {
                     sess.transport.closeStream(sid) catch {};
                     return;
                 };
+                defer self.allocator.free(canon);
+                const started = forward.startConnectUnixNonblock(self.allocator, canon) catch {
+                    sess.transport.closeStream(sid) catch {};
+                    return;
+                };
+                const now_ms = compat.monoMs();
                 self.pipes.append(self.allocator, .{
                     .session = sess,
                     .stream_id = sid,
-                    .local_fd = fd,
-                    .last_active_ms = compat.monoMs(),
+                    .local_fd = started.fd,
+                    .last_active_ms = now_ms,
+                    .connecting = started.in_progress,
+                    .connect_started_ms = if (started.in_progress) now_ms else 0,
                 }) catch {
-                    compat.closeFd(fd);
+                    compat.closeFd(started.fd);
                     sess.transport.closeStream(sid) catch {};
                 };
             },
@@ -1388,6 +1531,7 @@ pub const ShareClient = struct {
             while (rx_count < 128) : (rx_count += 1) {
                 const pkt = wire.recvfromStorage(bound.fd, &buf, true) catch break;
                 if (pkt.len == 0) break;
+                if (!wire.SrcKey.fromStorage(pkt.src).eql(wire.SrcKey.fromStorage(target_storage))) continue;
 
                 var owned_full: ?[]u8 = null;
                 defer if (owned_full) |f| allocator.free(f);
@@ -1464,7 +1608,7 @@ pub const ShareClient = struct {
             }
         }
         const now = compat.monoMs();
-        if (now - self.session.last_rx_ms > 30_000) return false;
+        if (self.session.isNearPnExhaustion() or now - self.session.last_rx_ms > 30_000) return false;
         if (now - self.last_ping_ms >= 5000) {
             self.last_ping_ms = now;
             var pbuf: [96]u8 = undefined;
@@ -1510,7 +1654,10 @@ pub const ShareClient = struct {
             if (!local_eof) {
                 var rounds: usize = 0;
                 while (rounds < 4) : (rounds += 1) {
-                    const rc = linux.read(in_fd, &tmp, tmp.len);
+                    const avail = self.session.streamWritableBytes(sid);
+                    if (avail == 0) break;
+                    const cap = @min(tmp.len, avail);
+                    const rc = linux.read(in_fd, &tmp, cap);
                     const e = linux.errno(rc);
                     if (e == .AGAIN or e == .INTR) break;
                     if (e != .SUCCESS or rc == 0) {
@@ -1518,7 +1665,7 @@ pub const ShareClient = struct {
                         self.session.transport.closeStream(sid) catch {};
                         break;
                     }
-                    try self.session.transport.sendOnStream(sid, tmp[0..rc]);
+                    self.session.sendOnStreamNonblock(sid, tmp[0..rc]) catch break;
                 }
             }
 
@@ -1629,6 +1776,7 @@ pub const ShareClient = struct {
         var tmp: [8192]u8 = undefined;
         var in_tmp: [1024]u8 = undefined;
         var stdin_eof = false;
+        var osc_filter = link.Osc44xxxFilter{};
 
         while (interactive_stdio or compat.monoMs() < deadline) {
             if (!try self.tick(10)) return error.ConnectionClosed;
@@ -1661,7 +1809,7 @@ pub const ShareClient = struct {
                 switch (frame.msg_type) {
                     .data => {
                         if (interactive_stdio) {
-                            compat.writeStdout(frame.payload);
+                            osc_filter.writeFiltered(self.allocator, frame.payload);
                         } else {
                             if (out_buf.items.len + frame.payload.len > MAX_CLIENT_CAPTURE_BYTES) return error.FrameTooLarge;
                             try out_buf.appendSlice(self.allocator, frame.payload);

@@ -113,7 +113,10 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         try req.appendSlice(allocator, "]}}");
 
         const resp = client.callDaemon(allocator, sock, req.items) catch break :blk false;
-        defer allocator.free(resp);
+        defer {
+            std.crypto.secureZero(u8, resp);
+            allocator.free(resp);
+        }
         if (client.daemonReplyError(allocator, resp)) |err_msg| {
             defer allocator.free(err_msg);
             ui.printErr(allocator, "invite mint failed: {s}", .{err_msg});
@@ -465,7 +468,10 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
     const sock = try p.socketFile();
     defer allocator.free(sock);
     var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(allocator);
+    defer {
+        std.crypto.secureZero(u8, req.items);
+        req.deinit(allocator);
+    }
     try req.appendSlice(allocator, "{\"call\":\"admin.join\",\"arg\":{\"uri\":");
     try wire.jsonEscapeAppend(allocator, &req, uri);
     try req.appendSlice(allocator, ",\"alias\":");
@@ -547,7 +553,10 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
     const sock = try p.socketFile();
     defer allocator.free(sock);
     var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(allocator);
+    defer {
+        std.crypto.secureZero(u8, req.items);
+        req.deinit(allocator);
+    }
     if (net_filter.len > 0) {
         try req.appendSlice(allocator, "{\"call\":\"peers\",\"arg\":{\"mesh\":");
         try wire.jsonEscapeAppend(allocator, &req, net_filter);
@@ -1064,7 +1073,10 @@ pub fn handleCap(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const sock = try p.socketFile();
     defer allocator.free(sock);
     var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(allocator);
+    defer {
+        std.crypto.secureZero(u8, req.items);
+        req.deinit(allocator);
+    }
     try req.appendSlice(allocator, "{\"call\":\"mesh.cap.set\",\"arg\":{\"mesh\":");
     try wire.jsonEscapeAppend(allocator, &req, mq);
     try req.appendSlice(allocator, ",\"caps\":[");
@@ -1384,7 +1396,10 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
     const sock = try p.socketFile();
     defer allocator.free(sock);
     var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(allocator);
+    defer {
+        std.crypto.secureZero(u8, req.items);
+        req.deinit(allocator);
+    }
     try req.appendSlice(allocator, "{\"call\":\"admin.revoke\",\"arg\":{\"peer\":");
     try wire.jsonEscapeAppend(allocator, &req, target);
     try req.appendSlice(allocator, ",\"mesh\":");
@@ -1643,7 +1658,10 @@ fn submitPolicySet(
     const sock = try p.socketFile();
     defer allocator.free(sock);
     var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(allocator);
+    defer {
+        std.crypto.secureZero(u8, req.items);
+        req.deinit(allocator);
+    }
     var nbuf: [32]u8 = undefined;
     try req.appendSlice(allocator, "{\"call\":\"admin.policy.set\",\"arg\":{\"mesh\":");
     try wire.jsonEscapeAppend(allocator, &req, mesh_q orelse "");
@@ -1678,8 +1696,8 @@ fn submitPolicySet(
     defer id.deinit();
     const rp = try resolveMeshRosterPath(allocator, p, mesh_q);
     defer allocator.free(rp);
-    const lock = compat.FileLock.acquire(allocator, rp);
-    defer if (lock) |l| l.release();
+    const lock = try compat.FileLock.acquireStrict(allocator, rp);
+    defer lock.release();
     var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
     defer roster.deinit();
     var att = try roster.issuePolicySet(&id, params);
@@ -1696,7 +1714,10 @@ fn submitPolicyDel(
     const sock = try p.socketFile();
     defer allocator.free(sock);
     var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(allocator);
+    defer {
+        std.crypto.secureZero(u8, req.items);
+        req.deinit(allocator);
+    }
     try req.appendSlice(allocator, "{\"call\":\"admin.policy.del\",\"arg\":{\"mesh\":");
     try wire.jsonEscapeAppend(allocator, &req, mesh_q orelse "");
     try req.appendSlice(allocator, ",\"id\":");
@@ -1717,8 +1738,8 @@ fn submitPolicyDel(
     defer id.deinit();
     const rp = try resolveMeshRosterPath(allocator, p, mesh_q);
     defer allocator.free(rp);
-    const lock = compat.FileLock.acquire(allocator, rp);
-    defer if (lock) |l| l.release();
+    const lock = try compat.FileLock.acquireStrict(allocator, rp);
+    defer lock.release();
     var roster = try roster_mod.Roster.loadOrInit(allocator, rp, id.did);
     defer roster.deinit();
     var att = try roster.issuePolicyDel(&id, policy_id);
@@ -2079,7 +2100,10 @@ pub fn handleGroup(allocator: std.mem.Allocator, args: []const []const u8) !void
     const sock = try p.socketFile();
     defer allocator.free(sock);
     var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(allocator);
+    defer {
+        std.crypto.secureZero(u8, req.items);
+        req.deinit(allocator);
+    }
     try req.appendSlice(allocator, "{\"call\":\"admin.group.set\",\"arg\":{\"mesh\":");
     try wire.jsonEscapeAppend(allocator, &req, net_filter orelse "");
     try req.appendSlice(allocator, ",\"peer\":");
@@ -2103,8 +2127,8 @@ pub fn handleGroup(allocator: std.mem.Allocator, args: []const []const u8) !void
     } else |_| {}
 
     if (!updated_via_daemon) {
-        const lock = compat.FileLock.acquire(allocator, rp);
-        defer if (lock) |l| l.release();
+        const lock = try compat.FileLock.acquireStrict(allocator, rp);
+        defer lock.release();
         var fresh_roster = try roster_mod.Roster.loadOrInit(allocator, rp, self_did);
         defer fresh_roster.deinit();
         const fresh_peer = fresh_roster.findPeer(peer_q) orelse return error.PeerNotFound;
@@ -2362,7 +2386,7 @@ fn runCheckOrPing(allocator: std.mem.Allocator, args: []const []const u8, is_pin
         if (peer.endpoints.items.len == 0) continue;
         checked += 1;
         const start = compat.nowMs();
-        if (mgr.dial(peer.endpoints.items[0], null, timeout_ms)) |_| {
+        if (mgr.dialExpected(peer.endpoints.items[0], peer.did, null, timeout_ms)) |_| {
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
             compat.printStdout(allocator, "  {s}●{s} {s}{s:<14}{s} {s}{d:>4}ms{s}  {s}{s}{s}\n", .{
                 st.ok(),               st.reset(), st.bold(),  peer.name, st.reset(),
@@ -2399,7 +2423,10 @@ fn showPeerDetail(allocator: std.mem.Allocator, query: []const u8, is_system: bo
     const st = ui.Style.init();
 
     var req: std.ArrayList(u8) = .empty;
-    defer req.deinit(allocator);
+    defer {
+        std.crypto.secureZero(u8, req.items);
+        req.deinit(allocator);
+    }
     try req.appendSlice(allocator, "{\"call\":\"peer\",\"arg\":");
     try wire.jsonEscapeAppend(allocator, &req, query);
     try req.append(allocator, '}');

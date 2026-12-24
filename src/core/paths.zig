@@ -137,22 +137,34 @@ pub const Paths = struct {
     }
 
     pub fn verifyOwnedDir(path: []const u8) !void {
-        const st = compat.lstatPath(path) orelse return error.InvalidDirectory;
+        const clean = std.mem.trimEnd(u8, path, "/");
+        if (clean.len == 0) return error.InvalidDirectory;
+        const st = compat.lstatPath(clean) orelse return error.InvalidDirectory;
         if (!st.isDir() or st.isLink()) return error.InvalidDirectory;
-        const my_uid = compat.getUid();
-        if (st.uid != my_uid and my_uid != 0) return error.InvalidDirectory;
+        if (st.uid != compat.getUid()) return error.InvalidDirectory;
     }
 
     pub fn ensureRuntimeDir(self: *const Paths) !void {
-        try compat.mkdirp(self.runtime_dir);
+        const mode: u32 = if (self.system_mode) 0o750 else 0o700;
+        const old_mask = compat.setUmask(if (self.system_mode) 0o027 else 0o077);
+        compat.mkdirp(self.runtime_dir) catch |err| {
+            _ = compat.setUmask(old_mask);
+            return err;
+        };
+        _ = compat.setUmask(old_mask);
         try verifyOwnedDir(self.runtime_dir);
-        compat.chmod(self.runtime_dir, if (self.system_mode) 0o750 else 0o700);
+        try compat.chmodStrict(self.runtime_dir, mode);
     }
 
     pub fn ensureStateDirs(self: *const Paths) !void {
-        try compat.mkdirp(self.state_dir);
+        const old_mask = compat.setUmask(0o077);
+        compat.mkdirp(self.state_dir) catch |err| {
+            _ = compat.setUmask(old_mask);
+            return err;
+        };
+        _ = compat.setUmask(old_mask);
         try verifyOwnedDir(self.state_dir);
-        compat.chmod(self.state_dir, 0o700);
+        try compat.chmodStrict(self.state_dir, 0o700);
         try self.ensureRuntimeDir();
     }
 };
@@ -200,4 +212,10 @@ test "paths validateSafeName rejects traversal and control chars" {
     try std.testing.expectError(error.InvalidMeshId, p.meshDir("self"));
     try std.testing.expectError(error.InvalidMeshId, p.meshInvitesFile("0123456789abcde/"));
     try std.testing.expectError(error.InvalidMeshId, p.meshBridgesFile("01234567"));
+
+    const sym = "/tmp/knot-test-dir-sym";
+    compat.deleteFile(sym);
+    defer compat.deleteFile(sym);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.symlink("/tmp", sym)));
+    try std.testing.expectError(error.InvalidDirectory, Paths.verifyOwnedDir(sym));
 }
