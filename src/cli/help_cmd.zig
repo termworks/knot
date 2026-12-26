@@ -96,6 +96,24 @@ pub const ALL_GROUPS = [_]GroupDoc{
                 },
             },
             .{
+                .name = "cloak",
+                .summary = "Generate or inspect pre-parser UDP cloak key (XChaCha20-Poly1305)",
+                .usage = "knot n cloak [--init [--force]] [--show] [--raw] [--json] [--system]",
+                .options = &.{
+                    .{ .flag = "--init", .desc = "Generate and persist a 0600 cloak.key in state_dir" },
+                    .{ .flag = "--force", .desc = "Overwrite an existing cloak.key when used with --init" },
+                    .{ .flag = "--show", .desc = "Show active cloak key fingerprint (or raw key with --raw)" },
+                    .{ .flag = "--raw", .desc = "Output raw 64-hex key without hints" },
+                    .{ .flag = "--json", .desc = "Emit machine-readable JSON" },
+                    .{ .flag = "--system", .desc = "Operate on system daemon cloak.key" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot n cloak --init", .note = "create 0600 state_dir/cloak.key" },
+                    .{ .cmd = "knot n cloak --show", .note = "verify active cloak fingerprint" },
+                    .{ .cmd = "knot n cloak --show --raw", .note = "print raw 64-hex key for relay setup" },
+                },
+            },
+            .{
                 .name = "doctor",
                 .summary = "Diagnose identity, PQ suite, roster, Lua config, daemon & /dev/net/tun",
                 .usage = "knot n doctor [--system] [--config FILE]",

@@ -60,6 +60,7 @@ pub const PeerManager = struct {
     active_join_inviter_did: ?[]const u8 = null,
     roster_path: ?[]const u8 = null,
     invites_path: ?[]const u8 = null,
+    cloak_key_path: ?[]const u8 = null,
     invites_mtime_sec: i64 = 0,
     invites_mtime_nsec: i64 = 0,
     invites_size: u64 = 0,
@@ -68,6 +69,12 @@ pub const PeerManager = struct {
     udp_fd: posix.socket_t,
     bound_port: u16,
     listen_addr: []u8,
+    cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null,
+    cloak_sink_fd: posix.socket_t = -1,
+    cloak_sink_addr: ?posix.sockaddr.storage = null,
+    cloak_tx_fd: posix.socket_t = -1,
+    cloak_tx_port: u16 = 0,
+    rendezvous_proxy_port: u16 = 0,
 
     sessions: std.AutoHashMap(u64, *qs.PeerSession),
     pending_dials: std.AutoHashMap(u64, *PendingDial),
@@ -94,6 +101,7 @@ pub const PeerManager = struct {
     on_session_opened: ?SessionEventFn = null,
     on_peer_joined: ?SessionEventFn = null,
     on_roster_changed: ?*const fn (ctx: ?*anyopaque) void = null,
+    on_cloak_changed: ?*const fn (ctx: ?*anyopaque, key: ?[wire.CLOAK_KEY_LEN]u8) void = null,
     on_pump_relays: ?PumpRelaysFn = null,
     is_relay_local_port: ?*const fn (ctx: ?*anyopaque, port: u16) bool = null,
     match_e2e_intro_tunnel: ?*const fn (ctx: ?*anyopaque, port: u16, src_did: ?[]const u8, voucher_did: ?[]const u8) bool = null,
@@ -126,6 +134,23 @@ pub const PeerManager = struct {
             try relay_keys.append(allocator, wire.SrcKey.fromStorage(wire.sockaddrToStorage(rsin)));
         }
 
+        var cloak_sink_fd: posix.socket_t = -1;
+        var cloak_sink_addr: ?posix.sockaddr.storage = null;
+        var cloak_tx_fd: posix.socket_t = -1;
+        var cloak_tx_port: u16 = 0;
+        if (cfg.cloak_key != null) {
+            const sink = try wire.bindExclusiveLoopbackUdp();
+            cloak_sink_fd = sink.fd;
+            cloak_sink_addr = sink.addr;
+            const tx = try wire.bindExclusiveLoopbackUdp();
+            cloak_tx_fd = tx.fd;
+            cloak_tx_port = tx.bound_port;
+        }
+        errdefer {
+            if (cloak_sink_fd >= 0) compat.closeFd(cloak_sink_fd);
+            if (cloak_tx_fd >= 0) compat.closeFd(cloak_tx_fd);
+        }
+
         return .{
             .allocator = allocator,
             .identity = id,
@@ -135,6 +160,11 @@ pub const PeerManager = struct {
             .udp_fd = bound.fd,
             .bound_port = bound.bound_port,
             .listen_addr = listen_str,
+            .cloak_key = cfg.cloak_key,
+            .cloak_sink_fd = cloak_sink_fd,
+            .cloak_sink_addr = cloak_sink_addr,
+            .cloak_tx_fd = cloak_tx_fd,
+            .cloak_tx_port = cloak_tx_port,
             .sessions = std.AutoHashMap(u64, *qs.PeerSession).init(allocator),
             .pending_dials = std.AutoHashMap(u64, *PendingDial).init(allocator),
             .configured_relay_keys = relay_keys,
@@ -144,7 +174,101 @@ pub const PeerManager = struct {
         };
     }
 
+    pub fn enableCloak(self: *PeerManager, key: [wire.CLOAK_KEY_LEN]u8) !void {
+        if (self.cloak_sink_fd < 0) {
+            const sink = try wire.bindExclusiveLoopbackUdp();
+            self.cloak_sink_fd = sink.fd;
+            self.cloak_sink_addr = sink.addr;
+        }
+        if (self.cloak_tx_fd < 0) {
+            const tx = try wire.bindExclusiveLoopbackUdp();
+            self.cloak_tx_fd = tx.fd;
+            self.cloak_tx_port = tx.bound_port;
+        }
+        self.cloak_key = key;
+        if (self.on_cloak_changed) |cb| cb(self.hook_ctx, self.cloak_key);
+    }
+
+    fn disableCloak(self: *PeerManager) void {
+        var cloaked_keys: std.ArrayList(u64) = .empty;
+        defer cloaked_keys.deinit(self.allocator);
+        var sit = self.sessions.iterator();
+        while (sit.next()) |e| {
+            if (e.value_ptr.*.wire_peer_addr != null) {
+                cloaked_keys.append(self.allocator, e.key_ptr.*) catch {};
+            }
+        }
+        for (cloaked_keys.items) |k| {
+            if (self.sessions.fetchRemove(k)) |kv| {
+                if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
+                kv.value.deinit();
+            }
+        }
+        if (self.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
+        self.cloak_key = null;
+        if (self.on_cloak_changed) |cb| cb(self.hook_ctx, null);
+        if (self.cloak_sink_fd >= 0) {
+            compat.closeFd(self.cloak_sink_fd);
+            self.cloak_sink_fd = -1;
+        }
+        self.cloak_sink_addr = null;
+        if (self.cloak_tx_fd >= 0) {
+            compat.closeFd(self.cloak_tx_fd);
+            self.cloak_tx_fd = -1;
+        }
+        self.cloak_tx_port = 0;
+    }
+
+    fn hasRemoteCid(self: *const PeerManager, cid: [wire.CONN_ID_LEN]u8) bool {
+        var it = self.sessions.valueIterator();
+        while (it.next()) |sp| {
+            if (std.mem.eql(u8, &sp.*.remote_cid, &cid)) return true;
+        }
+        return false;
+    }
+
+    fn cloakKeyForDest(self: *const PeerManager, dest: posix.sockaddr.storage) ?[wire.CLOAK_KEY_LEN]u8 {
+        if (self.isRelayedStorage(dest)) return null;
+        return self.cloak_key;
+    }
+
+    fn pumpCloakTxCallback(ctx: ?*anyopaque) void {
+        const self: *PeerManager = @ptrCast(@alignCast(ctx orelse return));
+        self.pumpCloakTx();
+    }
+
+    pub fn pumpCloakTx(self: *PeerManager) void {
+        const ck = self.cloak_key orelse return;
+        if (self.cloak_sink_fd < 0 or self.cloak_tx_port == 0) return;
+        var buf: [2048]u8 = undefined;
+        var rounds: usize = 0;
+        while (rounds < 4096) : (rounds += 1) {
+            const pkt = wire.recvfromStorage(self.cloak_sink_fd, &buf, true) catch break;
+            if (pkt.len < 1 + wire.CONN_ID_LEN + 1 + 16) continue;
+            if (pkt.src.family != posix.AF.INET) continue;
+            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pkt.src));
+            if (std.mem.bigToNative(u32, sin.addr) != 0x7f000001) continue;
+            if (std.mem.bigToNative(u16, sin.port) != self.cloak_tx_port) continue;
+
+            const dcid = buf[1 .. 1 + wire.CONN_ID_LEN];
+            var target_dst: ?posix.sockaddr.storage = null;
+            var it = self.sessions.valueIterator();
+            while (it.next()) |sp| {
+                const s = sp.*;
+                const dst = s.wire_peer_addr orelse continue;
+                if (std.mem.eql(u8, &s.remote_cid, dcid)) {
+                    target_dst = dst;
+                    if (s.confirmed) break;
+                }
+            }
+            if (target_dst) |dst| {
+                _ = wire.sendtoStorageCloaked(self.udp_fd, buf[0..pkt.len], dst, ck) catch {};
+            }
+        }
+    }
+
     pub fn deinit(self: *PeerManager) void {
+        self.pumpCloakTx();
         var sit = self.sessions.valueIterator();
         while (sit.next()) |s| {
             if (self.on_session_closed) |cb| cb(self.hook_ctx, s.*);
@@ -162,6 +286,9 @@ pub const PeerManager = struct {
         self.reassembler.deinit();
         self.trusted_reassembler.deinit();
 
+        if (self.cloak_sink_fd >= 0) compat.closeFd(self.cloak_sink_fd);
+        if (self.cloak_tx_fd >= 0) compat.closeFd(self.cloak_tx_fd);
+        if (self.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
         compat.closeFd(self.udp_fd);
         self.allocator.free(self.listen_addr);
     }
@@ -326,7 +453,7 @@ pub const PeerManager = struct {
 
     pub fn isConfiguredRelaySession(self: *const PeerManager, sess: *const qs.PeerSession) bool {
         if (self.config.relays.items.len == 0) return false;
-        const pa = sess.transport.peer_address orelse return false;
+        const pa = sess.effectivePeerAddress() orelse return false;
         const pa_key = wire.SrcKey.fromStorage(pa);
         for (self.configured_relay_keys.items) |rk| {
             if (rk.eql(pa_key)) return true;
@@ -458,9 +585,14 @@ pub const PeerManager = struct {
             }
         }
         for (to_remove.items) |key| {
+            if (self.sessions.get(key)) |sess| {
+                sess.transport.sendClose() catch {};
+            }
+        }
+        self.pumpCloakTx();
+        for (to_remove.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
                 if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
-                kv.value.transport.sendClose() catch {};
                 kv.value.deinit();
             }
         }
@@ -476,12 +608,17 @@ pub const PeerManager = struct {
                 to_remove.append(self.allocator, entry.key_ptr.*) catch {};
             }
         }
+        for (to_remove.items) |key| {
+            if (self.sessions.get(key)) |sess| {
+                sess.transport.sendClose() catch {};
+            }
+        }
+        self.pumpCloakTx();
         var removed_any = false;
         for (to_remove.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
                 removed_any = true;
                 if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
-                kv.value.transport.sendClose() catch {};
                 kv.value.deinit();
             }
         }
@@ -509,6 +646,22 @@ pub const PeerManager = struct {
         return self.joinWithInviteHostCap(tok, if (tok.mesh_name.len > 0) tok.mesh_name else "", &.{"*"}, timeout_ms);
     }
 
+    fn hasOtherActiveTrustedPeer(self: *const PeerManager) bool {
+        const now_sec = compat.nowSec();
+        if (self.mesh_store) |ms| {
+            for (ms.meshes.items) |m| {
+                for (m.roster.peers.items) |p| {
+                    if (!std.mem.eql(u8, p.did, self.identity.did) and p.isActive(now_sec)) return true;
+                }
+            }
+            return false;
+        }
+        for (self.roster.peers.items) |p| {
+            if (!std.mem.eql(u8, p.did, self.identity.did) and p.isActive(now_sec)) return true;
+        }
+        return false;
+    }
+
     pub fn joinWithInviteHostCap(
         self: *PeerManager,
         tok: *const invite_mod.InviteToken,
@@ -516,6 +669,42 @@ pub const PeerManager = struct {
         host_cap: []const []const u8,
         timeout_ms: u32,
     ) !JoinResult {
+        for (host_cap) |cap| {
+            if (!config_mod.isValidCapability(cap)) return error.InvalidCapability;
+        }
+
+        var enabled_cloak = false;
+        if (tok.cloak_key) |tok_ck| {
+            if (self.cloak_key) |existing_ck| {
+                if (!std.crypto.timing_safe.eql([wire.CLOAK_KEY_LEN]u8, existing_ck, tok_ck)) {
+                    return error.CloakKeyMismatch;
+                }
+            } else {
+                if (self.cloak_key_path) |cp| {
+                    if (compat.readRegularFileOwnedStrict(self.allocator, cp, 256, 0o077)) |raw_disk| {
+                        defer {
+                            std.crypto.secureZero(u8, raw_disk);
+                            self.allocator.free(raw_disk);
+                        }
+                        var disk_ck = try wire.parseCloakKeyHex(raw_disk);
+                        defer std.crypto.secureZero(u8, &disk_ck);
+                        if (!std.crypto.timing_safe.eql([wire.CLOAK_KEY_LEN]u8, disk_ck, tok_ck)) {
+                            return error.CloakKeyMismatch;
+                        }
+                    } else |err| switch (err) {
+                        error.FileNotFound => {},
+                        else => return err,
+                    }
+                }
+                if (self.sessions.count() > 0 or self.hasOtherActiveTrustedPeer()) return error.CloakActiveSessionsConflict;
+                try self.enableCloak(tok_ck);
+                enabled_cloak = true;
+            }
+        } else if (self.cloak_key != null) {
+            return error.CloakKeyMismatch;
+        }
+        errdefer if (enabled_cloak) self.disableCloak();
+
         var created_mesh = false;
         var existing_joined_mesh = false;
         if (self.mesh_store) |ms| {
@@ -586,63 +775,80 @@ pub const PeerManager = struct {
         const local_mgr_dest = wire.sockaddrToStorage(local_mgr_sin);
         const local_mgr_key = wire.SrcKey.fromStorage(local_mgr_dest);
 
-        const proxy_bound = try wire.bindUdpSocket("0.0.0.0", 0);
-        defer compat.closeFd(proxy_bound.fd);
+        const local_proxy = try wire.bindExclusiveLoopbackUdp();
+        defer compat.closeFd(local_proxy.fd);
+        const ext_proxy = try wire.bindExclusiveUdp("0.0.0.0", 0);
+        defer compat.closeFd(ext_proxy.fd);
 
         const ProxyCtx = struct {
-            proxy_fd: posix.socket_t,
+            local_fd: posix.socket_t,
+            ext_fd: posix.socket_t,
             local_mgr_dest: posix.sockaddr.storage,
             local_mgr_key: wire.SrcKey,
             relay_dest: posix.sockaddr.storage,
             relay_key: wire.SrcKey,
             token_hash: [32]u8,
+            cloak_key: ?[wire.CLOAK_KEY_LEN]u8,
 
             fn pump(raw_ctx: ?*anyopaque, _: *PeerManager) void {
                 const self_ctx: *@This() = @ptrCast(@alignCast(raw_ctx orelse return));
 
-                var rx: [wire.RENDEZVOUS_HDR_LEN + 2048]u8 = undefined;
+                var rx: [2128]u8 = undefined;
+                var uncloak: [2128]u8 = undefined;
                 var tx: [wire.RENDEZVOUS_HDR_LEN + 2048]u8 = undefined;
                 var rounds: usize = 0;
-                while (rounds < 64 and wire.pollFdReadable(self_ctx.proxy_fd, 0)) : (rounds += 1) {
-                    const pkt = wire.recvfromStorage(self_ctx.proxy_fd, &rx, true) catch break;
+                while (rounds < 64 and wire.pollFdReadable(self_ctx.local_fd, 0)) : (rounds += 1) {
+                    const pkt = wire.recvfromStorage(self_ctx.local_fd, &rx, true) catch break;
+                    if (pkt.len == 0 or pkt.len > 1900) continue;
+                    if (!wire.SrcKey.fromStorage(pkt.src).eql(self_ctx.local_mgr_key)) continue;
+                    tx[0] = wire.PACKET_RENDEZVOUS;
+                    tx[1] = wire.RENDEZVOUS_REQ;
+                    @memcpy(tx[2..34], &self_ctx.token_hash);
+                    @memcpy(tx[34 .. 34 + pkt.len], rx[0..pkt.len]);
+                    _ = wire.sendtoStorageCloaked(self_ctx.ext_fd, tx[0 .. 34 + pkt.len], self_ctx.relay_dest, self_ctx.cloak_key) catch {};
+                }
+                rounds = 0;
+                while (rounds < 64 and wire.pollFdReadable(self_ctx.ext_fd, 0)) : (rounds += 1) {
+                    const pkt = wire.recvfromStorage(self_ctx.ext_fd, &rx, true) catch break;
                     if (pkt.len == 0) continue;
-                    const sk = wire.SrcKey.fromStorage(pkt.src);
-                    if (sk.eql(self_ctx.local_mgr_key)) {
-                        if (pkt.len > 2048) continue;
-                        tx[0] = wire.PACKET_RENDEZVOUS;
-                        tx[1] = wire.RENDEZVOUS_REQ;
-                        @memcpy(tx[2..34], &self_ctx.token_hash);
-                        @memcpy(tx[34 .. 34 + pkt.len], rx[0..pkt.len]);
-                        _ = wire.sendtoStorage(self_ctx.proxy_fd, tx[0 .. 34 + pkt.len], self_ctx.relay_dest) catch {};
-                    } else if (sk.eql(self_ctx.relay_key)) {
-                        if (pkt.len <= wire.RENDEZVOUS_HDR_LEN) continue;
-                        if (rx[0] != wire.PACKET_RENDEZVOUS or rx[1] != wire.RENDEZVOUS_REP) continue;
-                        if (!std.mem.eql(u8, rx[2..34], &self_ctx.token_hash)) continue;
-                        _ = wire.sendtoStorage(self_ctx.proxy_fd, rx[wire.RENDEZVOUS_HDR_LEN..pkt.len], self_ctx.local_mgr_dest) catch {};
-                    }
+                    if (!wire.SrcKey.fromStorage(pkt.src).eql(self_ctx.relay_key)) continue;
+                    const raw_rep = if (self_ctx.cloak_key) |ck|
+                        (wire.uncloakPacket(ck, rx[0..pkt.len], &uncloak) orelse continue)
+                    else
+                        rx[0..pkt.len];
+                    if (raw_rep.len <= wire.RENDEZVOUS_HDR_LEN) continue;
+                    if (raw_rep[0] != wire.PACKET_RENDEZVOUS or raw_rep[1] != wire.RENDEZVOUS_REP) continue;
+                    if (!std.mem.eql(u8, raw_rep[2..34], &self_ctx.token_hash)) continue;
+                    _ = wire.sendtoStorage(self_ctx.local_fd, raw_rep[wire.RENDEZVOUS_HDR_LEN..], self_ctx.local_mgr_dest) catch {};
                 }
             }
         };
 
         var pctx = ProxyCtx{
-            .proxy_fd = proxy_bound.fd,
+            .local_fd = local_proxy.fd,
+            .ext_fd = ext_proxy.fd,
             .local_mgr_dest = local_mgr_dest,
             .local_mgr_key = local_mgr_key,
             .relay_dest = relay_dest,
             .relay_key = relay_key,
             .token_hash = tok.tokenHash(),
+            .cloak_key = self.cloak_key,
         };
+        defer if (pctx.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
 
         const saved_pump = self.rendezvous_pump;
         const saved_ctx = self.rendezvous_ctx;
+        const saved_proxy_port = self.rendezvous_proxy_port;
         self.rendezvous_pump = ProxyCtx.pump;
         self.rendezvous_ctx = &pctx;
+        self.rendezvous_proxy_port = local_proxy.bound_port;
         defer {
             self.rendezvous_pump = saved_pump;
             self.rendezvous_ctx = saved_ctx;
+            self.rendezvous_proxy_port = saved_proxy_port;
         }
 
-        const proxy_addr = try std.fmt.allocPrint(self.allocator, "127.0.0.1:{d}", .{proxy_bound.bound_port});
+        const proxy_addr = try std.fmt.allocPrint(self.allocator, "127.0.0.1:{d}", .{local_proxy.bound_port});
         defer self.allocator.free(proxy_addr);
 
         const sess = try self.dialExpected(proxy_addr, tok.inviter_did, tok, timeout_ms);
@@ -683,7 +889,8 @@ pub const PeerManager = struct {
         const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
         const target_storage = wire.sockaddrToStorage(sin);
 
-        const kp = try qs.generateKemKeyPair();
+        var kp = try qs.generateKemKeyPair();
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
         const kem_pub_bytes = kp.public_key.toBytes();
         const cid = qs.randomCid();
         const cid_key = qs.cidToU64(cid);
@@ -737,7 +944,7 @@ pub const PeerManager = struct {
         while (compat.monoMs() < deadline) {
             const now = compat.monoMs();
             if (now - last_send >= 150) {
-                try wire.sendHandshakeChunked(self.udp_fd, pd.client_hello_raw, pd.msg_id, target_storage);
+                try wire.sendHandshakeChunkedCloaked(self.udp_fd, pd.client_hello_raw, pd.msg_id, target_storage, self.cloakKeyForDest(target_storage));
                 last_send = now;
             }
             try self.tick(20);
@@ -777,7 +984,8 @@ pub const PeerManager = struct {
         const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
         const target_storage = wire.sockaddrToStorage(sin);
 
-        const kp = try qs.generateKemKeyPair();
+        var kp = try qs.generateKemKeyPair();
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
         const kem_pub_bytes = kp.public_key.toBytes();
         const cid = qs.randomCid();
         const cid_key = qs.cidToU64(cid);
@@ -833,7 +1041,7 @@ pub const PeerManager = struct {
         while (compat.monoMs() < deadline) {
             const now = compat.monoMs();
             if (now - last_send >= 150) {
-                try wire.sendHandshakeChunked(self.udp_fd, pd.client_hello_raw, pd.msg_id, target_storage);
+                try wire.sendHandshakeChunkedCloaked(self.udp_fd, pd.client_hello_raw, pd.msg_id, target_storage, self.cloakKeyForDest(target_storage));
                 last_send = now;
             }
             try self.tick(20);
@@ -897,7 +1105,8 @@ pub const PeerManager = struct {
             }
         }
 
-        const kp = try qs.generateKemKeyPair();
+        var kp = try qs.generateKemKeyPair();
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
         const kem_pub_bytes = kp.public_key.toBytes();
         const cid = qs.randomCid();
         const cid_key = qs.cidToU64(cid);
@@ -947,7 +1156,7 @@ pub const PeerManager = struct {
             self.allocator.destroy(pd);
         }
         try self.pending_dials.put(cid_key, pd);
-        wire.sendHandshakeChunked(self.udp_fd, pd.client_hello_raw, pd.msg_id, target_storage) catch {};
+        wire.sendHandshakeChunkedCloaked(self.udp_fd, pd.client_hello_raw, pd.msg_id, target_storage, self.cloakKeyForDest(target_storage)) catch {};
     }
 
     pub fn cancelPendingRelayDialsForDid(self: *PeerManager, did: []const u8) void {
@@ -973,8 +1182,12 @@ pub const PeerManager = struct {
     pub fn tick(self: *PeerManager, poll_ms: i32) !void {
         if (self.on_pump_relays) |cb| cb(self.hook_ctx, self);
         if (self.rendezvous_pump) |cb| cb(self.rendezvous_ctx, self);
-        if (wire.pollFdReadable(self.udp_fd, poll_ms)) {
-            var buf: [2048]u8 = undefined;
+        self.pumpCloakTx();
+        const ready = wire.pollTwoFdsReadable(self.udp_fd, self.cloak_sink_fd, poll_ms);
+        if (ready.b) self.pumpCloakTx();
+        if (ready.a) {
+            var buf: [2128]u8 = undefined;
+            var uncloak_buf: [2128]u8 = undefined;
             var count: usize = 0;
             while (count < 128) : (count += 1) {
                 const pkt = wire.recvfromStorage(self.udp_fd, &buf, true) catch |err| {
@@ -982,7 +1195,12 @@ pub const PeerManager = struct {
                     break;
                 };
                 if (pkt.len == 0) continue;
-                self.handleUdpPacket(buf[0..pkt.len], pkt.src);
+                const payload = if (self.cloak_key != null and !self.isRelayedStorage(pkt.src))
+                    (wire.uncloakPacket(self.cloak_key.?, buf[0..pkt.len], &uncloak_buf) orelse continue)
+                else
+                    buf[0..pkt.len];
+                if (payload.len == 0) continue;
+                self.handleUdpPacket(payload, pkt.src);
             }
         }
 
@@ -998,7 +1216,7 @@ pub const PeerManager = struct {
                 if (pd.rejected_status != null or pd.completed_session != null or dnow >= pd.deadline_ms) {
                     expired_dials.append(self.allocator, e.key_ptr.*) catch {};
                 } else if (dnow - pd.last_send_ms >= 150) {
-                    wire.sendHandshakeChunked(self.udp_fd, pd.client_hello_raw, pd.msg_id, pd.peer_addr) catch {};
+                    wire.sendHandshakeChunkedCloaked(self.udp_fd, pd.client_hello_raw, pd.msg_id, pd.peer_addr, self.cloakKeyForDest(pd.peer_addr)) catch {};
                     pd.last_send_ms = dnow;
                 }
             }
@@ -1138,6 +1356,7 @@ pub const PeerManager = struct {
 
             sess.transport.flush() catch {};
         }
+        self.pumpCloakTx();
         if (self.rendezvous_pump) |cb| cb(self.rendezvous_ctx, self);
 
         var closed_any = false;
@@ -1173,6 +1392,7 @@ pub const PeerManager = struct {
             self.broadcastRoster();
             if (self.on_roster_changed) |cb| cb(self.hook_ctx);
         }
+        self.pumpCloakTx();
     }
 
     pub fn broadcastRoster(self: *PeerManager) void {
@@ -1494,7 +1714,7 @@ pub const PeerManager = struct {
                 sess.last_rx_ms = compat.monoMs();
                 if (sess.migrated_addr_dirty) {
                     sess.migrated_addr_dirty = false;
-                    if (sess.transport.peer_address) |pa| {
+                    if (sess.effectivePeerAddress()) |pa| {
                         if (!self.isRelayedStorage(pa)) {
                             if (wire.formatStorage(self.allocator, pa)) |src_ep| {
                                 defer self.allocator.free(src_ep);
@@ -1506,7 +1726,7 @@ pub const PeerManager = struct {
                 if (!sess.confirmed) {
                     sess.confirmed = true;
                     self.disconnectOtherSessionsForDid(sess.peer_did, sess);
-                    if (sess.transport.peer_address) |pa| {
+                    if (sess.effectivePeerAddress()) |pa| {
                         if (!self.isRelayedStorage(pa)) {
                             if (wire.formatStorage(self.allocator, pa)) |src_ep| {
                                 defer self.allocator.free(src_ep);
@@ -1618,7 +1838,11 @@ pub const PeerManager = struct {
             if (self.isRevokedInAnyMesh(meta.did)) return;
             if (!self.join_rl.allow(src, now_ms)) return;
         } else {
-            if (!self.config.auto_trust and
+            const stealth_mode = self.config.effectiveStealth() or self.cloak_key != null;
+            if (stealth_mode) {
+                // In stealth/cloaked/relay mode, drop revoked/expired/unknown DIDs before global RL and ML-DSA-65.
+                if (!self.config.auto_trust and !self.isTrustedDid(meta.did)) return;
+            } else if (!self.config.auto_trust and
                 !self.isTrustedDid(meta.did) and
                 !self.isRevokedDid(meta.did) and
                 !self.isExpiredDid(meta.did))
@@ -1648,6 +1872,10 @@ pub const PeerManager = struct {
 
         var ch = qs.ClientHello.decodeAndVerify(self.allocator, data) catch return;
         defer ch.deinit(self.allocator);
+
+        const is_relayed_early = self.isRelayedStorage(src);
+        const use_cloak_early = !is_relayed_early and self.cloak_key != null and self.cloak_sink_addr != null and self.cloak_tx_fd >= 0;
+        if (use_cloak_early and self.hasRemoteCid(ch.client_cid)) return;
 
         const bridge_mod = @import("bridge.zig");
         var status: qs.HandshakeStatus = .ok;
@@ -1756,6 +1984,8 @@ pub const PeerManager = struct {
         }
 
         if (status != .ok) {
+            // Strict silent-drop in stealth/cloaked/relay mode: emit zero response bytes to rejected handshakes.
+            if (self.config.effectiveStealth() or self.cloak_key != null) return;
             if (!self.reject_rl.allow(src, now_ms) or !self.global_reject_rl.allow(now_ms)) return;
             const srv_cid = qs.randomCid();
             var srv_nonce: [16]u8 = undefined;
@@ -1775,7 +2005,7 @@ pub const PeerManager = struct {
                 ch.raw_bytes,
             ) catch return;
             defer self.allocator.free(sh_raw);
-            wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch {};
+            wire.sendHandshakeChunkedCloaked(self.udp_fd, sh_raw, srv_msg_id, src, self.cloakKeyForDest(src)) catch {};
             return;
         }
 
@@ -1804,7 +2034,7 @@ pub const PeerManager = struct {
         ) catch return;
         defer self.allocator.free(sh_raw);
 
-        wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch return;
+        wire.sendHandshakeChunkedCloaked(self.udp_fd, sh_raw, srv_msg_id, src, self.cloakKeyForDest(src)) catch return;
 
         // If joined via invite, immediately sign a hybrid PQ tw-roster/3 trust attestation into the owning mesh only.
         if (redeemed_invite) |inv| {
@@ -1871,17 +2101,23 @@ pub const PeerManager = struct {
 
         const resolved_name = if (self.findPeerByDid(ch.client_did)) |p| p.name else ch.client_name;
         const is_relayed = self.isRelayedStorage(src);
+        const use_cloak = !is_relayed and self.cloak_key != null and self.cloak_sink_addr != null and self.cloak_tx_fd >= 0;
         const sess = qs.PeerSession.init(
             self.allocator,
-            self.udp_fd,
+            if (use_cloak) self.cloak_tx_fd else self.udp_fd,
             srv_cid,
             ch.client_cid,
             secrets,
             true,
-            src,
+            if (use_cloak) self.cloak_sink_addr.? else src,
             ch.client_did,
             resolved_name,
         ) catch return;
+        if (use_cloak) {
+            sess.wire_peer_addr = src;
+            sess.cloak_ctx = self;
+            sess.on_cloak_flush = pumpCloakTxCallback;
+        }
         sess.peer_pq_pub = ch.client_pq_pub;
         sess.has_peer_pq_pub = true;
         // Wait for the client's first authenticated 1-RTT packet before replacing an existing session or migrating endpoints.
@@ -2001,24 +2237,41 @@ pub const PeerManager = struct {
             }
         }
 
+        const is_relayed = self.isRelayedStorage(src);
+        const use_cloak = !is_relayed and self.cloak_key != null and self.cloak_sink_addr != null and self.cloak_tx_fd >= 0;
+        if (use_cloak and self.hasRemoteCid(sh.server_cid)) {
+            if (pd.async_dial) {
+                if (self.pending_dials.fetchRemove(key)) |kv| {
+                    kv.value.deinit(self.allocator);
+                    self.allocator.destroy(kv.value);
+                }
+            }
+            return;
+        }
+
         // Replace any existing session with this peer DID.
         self.disconnectDid(sh.server_did);
 
         const sess = qs.PeerSession.init(
             self.allocator,
-            self.udp_fd,
+            if (use_cloak) self.cloak_tx_fd else self.udp_fd,
             pd.client_cid,
             sh.server_cid,
             secrets,
             false,
-            src,
+            if (use_cloak) self.cloak_sink_addr.? else src,
             sh.server_did,
             sh.server_name,
         ) catch return;
+        if (use_cloak) {
+            sess.wire_peer_addr = src;
+            sess.cloak_ctx = self;
+            sess.on_cloak_flush = pumpCloakTxCallback;
+        }
         sess.peer_pq_pub = sh.server_pq_pub;
         sess.has_peer_pq_pub = true;
         sess.confirmed = true;
-        if (self.isRelayedStorage(src)) sess.path = .relay;
+        if (is_relayed) sess.path = .relay;
         if (pd.set_path) |sp| sess.path = sp;
         if (pd.set_rtt_ms > 0) sess.rtt_ms = pd.set_rtt_ms;
         if (pd.is_intro) {
@@ -2044,12 +2297,14 @@ pub const PeerManager = struct {
     }
 
     fn isRelayedStorage(self: *const PeerManager, src: posix.sockaddr.storage) bool {
-        const cb = self.is_relay_local_port orelse return false;
         if (src.family != posix.AF.INET) return false;
         const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&src));
         const ip = std.mem.bigToNative(u32, sin.addr);
         if (ip != 0x7f000001) return false;
-        return cb(self.hook_ctx, std.mem.bigToNative(u16, sin.port));
+        const port = std.mem.bigToNative(u16, sin.port);
+        if (self.rendezvous_proxy_port != 0 and port == self.rendezvous_proxy_port) return true;
+        const cb = self.is_relay_local_port orelse return false;
+        return cb(self.hook_ctx, port);
     }
 
     fn isE2eIntroTunnelStorage(self: *const PeerManager, src: posix.sockaddr.storage, src_did: ?[]const u8, voucher_did: ?[]const u8) bool {
@@ -2560,4 +2815,125 @@ test "hardening: self-reflection ClientHello rejected and unconfirmed ClientHell
     const still_live = mgr_a.findSessionByDid(id_b.did).?;
     try std.testing.expectEqualSlices(u8, &orig_cid, &still_live.local_cid);
     try std.testing.expect(still_live.confirmed);
+}
+
+test "hardening: pre-parser UDP cloak end-to-end PQ QUIC handshake, silent drop on uncloaked probes, and stealth rejection" {
+    const allocator = std.testing.allocator;
+
+    var id_a = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xE1));
+    defer id_a.deinit();
+    var id_b = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xE2));
+    defer id_b.deinit();
+    var id_c = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0xE3));
+    defer id_c.deinit();
+
+    const cloak_key = wire.generateCloakKey();
+
+    var cfg_a = try makeTestConfig(allocator, "cloaked-a", .admin);
+    defer cfg_a.deinit();
+    cfg_a.cloak_key = cloak_key;
+    cfg_a.stealth = true;
+
+    var cfg_b = try makeTestConfig(allocator, "cloaked-b", .peer);
+    defer cfg_b.deinit();
+    cfg_b.cloak_key = cloak_key;
+
+    var cfg_c = try makeTestConfig(allocator, "uncloaked-c", .peer);
+    defer cfg_c.deinit();
+
+    var roster_a = try roster_mod.Roster.init(allocator, id_a.did);
+    defer roster_a.deinit();
+    var roster_b = try roster_mod.Roster.init(allocator, id_b.did);
+    defer roster_b.deinit();
+    var roster_c = try roster_mod.Roster.init(allocator, id_c.did);
+    defer roster_c.deinit();
+
+    var inv_a = invite_mod.InviteStore.init(allocator);
+    defer inv_a.deinit();
+    var inv_b = invite_mod.InviteStore.init(allocator);
+    defer inv_b.deinit();
+    var inv_c = invite_mod.InviteStore.init(allocator);
+    defer inv_c.deinit();
+
+    var mgr_a = try PeerManager.init(allocator, &id_a, &cfg_a, &roster_a, &inv_a, "127.0.0.1:0");
+    defer mgr_a.deinit();
+    var mgr_b = try PeerManager.init(allocator, &id_b, &cfg_b, &roster_b, &inv_b, "127.0.0.1:0");
+    defer mgr_b.deinit();
+    var mgr_c = try PeerManager.init(allocator, &id_c, &cfg_c, &roster_c, &inv_c, "127.0.0.1:0");
+    defer mgr_c.deinit();
+
+    const addr_a = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_a.bound_port});
+    defer allocator.free(addr_a);
+
+    var tok = try invite_mod.mintInvite(allocator, &id_a, .{
+        .inviter_addr = addr_a,
+        .name = "cloaked-b",
+        .cloak_key = cloak_key,
+        .ttl_sec = 300,
+    });
+    defer tok.deinit(allocator);
+    try inv_a.add(try tok.clone(allocator));
+
+    var stop_a = std.atomic.Value(bool).init(false);
+    const LoopCtx = struct {
+        mgr: *PeerManager,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) ctx.mgr.tick(5) catch {};
+        }
+    };
+    var lctx = LoopCtx{ .mgr = &mgr_a, .stop = &stop_a };
+    var thread_a: ?std.Thread = try std.Thread.spawn(.{}, LoopCtx.run, .{&lctx});
+    defer if (thread_a) |t| {
+        stop_a.store(true, .release);
+        t.join();
+    };
+
+    // 1. Uncloaked probe gets ZERO bytes back (silent drop before parser).
+    const probe = try wire.bindUdpSocket("127.0.0.1", 0);
+    defer compat.closeFd(probe.fd);
+    const dest_a = wire.sockaddrToStorage(try wire.parseIpv4Sockaddr("127.0.0.1", mgr_a.bound_port));
+    var fake_stun = [_]u8{ 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    _ = try wire.sendtoStorage(probe.fd, &fake_stun, dest_a);
+    try std.testing.expect(!wire.pollFdReadable(probe.fd, 80));
+
+    // 2. Cloaked peer B joins cloaked peer A over real UDP QUIC and syncs roster.
+    const sess_b = try mgr_b.dial(addr_a, &tok, 2500);
+    try std.testing.expectEqualStrings(id_a.did, sess_b.peer_did);
+    try std.testing.expect(roster_b.isTrustedDid(id_a.did));
+    // effectivePeerAddress returns A's real port, NOT the internal loopback cloak sink port.
+    const eff_pa = sess_b.effectivePeerAddress().?;
+    const eff_sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&eff_pa));
+    try std.testing.expectEqual(mgr_a.bound_port, std.mem.bigToNative(u16, eff_sin.port));
+
+    // 3. Cloaked reconnect without invite succeeds.
+    mgr_b.disconnectDid(id_a.did);
+    compat.sleepMs(30);
+    const sess_b2 = try mgr_b.dial(addr_a, null, 2500);
+    try std.testing.expectEqualStrings(id_a.did, sess_b2.peer_did);
+
+    // 4. Revoke B on A; with stealth enabled, B's reconnect receives 0 bytes (DialTimeout, NOT PeerRevoked reply).
+    stop_a.store(true, .release);
+    thread_a.?.join();
+    thread_a = null;
+    const rev_did = try mgr_a.revokePeer("cloaked-b");
+    defer allocator.free(rev_did);
+    stop_a.store(false, .release);
+    thread_a = try std.Thread.spawn(.{}, LoopCtx.run, .{&lctx});
+
+    for (0..25) |_| {
+        try mgr_b.tick(15);
+        if (mgr_b.findSessionByDid(id_a.did) == null) break;
+    }
+    try std.testing.expect(mgr_b.findSessionByDid(id_a.did) == null);
+    try std.testing.expectError(error.DialTimeout, mgr_b.dial(addr_a, null, 400));
+
+    // 5. Uncloaked peer C cannot dial cloaked peer A.
+    try std.testing.expectError(error.DialTimeout, mgr_c.dial(addr_a, null, 350));
+
+    // 6. CloakKeyMismatch: a node with a different cloak key refuses to overwrite it on join.
+    var wrong_tok = try tok.clone(allocator);
+    defer wrong_tok.deinit(allocator);
+    wrong_tok.cloak_key.?[0] ^= 0xff;
+    try std.testing.expectError(error.CloakKeyMismatch, mgr_b.joinWithInvite(&wrong_tok, 200));
 }

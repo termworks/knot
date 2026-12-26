@@ -93,6 +93,8 @@ pub const RelayService = struct {
     global_stun_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(60, 120),
     rendezvous_rl: wire.RateLimiter = wire.RateLimiter.init(128, 10),
     global_rendezvous_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(512, 3),
+    allow_public_stun: bool = false,
+    cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null,
 
     const QueuedSignal = struct {
         target_did: []u8,
@@ -133,6 +135,7 @@ pub const RelayService = struct {
     }
 
     pub fn deinit(self: *RelayService) void {
+        if (self.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
         for (self.records.items) |*r| r.deinit(self.allocator);
         self.records.deinit(self.allocator);
         for (self.streams.items) |s| s.deinit();
@@ -267,8 +270,9 @@ pub const RelayService = struct {
         };
     }
 
-    /// Handle incoming STUN packets (0x00..0x3F) on the unified UDP port via libdice.
+    /// Handle incoming STUN packets (0x00..0x3F) on the unified UDP port via libdice (opt-in only).
     pub fn handleRawUdp(self: *RelayService, fd: posix.socket_t, data: []const u8, src: posix.sockaddr.storage) void {
+        if (!self.allow_public_stun) return;
         // Require >= 32B request for 32B response so reflection is <= 1.0x.
         if (data.len < 32 or (data[0] & 0xC0) != 0) return;
         const now = compat.monoMs();
@@ -298,7 +302,7 @@ pub const RelayService = struct {
             .xor_mapped_address = mapped,
             .include_fingerprint = false,
         }) catch return;
-        _ = wire.sendtoStorage(fd, resp, src) catch {};
+        _ = wire.sendtoStorageCloaked(fd, resp, src, self.cloak_key) catch {};
     }
 
     pub fn acceptStream(self: *RelayService, session: *qs.PeerSession, stream_id: u64) void {
@@ -451,7 +455,7 @@ pub const RelayService = struct {
                 rb_out[1] = wire.RENDEZVOUS_REP;
                 @memcpy(rb_out[2..34], &rb.token_hash);
                 @memcpy(rb_out[34 .. 34 + pkt_len], rb.rx_buf.items[2 .. 2 + pkt_len]);
-                _ = wire.sendtoStorage(rb.relay_fd, rb_out[0 .. 34 + pkt_len], rb.joiner_src) catch {};
+                _ = wire.sendtoStorageCloaked(rb.relay_fd, rb_out[0 .. 34 + pkt_len], rb.joiner_src, self.cloak_key) catch {};
                 const rem = rb.rx_buf.items.len - (2 + pkt_len);
                 if (rem > 0) std.mem.copyForwards(u8, rb.rx_buf.items[0..rem], rb.rx_buf.items[2 + pkt_len ..]);
                 rb.rx_buf.items.len = rem;
@@ -585,19 +589,25 @@ pub const RelayService = struct {
             s.is_control = true;
             const ice_desc = getStr(obj, "ice") orelse "";
             if (ice_desc.len > 8192) return error.FrameTooLarge;
-            const ep = getStr(obj, "endpoint") orelse blk: {
-                if (s.session.transport.peer_address) |pa| {
-                    const fmt = try wire.formatStorage(self.allocator, pa);
-                    defer self.allocator.free(fmt);
-                    try self.upsertRecord(s.session.peer_did, s.session.peer_name, fmt, ice_desc);
-                    try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true}");
-                    return;
-                }
-                break :blk "";
-            };
-            if (ep.len > 0 and !wire.isSafeLabel(ep, 128)) return error.InvalidRelayFrame;
-            try self.upsertRecord(s.session.peer_did, s.session.peer_name, ep, ice_desc);
-            try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true}");
+            const observed_owned: ?[]u8 = if (s.session.effectivePeerAddress()) |pa|
+                (wire.formatStorage(self.allocator, pa) catch null)
+            else
+                null;
+            defer if (observed_owned) |o| self.allocator.free(o);
+            const ep_req = getStr(obj, "endpoint") orelse "";
+            if (ep_req.len > 0 and !wire.isSafeLabel(ep_req, 128)) return error.InvalidRelayFrame;
+            const stored_ep = if (ep_req.len > 0) ep_req else (observed_owned orelse "");
+            try self.upsertRecord(s.session.peer_did, s.session.peer_name, stored_ep, ice_desc);
+            if (observed_owned) |obs| {
+                var resp: std.ArrayList(u8) = .empty;
+                defer resp.deinit(self.allocator);
+                try resp.appendSlice(self.allocator, "{\"ok\":true,\"observed_addr\":");
+                try wire.jsonEscapeAppend(self.allocator, &resp, obs);
+                try resp.append(self.allocator, '}');
+                try s.session.writeFrameNonblock(s.stream_id, resp.items);
+            } else {
+                try s.session.writeFrameNonblock(s.stream_id, "{\"ok\":true}");
+            }
             return;
         }
 
@@ -891,6 +901,8 @@ pub const RelayClient = struct {
     pending_offers_next: usize = 0,
     last_stun_ms: i64 = 0,
     last_register_ms: i64 = 0,
+    last_srflx_reg_ms: i64 = 0,
+    register_pending: bool = false,
     last_poll_ms: i64 = 0,
     last_auto_punch_ms: i64 = 0,
     last_direct_upgrade_ms: i64 = 0,
@@ -929,7 +941,7 @@ pub const RelayClient = struct {
         }
         const dead_loopback_port: ?u16 = blk: {
             if (dead.path != .relay) break :blk null;
-            const pa = dead.transport.peer_address orelse break :blk null;
+            const pa = dead.effectivePeerAddress() orelse break :blk null;
             if (pa.family != posix.AF.INET) break :blk null;
             const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pa));
             if (std.mem.bigToNative(u32, sin.addr) != 0x7f000001) break :blk null;
@@ -1012,7 +1024,7 @@ pub const RelayClient = struct {
         target_did: []const u8,
     ) !u16 {
         if (self.tunnels.items.len >= MAX_RELAY_TUNNELS) return error.TooManyStreams;
-        const bound = try wire.bindUdpSocket("127.0.0.1", 0);
+        const bound = try wire.bindExclusiveLoopbackUdp();
         errdefer compat.closeFd(bound.fd);
         const t = try self.allocator.create(RelayTunnel);
         errdefer self.allocator.destroy(t);
@@ -1050,7 +1062,7 @@ pub const RelayClient = struct {
         try req.append(self.allocator, '}');
         try relay_sess.writeFrameNonblock(sid, req.items);
 
-        const bound = try wire.bindUdpSocket("127.0.0.1", 0);
+        const bound = try wire.bindExclusiveLoopbackUdp();
         errdefer compat.closeFd(bound.fd);
         const t = try self.allocator.create(RelayTunnel);
         errdefer self.allocator.destroy(t);
@@ -1087,7 +1099,7 @@ pub const RelayClient = struct {
             relay_sess.transport.closeStream(stream_id) catch {};
             return;
         }
-        const bound = wire.bindUdpSocket("127.0.0.1", 0) catch {
+        const bound = wire.bindExclusiveLoopbackUdp() catch {
             relay_sess.transport.closeStream(stream_id) catch {};
             return;
         };
@@ -1444,7 +1456,7 @@ pub const RelayClient = struct {
         for (to_disconnect.items) |td| {
             if (mgr.findSessionByDid(td.did)) |existing| {
                 if (existing.path == .relay) {
-                    if (existing.transport.peer_address) |pa| {
+                    if (existing.effectivePeerAddress()) |pa| {
                         if (pa.family == posix.AF.INET) {
                             const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pa));
                             if (std.mem.bigToNative(u16, sin.port) == td.port) {
@@ -1464,6 +1476,7 @@ pub const RelayClient = struct {
         if (self.relay_did) |d| self.allocator.free(d);
         self.relay_did = null;
         self.stream_id = null;
+        self.register_pending = false;
         self.rx_buf.clearRetainingCapacity();
         if (backoff) self.last_stream_reset_ms = compat.monoMs();
     }
@@ -1474,8 +1487,8 @@ pub const RelayClient = struct {
 
         const relay_sess = mgr.findRelaySession() orelse {
             self.resetStream(null, false);
-            // Even before QUIC session completes, fire STUN probes to configured relays.
-            if (mgr.config.relays.items.len > 0 and (self.last_stun_ms == 0 or now - self.last_stun_ms >= 15_000)) {
+            // Fire legacy unauthenticated STUN probes only when explicitly opted in via public_stun.
+            if (mgr.config.public_stun and mgr.config.relays.items.len > 0 and (self.last_stun_ms == 0 or now - self.last_stun_ms >= 15_000)) {
                 self.last_stun_ms = now;
                 for (mgr.config.relays.items) |rel| {
                     ice.sendStunProbe(mgr.udp_fd, rel) catch {};
@@ -1489,10 +1502,10 @@ pub const RelayClient = struct {
             return;
         };
 
-        // Periodically refresh STUN reflexive address via the relay's UDP port.
-        if (self.last_stun_ms == 0 or now - self.last_stun_ms >= 25_000) {
+        // Periodically refresh STUN reflexive address via public STUN only when opted in; otherwise register returns observed_addr over PQ QUIC.
+        if (mgr.config.public_stun and (self.last_stun_ms == 0 or now - self.last_stun_ms >= 25_000)) {
             self.last_stun_ms = now;
-            if (relay_sess.transport.peer_address) |pa| {
+            if (relay_sess.effectivePeerAddress()) |pa| {
                 if (wire.formatStorage(self.allocator, pa)) |rel_ep| {
                     defer self.allocator.free(rel_ep);
                     ice.sendStunProbe(mgr.udp_fd, rel_ep) catch {};
@@ -1520,10 +1533,16 @@ pub const RelayClient = struct {
         const sid = self.stream_id orelse return;
 
         // Register our srflx endpoint on the relay (without exposing ICE credentials).
-        if (self.last_register_ms == 0 or ice.srflx_dirty or now - self.last_register_ms >= 25_000) {
-            self.sendRegister(relay_sess, sid, ice) catch {};
-            ice.srflx_dirty = false;
-            self.last_register_ms = now;
+        const srflx_re_reg = ice.srflx_dirty and (self.last_srflx_reg_ms == 0 or now - self.last_srflx_reg_ms >= 2_000);
+        if (self.last_register_ms == 0 or srflx_re_reg or now - self.last_register_ms >= 25_000) {
+            if (self.sendRegister(relay_sess, sid, ice)) |_| {
+                self.register_pending = true;
+                if (srflx_re_reg) {
+                    ice.srflx_dirty = false;
+                    self.last_srflx_reg_ms = now;
+                }
+                self.last_register_ms = now;
+            } else |_| {}
         }
 
         // Register active pending invite hashes ONLY for meshes authorized on this relay.
@@ -1838,6 +1857,20 @@ pub const RelayClient = struct {
         if (parsed.value != .object) return;
         const obj = parsed.value.object;
 
+        // Authenticated reflexive address returned by the relay over the PQ QUIC register reply.
+        if (self.register_pending) {
+            const reply_ok = if (obj.get("ok")) |ov| (ov == .bool and ov.bool) else false;
+            const is_poll_empty = obj.get("empty") != null;
+            if (obj.get("ok") != null and !is_poll_empty) {
+                self.register_pending = false;
+                if (reply_ok) {
+                    if (getStr(obj, "observed_addr")) |obs| {
+                        ice.observeReflexiveAddr(obs);
+                    }
+                }
+            }
+        }
+
         const from_did = getStr(obj, "from") orelse return;
         const payload_str = getStr(obj, "payload") orelse return;
         const from_name = getStr(obj, "from_name") orelse blk: {
@@ -2019,6 +2052,7 @@ test "Slice 3: libdice STUN self-discovery, ICE candidate exchange, and libflux 
 
     var relay_svc = RelayService.init(allocator);
     defer relay_svc.deinit();
+    relay_svc.allow_public_stun = true;
 
     var stop = std.atomic.Value(bool).init(false);
     const StunLoop = struct {
@@ -2065,4 +2099,55 @@ test "Slice 3: libdice STUN self-discovery, ICE candidate exchange, and libflux 
     const unwrapped = try decodeFluxFallbackPacket(allocator, wrapped);
     defer allocator.free(unwrapped);
     try std.testing.expectEqualStrings("knot-udp-blocked-payload", unwrapped);
+}
+
+test "hardening: unauthenticated public STUN is silently dropped by default and authenticated observeReflexiveAddr works" {
+    const allocator = std.testing.allocator;
+
+    const srv = try wire.bindUdpSocket("127.0.0.1", 0);
+    defer compat.closeFd(srv.fd);
+    const cli = try wire.bindUdpSocket("127.0.0.1", 0);
+    defer compat.closeFd(cli.fd);
+
+    // Default RelayService has allow_public_stun = false.
+    var relay_svc = RelayService.init(allocator);
+    defer relay_svc.deinit();
+    try std.testing.expect(!relay_svc.allow_public_stun);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const Loop = struct {
+        svc: *RelayService,
+        fd: posix.socket_t,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            var buf: [512]u8 = undefined;
+            while (!ctx.stop.load(.acquire)) {
+                if (wire.pollFdReadable(ctx.fd, 10)) {
+                    const pkt = wire.recvfromStorage(ctx.fd, &buf, true) catch continue;
+                    ctx.svc.handleRawUdp(ctx.fd, buf[0..pkt.len], pkt.src);
+                }
+            }
+        }
+    };
+    var sctx = Loop{ .svc = &relay_svc, .fd = srv.fd, .stop = &stop };
+    const th = try std.Thread.spawn(.{}, Loop.run, .{&sctx});
+    defer {
+        stop.store(true, .release);
+        th.join();
+    }
+
+    const relay_ep = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{srv.bound_port});
+    defer allocator.free(relay_ep);
+    // Unauthenticated STUN probe must get zero response bytes.
+    try std.testing.expectError(error.StunTimeout, stunDiscoverSelf(allocator, cli.fd, relay_ep, 250));
+
+    // Authenticated observed_addr updates IceManager reflexive address cleanly.
+    var ice_mgr = try ice_mod.IceManager.init(allocator, cli.bound_port);
+    defer ice_mgr.deinit();
+    ice_mgr.observeReflexiveAddr("203.0.113.42:51827");
+    try std.testing.expect(ice_mgr.srflx_str != null);
+    try std.testing.expectEqualStrings("203.0.113.42:51827", ice_mgr.srflx_str.?);
+    try std.testing.expectEqual(ice_mod.NatType.cone, ice_mgr.nat_type);
+    ice_mgr.observeReflexiveAddr("203.0.113.42:51999");
+    try std.testing.expectEqual(ice_mod.NatType.symmetric, ice_mgr.nat_type);
 }

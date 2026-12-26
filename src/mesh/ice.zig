@@ -130,6 +130,7 @@ pub const IceManager = struct {
     extra_host_ip: ?[4]u8 = null,
     allow_public_stun: bool = false,
     allow_loopback_ice: bool = false,
+    cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null,
     stun_rl: wire.RateLimiter = wire.RateLimiter.init(12, 200),
     global_stun_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(60, 20),
     ice_rl: wire.RateLimiter = wire.RateLimiter.init(32, 50),
@@ -144,6 +145,7 @@ pub const IceManager = struct {
     }
 
     pub fn deinit(self: *IceManager) void {
+        if (self.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
         self.host_candidates.deinit(self.allocator);
         if (self.srflx_str) |s| self.allocator.free(s);
         for (self.pending_stun.items) |*p| p.deinit(self.allocator);
@@ -317,7 +319,7 @@ pub const IceManager = struct {
 
         var req_buf: [128]u8 = undefined;
         const req = try libdice.stun_build_binding_request(&req_buf, tx_id, null, "knot/libdice");
-        _ = try wire.sendtoStorage(udp_fd, req, dest);
+        _ = try wire.sendtoStorageCloaked(udp_fd, req, dest, self.cloak_key);
 
         const now = compat.monoMs();
         // Prune expired STUN probes older than 8s.
@@ -516,7 +518,7 @@ pub const IceManager = struct {
                             .integrity_key = &p.local_pwd,
                             .include_fingerprint = true,
                         }) catch return;
-                        _ = wire.sendtoStorage(udp_fd, resp, src) catch {};
+                        _ = wire.sendtoStorageCloaked(udp_fd, resp, src, self.cloak_key) catch {};
                         self.triggerReverseCheckForPunch(udp_fd, p, src);
                         return;
                     }
@@ -534,14 +536,14 @@ pub const IceManager = struct {
                             .integrity_key = &c.pwd,
                             .include_fingerprint = true,
                         }) catch return;
-                        _ = wire.sendtoStorage(udp_fd, resp, src) catch {};
+                        _ = wire.sendtoStorageCloaked(udp_fd, resp, src, self.cloak_key) catch {};
                         return;
                     }
                 }
             }
         }
 
-        // Only relay nodes answer unauthenticated RFC 5389 STUN Binding Requests; require >= 32B request for <= 1.0x reflection.
+        // Only relay nodes with explicit public_stun opt-in answer unauthenticated STUN; require >= 32B request for <= 1.0x reflection.
         if (!self.allow_public_stun or raw_len < 32) return;
         if (!self.stun_rl.allow(src, now_ms)) return;
         if (!self.global_stun_rl.allow(now_ms)) return;
@@ -550,7 +552,7 @@ pub const IceManager = struct {
             .xor_mapped_address = mapped,
             .include_fingerprint = false,
         }) catch return;
-        _ = wire.sendtoStorage(udp_fd, resp, src) catch {};
+        _ = wire.sendtoStorageCloaked(udp_fd, resp, src, self.cloak_key) catch {};
     }
 
     fn triggerReverseCheckForPunch(self: *IceManager, udp_fd: posix.socket_t, p: *PunchAttempt, src: posix.sockaddr.storage) void {
@@ -661,6 +663,13 @@ pub const IceManager = struct {
         }
     }
 
+    pub fn observeReflexiveAddr(self: *IceManager, addr_str: []const u8) void {
+        const hp = wire.parseHostPort(addr_str, 0) catch return;
+        if (hp.port == 0) return;
+        const ip = wire.parseIpv4Literal(hp.host) orelse return;
+        self.recordSrflx(ip, hp.port);
+    }
+
     fn recordSrflx(self: *IceManager, ip: [4]u8, port: u16) void {
         if (ip[0] == 127 and !self.allow_loopback_ice) return;
         if (ip[0] != 127 and wire.isDisallowedIceIpv4(ip)) return;
@@ -699,7 +708,6 @@ pub const IceManager = struct {
     }
 
     fn sendIceCheck(self: *const IceManager, udp_fd: posix.socket_t, p: *const PunchAttempt, chk: *CheckEntry, now: i64) void {
-        _ = self;
         var uname_buf: [64]u8 = undefined;
         const uname = std.fmt.bufPrint(&uname_buf, "{s}:{s}", .{ p.remote_ufrag, p.local_ufrag }) catch return;
 
@@ -716,7 +724,7 @@ pub const IceManager = struct {
             .include_fingerprint = true,
         }) catch return;
 
-        _ = wire.sendtoStorage(udp_fd, pkt, chk.dest) catch return;
+        _ = wire.sendtoStorageCloaked(udp_fd, pkt, chk.dest, self.cloak_key) catch return;
         chk.attempts +|= 1;
         chk.last_sent_ms = now;
     }

@@ -679,6 +679,7 @@ fn stripKnotSecretEnv() void {
     _ = unsetenv("KNOT_SHARE_URI");
     _ = unsetenv("KNOT_KEY_PASS");
     _ = unsetenv("KNOT_KEY_NEW_PASS");
+    _ = unsetenv("KNOT_CLOAK");
 }
 
 fn applySafeChildEnv(env_pairs: []const OwnedEnvPair) void {

@@ -89,7 +89,10 @@ pub const StreamDispatcher = struct {
     pub fn attach(self: *StreamDispatcher, mgr: *peer_mgr.PeerManager) void {
         self.mgr_ref = mgr;
         self.ice_mgr.local_port = mgr.bound_port;
-        self.ice_mgr.allow_public_stun = (mgr.config.node_role == .relay);
+        self.ice_mgr.allow_public_stun = (mgr.config.node_role == .relay and mgr.config.public_stun);
+        self.ice_mgr.cloak_key = mgr.cloak_key;
+        self.relay_service.allow_public_stun = mgr.config.public_stun;
+        self.relay_service.cloak_key = mgr.cloak_key;
         self.ice_mgr.refreshHostCandidates() catch {};
         mgr.hook_ctx = self;
         mgr.on_stream = onStreamCallback;
@@ -99,6 +102,7 @@ pub const StreamDispatcher = struct {
         mgr.on_session_opened = onSessionOpenedCallback;
         mgr.on_peer_joined = onPeerJoinedCallback;
         mgr.on_roster_changed = onRosterChangedCallback;
+        mgr.on_cloak_changed = onCloakChangedCallback;
         mgr.on_pump_relays = onPumpRelaysCallback;
         mgr.is_relay_local_port = isRelayLocalPortCallback;
         mgr.match_e2e_intro_tunnel = matchE2eIntroTunnelCallback;
@@ -109,6 +113,14 @@ pub const StreamDispatcher = struct {
         if (self.vpn_engine) |ve| {
             if (self.mgr_ref) |m| ve.syncRoutesFromMgr(m) catch {};
         }
+    }
+
+    fn onCloakChangedCallback(ctx: ?*anyopaque, key: ?[wire.CLOAK_KEY_LEN]u8) void {
+        const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
+        if (self.ice_mgr.cloak_key) |*old| std.crypto.secureZero(u8, old);
+        if (self.relay_service.cloak_key) |*old| std.crypto.secureZero(u8, old);
+        self.ice_mgr.cloak_key = key;
+        self.relay_service.cloak_key = key;
     }
 
     fn onPumpRelaysCallback(ctx: ?*anyopaque, mgr: *peer_mgr.PeerManager) void {

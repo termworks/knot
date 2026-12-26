@@ -1,0 +1,68 @@
+[Unit]
+Description=knot blind PQ QUIC mesh relay
+Documentation=https://github.com/bresilla/knot
+After=network-online.target
+Wants=network-online.target
+
+# Setup (as root):
+#   useradd -r -s /usr/sbin/nologin -d /var/lib/knot-relay knot-relay
+#   install -d -m 0755 -o root -g root /etc/knot-relay
+#   install -m 0644 -o root -g root init.lua /etc/knot-relay/init.lua
+#   install -d -m 0700 -o knot-relay -g knot-relay /var/lib/knot-relay
+#   install -m 0600 -o knot-relay -g knot-relay cloak.key /var/lib/knot-relay/cloak.key
+
+[Service]
+Type=simple
+User=knot-relay
+Group=knot-relay
+StateDirectory=knot-relay
+StateDirectoryMode=0700
+RuntimeDirectory=knot-relay
+RuntimeDirectoryMode=0700
+ConfigurationDirectory=knot-relay
+ConfigurationDirectoryMode=0755
+Environment=KNOT_STATE_DIR=/var/lib/knot-relay
+Environment=KNOT_RUNTIME_DIR=/run/knot-relay
+Environment=KNOT_CONFIG_DIR=/etc/knot-relay
+Environment=KNOT_DATA_DIR=/var/lib/knot-relay/data
+ExecStart=/usr/local/bin/knot n run --userspace --relay --config /etc/knot-relay/init.lua
+Restart=on-failure
+RestartSec=3
+
+# Process & capability containment
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io @debug @clock @cpu-emulation @obsolete
+
+# Filesystem & kernel containment
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+UMask=0077
+
+# Resource ceilings
+MemoryMax=256M
+TasksMax=64
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

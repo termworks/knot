@@ -20,6 +20,7 @@ pub const InviteToken = struct {
     allow: std.ArrayList([]u8) = .empty,
     expires_at: i64,
     peer_ttl_sec: i64 = 0,
+    cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null,
     mac_b64: []u8,
     sig_b64: []u8,
 
@@ -45,6 +46,7 @@ pub const InviteToken = struct {
 
     pub fn deinit(self: *InviteToken, allocator: std.mem.Allocator) void {
         std.crypto.secureZero(u8, &self.secret);
+        if (self.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
         allocator.free(self.id);
         allocator.free(self.mesh_id);
         allocator.free(self.mesh_name);
@@ -75,6 +77,7 @@ pub const InviteToken = struct {
             .role = self.role,
             .expires_at = self.expires_at,
             .peer_ttl_sec = self.peer_ttl_sec,
+            .cloak_key = self.cloak_key,
             .mac_b64 = try allocator.dupe(u8, self.mac_b64),
             .sig_b64 = try allocator.dupe(u8, self.sig_b64),
         };
@@ -86,6 +89,7 @@ pub const InviteToken = struct {
 
     pub fn signingBytes(self: *const InviteToken, allocator: std.mem.Allocator) ![]u8 {
         var sec_b64_buf: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &sec_b64_buf);
         const sec_b64 = std.base64.standard.Encoder.encode(&sec_b64_buf, &self.secret);
         var pin_b64_buf: [64]u8 = undefined;
         const pin_b64 = std.base64.url_safe_no_pad.Encoder.encode(&pin_b64_buf, &self.inviter_pq_pin);
@@ -93,9 +97,17 @@ pub const InviteToken = struct {
         defer allocator.free(tags_j);
         const allow_j = try std.mem.join(allocator, ",", self.allow.items);
         defer allocator.free(allow_j);
+        var cloak_suffix_buf: [7 + wire.CLOAK_KEY_LEN * 2]u8 = undefined;
+        defer std.crypto.secureZero(u8, &cloak_suffix_buf);
+        const cloak_suffix: []const u8 = if (self.cloak_key) |ck| blk: {
+            const hex = wire.formatCloakKeyHex(ck);
+            @memcpy(cloak_suffix_buf[0..7], "\ncloak=");
+            @memcpy(cloak_suffix_buf[7..], &hex);
+            break :blk &cloak_suffix_buf;
+        } else "";
         return std.fmt.allocPrint(
             allocator,
-            "knot-invite/4\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}\npeer_ttl={d}",
+            "knot-invite/4\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}\npeer_ttl={d}{s}",
             .{
                 self.id,
                 self.mesh_id,
@@ -111,6 +123,7 @@ pub const InviteToken = struct {
                 allow_j,
                 self.expires_at,
                 self.peer_ttl_sec,
+                cloak_suffix,
             },
         );
     }
@@ -119,7 +132,10 @@ pub const InviteToken = struct {
         if (self.version != 4) return false;
         if (compat.nowSec() > self.expires_at) return false;
         const msg = self.signingBytes(allocator) catch return false;
-        defer allocator.free(msg);
+        defer {
+            std.crypto.secureZero(u8, msg);
+            allocator.free(msg);
+        }
 
         // Verify 256-bit PQ HMAC-SHA3-256 authentication tag.
         var got_mac: [32]u8 = undefined;
@@ -142,6 +158,7 @@ pub const InviteToken = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         var sec_b64_buf: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &sec_b64_buf);
         const sec_b64 = std.base64.standard.Encoder.encode(&sec_b64_buf, &self.secret);
         var pin_b64_buf: [64]u8 = undefined;
         const pin_b64 = std.base64.url_safe_no_pad.Encoder.encode(&pin_b64_buf, &self.inviter_pq_pin);
@@ -188,6 +205,12 @@ pub const InviteToken = struct {
         if (self.peer_ttl_sec > 0) {
             try out.appendSlice(allocator, ",\"peer_ttl\":");
             try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.peer_ttl_sec}));
+        }
+        if (self.cloak_key) |ck| {
+            var ck_hex = wire.formatCloakKeyHex(ck);
+            defer std.crypto.secureZero(u8, &ck_hex);
+            try out.appendSlice(allocator, ",\"cloak\":");
+            try wire.jsonEscapeAppend(allocator, &out, &ck_hex);
         }
         try out.appendSlice(allocator, ",\"mac\":");
         try wire.jsonEscapeAppend(allocator, &out, self.mac_b64);
@@ -273,6 +296,7 @@ pub const InviteToken = struct {
         if (exp_v != .integer) return error.InvalidInvite;
 
         var secret: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &secret);
         const sec_len = try std.base64.standard.Decoder.calcSizeForSlice(sec_b64);
         if (sec_len != 32) return error.InvalidInvite;
         try std.base64.standard.Decoder.decode(&secret, sec_b64);
@@ -285,6 +309,15 @@ pub const InviteToken = struct {
         const peer_ttl: i64 = blk: {
             if (obj.get("peer_ttl")) |pv| if (pv == .integer and pv.integer > 0) break :blk pv.integer;
             break :blk 0;
+        };
+
+        const cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = blk: {
+            if (obj.get("cloak")) |cv| {
+                if (cv != .string) return error.InvalidInvite;
+                if (cv.string.len == 0) break :blk null;
+                break :blk wire.parseCloakKeyHex(cv.string) catch return error.InvalidInvite;
+            }
+            break :blk null;
         };
 
         var tok = InviteToken{
@@ -301,6 +334,7 @@ pub const InviteToken = struct {
             .role = config_mod.NodeRole.parse(role_s),
             .expires_at = exp_v.integer,
             .peer_ttl_sec = peer_ttl,
+            .cloak_key = cloak_key,
             .mac_b64 = try allocator.dupe(u8, mac_s),
             .sig_b64 = try allocator.dupe(u8, sig_s),
         };
@@ -334,6 +368,7 @@ pub const MintParams = struct {
     allow: []const []const u8 = &.{},
     ttl_sec: i64 = 15 * 60,
     peer_ttl_sec: i64 = 0,
+    cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null,
 };
 
 pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIdentity, params: MintParams) !InviteToken {
@@ -356,6 +391,7 @@ pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIden
     }
 
     var secret: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &secret);
     compat.randomBytes(&secret);
 
     var tok = InviteToken{
@@ -372,6 +408,7 @@ pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIden
         .role = params.role,
         .expires_at = compat.nowSec() + params.ttl_sec,
         .peer_ttl_sec = params.peer_ttl_sec,
+        .cloak_key = params.cloak_key,
         .mac_b64 = try allocator.dupe(u8, ""),
         .sig_b64 = try allocator.dupe(u8, ""),
     };
@@ -380,7 +417,10 @@ pub fn mintInvite(allocator: std.mem.Allocator, id: *const identity_mod.NodeIden
     for (params.allow) |s| try tok.allow.append(allocator, try allocator.dupe(u8, s));
 
     const msg = try tok.signingBytes(allocator);
-    defer allocator.free(msg);
+    defer {
+        std.crypto.secureZero(u8, msg);
+        allocator.free(msg);
+    }
 
     var mac: [32]u8 = undefined;
     identity_mod.HmacSha3.create(&mac, msg, &secret);
@@ -497,12 +537,18 @@ pub const InviteStore = struct {
     pub fn save(self: *InviteStore, path: []const u8) !void {
         self.pruneExpired();
         var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.allocator);
+        defer {
+            std.crypto.secureZero(u8, out.items);
+            out.deinit(self.allocator);
+        }
         try out.appendSlice(self.allocator, "{\"invites\":[");
         for (self.tokens.items, 0..) |t, i| {
             if (i > 0) try out.append(self.allocator, ',');
             const j = try t.toJson(self.allocator);
-            defer self.allocator.free(j);
+            defer {
+                std.crypto.secureZero(u8, j);
+                self.allocator.free(j);
+            }
             try out.appendSlice(self.allocator, j);
         }
         try out.appendSlice(self.allocator, "]}");
@@ -514,7 +560,10 @@ pub const InviteStore = struct {
         errdefer store.deinit();
         if (!compat.fileExists(path)) return store;
         const raw = try compat.readRegularFileNoFollow(allocator, path, 2 * 1024 * 1024);
-        defer allocator.free(raw);
+        defer {
+            std.crypto.secureZero(u8, raw);
+            allocator.free(raw);
+        }
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return store;
@@ -636,5 +685,34 @@ test "knot-invite/3 relay_addr is signed, round-trips, rejects tampering, and co
     // Tampering with relay_addr breaks the Ed25519 signature.
     allocator.free(decoded.relay_addr);
     decoded.relay_addr = try allocator.dupe(u8, "192.0.2.99:7443");
+    try std.testing.expect(!decoded.verify(allocator));
+}
+
+test "hardening: invite cloak_key is signed, round-trips in URI, and rejects tampering" {
+    const allocator = std.testing.allocator;
+    var inviter = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x37));
+    defer inviter.deinit();
+
+    const ck = wire.generateCloakKey();
+    var tok = try mintInvite(allocator, &inviter, .{
+        .inviter_addr = "127.0.0.1:7443",
+        .name = "cloaked-peer",
+        .cloak_key = ck,
+        .ttl_sec = 300,
+    });
+    defer tok.deinit(allocator);
+    try std.testing.expect(tok.verify(allocator));
+
+    const uri = try tok.toUri(allocator);
+    defer allocator.free(uri);
+
+    var decoded = try InviteToken.fromUri(allocator, uri);
+    defer decoded.deinit(allocator);
+    try std.testing.expect(decoded.verify(allocator));
+    try std.testing.expect(decoded.cloak_key != null);
+    try std.testing.expectEqualSlices(u8, &ck, &decoded.cloak_key.?);
+
+    // Mutating the cloak key breaks the MAC + signature.
+    decoded.cloak_key.?[0] ^= 0xff;
     try std.testing.expect(!decoded.verify(allocator));
 }

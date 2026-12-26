@@ -466,7 +466,7 @@ fn openResolvedStream(
                 const sid = try sess.transport.openStream();
                 errdefer sess.transport.closeStream(sid) catch {};
                 try sess.sendOnStreamNonblock(sid, &[_]u8{@backingInt(kind)});
-                const ep_str = if (sess.transport.peer_address) |pa|
+                const ep_str = if (sess.effectivePeerAddress()) |pa|
                     wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, sess.peer_name)
                 else
                     try allocator.dupe(u8, sess.peer_name);
@@ -593,7 +593,7 @@ fn openResolvedStream(
     const sid = try sess.transport.openStream();
     errdefer sess.transport.closeStream(sid) catch {};
     try sess.sendOnStreamNonblock(sid, &[_]u8{@backingInt(kind)});
-    const ep_str = if (sess.transport.peer_address) |pa|
+    const ep_str = if (sess.effectivePeerAddress()) |pa|
         wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, sess.peer_name)
     else
         try allocator.dupe(u8, sess.peer_name);
@@ -817,6 +817,13 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
 
+    // Ephemeral guest joins must not inherit the host's personal persistent cloak.key.
+    const has_cloak_env = if (compat.getenv("KNOT_CLOAK")) |ev| std.mem.trim(u8, ev, " \t\r\n").len > 0 else false;
+    if (ephemeral and parsed.getValue("join") != null and !has_cloak_env) {
+        if (rt.config.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
+        rt.config.cloak_key = null;
+    }
+
     if (parsed.hasFlag("relay")) {
         rt.config.node_role = .relay;
     }
@@ -863,11 +870,14 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     };
 
     const def_mesh = ms.defaultMesh();
+    const cloak_path = if (!ephemeral) try p.cloakKeyFile() else null;
+    defer if (cloak_path) |cp| allocator.free(cp);
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &def_mesh.roster, &def_mesh.invites, parsed.getValue("listen"));
     defer mgr.deinit();
     mgr.mesh_store = &ms;
     mgr.roster_path = def_mesh.roster_path;
     mgr.invites_path = def_mesh.invites_path;
+    mgr.cloak_key_path = cloak_path;
 
     var disp = dispatcher.StreamDispatcher.init(allocator);
     defer disp.deinit();
@@ -953,6 +963,13 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     ui.printFactColored(allocator, "pq pin", .pink, id.pq_pin_b64);
     ui.printFactColored(allocator, "overlay", .info, id.overlayIpv4Str());
     ui.printFactColored(allocator, "quic udp", .pink, mgr.listen_addr);
+    if (mgr.cloak_key) |ck| {
+        const fp = wire.cloakKeyFingerprint(ck);
+        ui.printFactBadge(allocator, "udp cloak", "enabled", .ok, &fp);
+    }
+    if (rt.config.effectiveStealth() or mgr.cloak_key != null) {
+        ui.printFactBadge(allocator, "stealth", "silent-drop", .ok, "0 bytes to unauth/rejected peers");
+    }
     if (vpn_engine) |*ve| ui.printFactColored(allocator, "vpn tun", .ok, ve.ifnameSlice());
     if (magic_dns) |*md| {
         var dbuf: [48]u8 = undefined;
@@ -1001,6 +1018,30 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
             return err;
         };
         defer jres.deinit(allocator);
+        if (tok.cloak_key) |ck| {
+            disp.ice_mgr.cloak_key = mgr.cloak_key;
+            disp.relay_service.cloak_key = mgr.cloak_key;
+            if (!ephemeral) {
+                if (mgr.cloak_key_path) |cp| {
+                    if (rt.config.cloak_key == null) {
+                        const ck_lock = try compat.FileLock.acquireStrict(allocator, cp);
+                        defer ck_lock.release();
+                        if (!compat.fileExists(cp)) {
+                            var line_buf: [wire.CLOAK_KEY_LEN * 2 + 1]u8 = undefined;
+                            defer std.crypto.secureZero(u8, &line_buf);
+                            var hex = wire.formatCloakKeyHex(ck);
+                            defer std.crypto.secureZero(u8, &hex);
+                            @memcpy(line_buf[0 .. wire.CLOAK_KEY_LEN * 2], &hex);
+                            line_buf[wire.CLOAK_KEY_LEN * 2] = '\n';
+                            compat.writeFileAtomic(allocator, cp, &line_buf, 0o600) catch |err| {
+                                ui.printErr(allocator, "joined mesh, but failed to persist cloak key to {s}: {s}", .{ cp, @errorName(err) });
+                                return err;
+                            };
+                        }
+                    }
+                }
+            }
+        }
         const via_label = if (jres.via_relay) tok.relay_addr else tok.inviter_addr;
         if (tok.peer_ttl_sec > 0) {
             var dbuf: [32]u8 = undefined;
@@ -1176,7 +1217,10 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 i += 1;
                 continue;
             };
-            defer allocator.free(req);
+            defer {
+                std.crypto.secureZero(u8, req);
+                allocator.free(req);
+            }
             ic.req_start_ms = if (ic.rx_buf.items.len > 0) now else 0;
 
             const cfd = ic.fd;
@@ -1217,7 +1261,10 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
             const resp = dispatchIpcRequest(allocator, &mgr, &disp, &rt, &event_log, sock_path, userspace, ephemeral, if (vpn_engine != null) &vpn_engine.? else null, &bridged_streams, cuid, req) catch |err|
                 try std.fmt.allocPrint(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}", .{@errorName(err)});
-            defer allocator.free(resp);
+            defer {
+                std.crypto.secureZero(u8, resp);
+                allocator.free(resp);
+            }
 
             const dispatch_elapsed = compat.monoMs() - dispatch_start;
             if (dispatch_elapsed > 50) {
@@ -1376,6 +1423,17 @@ pub fn dispatchIpcRequest(
         try wire.jsonEscapeAppend(allocator, &out, identity_mod.PQ_SUITE_NAME);
         try out.appendSlice(allocator, ",\"pq_pin\":");
         try wire.jsonEscapeAppend(allocator, &out, mgr.identity.pq_pin_b64);
+        try out.appendSlice(allocator, ",\"cloak\":");
+        try out.appendSlice(allocator, if (mgr.cloak_key != null) "true" else "false");
+        if (mgr.cloak_key) |ck| {
+            const fp = wire.cloakKeyFingerprint(ck);
+            try out.appendSlice(allocator, ",\"cloak_fp\":");
+            try wire.jsonEscapeAppend(allocator, &out, &fp);
+        }
+        try out.appendSlice(allocator, ",\"stealth\":");
+        try out.appendSlice(allocator, if (rt.config.effectiveStealth() or mgr.cloak_key != null) "true" else "false");
+        try out.appendSlice(allocator, ",\"public_stun\":");
+        try out.appendSlice(allocator, if (rt.config.public_stun) "true" else "false");
         try out.appendSlice(allocator, "}]}");
         return out.toOwnedSlice(allocator);
     }
@@ -1599,7 +1657,7 @@ pub fn dispatchIpcRequest(
             }
             break :blk pong_sess orelse return error.PingTimeout;
         } else mgr.findSessionByNameOrDid(query) orelse return error.PeerOffline;
-        const ep_str = if (live.transport.peer_address) |pa|
+        const ep_str = if (live.effectivePeerAddress()) |pa|
             wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, live.peer_name)
         else
             try allocator.dupe(u8, live.peer_name);
@@ -1883,7 +1941,7 @@ pub fn dispatchIpcRequest(
         defer if (auto_relay) |r| allocator.free(r);
         const resolved_relay: []const u8 = if (req_relay.len > 0) req_relay else blk: {
             if (mgr.findRelaySession()) |rs| {
-                if (rs.transport.peer_address) |pa| {
+                if (rs.effectivePeerAddress()) |pa| {
                     auto_relay = wire.formatStorage(allocator, pa) catch null;
                     if (auto_relay) |ar| break :blk ar;
                 }
@@ -1909,6 +1967,7 @@ pub fn dispatchIpcRequest(
             .allow = allow_list.items,
             .ttl_sec = ttl_sec,
             .peer_ttl_sec = peer_ttl_sec,
+            .cloak_key = mgr.cloak_key,
         });
         defer tok.deinit(allocator);
 
@@ -2108,6 +2167,30 @@ pub fn dispatchIpcRequest(
         if (!tok.verify(allocator)) return error.InvalidInviteSignature;
         var jres = try mgr.joinWithInviteHostCap(&tok, alias_opt orelse "", host_cap_list.items, 6000);
         defer jres.deinit(allocator);
+        if (tok.cloak_key) |ck| {
+            disp.ice_mgr.cloak_key = mgr.cloak_key;
+            disp.relay_service.cloak_key = mgr.cloak_key;
+            if (!ephemeral) {
+                if (mgr.cloak_key_path) |cp| {
+                    if (rt.config.cloak_key == null) {
+                        const ck_lock = try compat.FileLock.acquireStrict(allocator, cp);
+                        defer ck_lock.release();
+                        if (!compat.fileExists(cp)) {
+                            var line_buf: [wire.CLOAK_KEY_LEN * 2 + 1]u8 = undefined;
+                            defer std.crypto.secureZero(u8, &line_buf);
+                            var hex = wire.formatCloakKeyHex(ck);
+                            defer std.crypto.secureZero(u8, &hex);
+                            @memcpy(line_buf[0 .. wire.CLOAK_KEY_LEN * 2], &hex);
+                            line_buf[wire.CLOAK_KEY_LEN * 2] = '\n';
+                            compat.writeFileAtomic(allocator, cp, &line_buf, 0o600) catch |err| {
+                                ui.printErr(allocator, "joined mesh, but failed to persist cloak key to {s}: {s}", .{ cp, @errorName(err) });
+                                return err;
+                            };
+                        }
+                    }
+                }
+            }
+        }
         if (jres.via_relay) {
             dialConfiguredRelays(mgr, rt);
             if (mgr.findRelaySession() == null and tok.relay_addr.len > 0) {
@@ -2325,7 +2408,7 @@ fn appendPeerJsonEx(
     const expired = p.isExpired(compat.nowSec());
     var nbuf: [32]u8 = undefined;
     var pin_buf: [64]u8 = undefined;
-    const ep_owned: ?[]u8 = if (live) |s| (if (s.transport.peer_address) |pa| wire.formatStorage(allocator, pa) catch null else null) else null;
+    const ep_owned: ?[]u8 = if (live) |s| (if (s.effectivePeerAddress()) |pa| wire.formatStorage(allocator, pa) catch null else null) else null;
     defer if (ep_owned) |e| allocator.free(e);
     const ep_str = ep_owned orelse (if (p.endpoints.items.len > 0) p.endpoints.items[0] else "");
 
@@ -2424,6 +2507,15 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
                     if (getStr(obj, "pq_pin")) |v| ui.printFactColored(allocator, "pq pin", .pink, v);
                     if (getStr(obj, "overlay_ipv4")) |v| ui.printFactColored(allocator, "overlay", .info, v);
                     if (getStr(obj, "listen")) |v| ui.printFactColored(allocator, "quic udp", .pink, v);
+                    const is_cloaked = if (obj.get("cloak")) |c| (c == .bool and c.bool) else false;
+                    if (is_cloaked) {
+                        const fp = getStr(obj, "cloak_fp") orelse "";
+                        ui.printFactBadge(allocator, "udp cloak", "enabled", .ok, fp);
+                    }
+                    const is_stealth = if (obj.get("stealth")) |s| (s == .bool and s.bool) else false;
+                    if (is_stealth) {
+                        ui.printFactBadge(allocator, "stealth", "silent-drop", .ok, "");
+                    }
                     if (getStr(obj, "srflx")) |srflx| if (srflx.len > 0) {
                         const nat_t = getStr(obj, "nat_type") orelse "cone-nat";
                         ui.printFactBadge(allocator, "public (ice)", nat_t, if (std.mem.eql(u8, nat_t, "symmetric-nat")) .warn else .ok, srflx);
@@ -2480,6 +2572,15 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{ms.meshes.items.len}));
         try out.appendSlice(allocator, ",\"roster_peers\":");
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{total_peers}));
+        try out.appendSlice(allocator, ",\"cloak\":");
+        try out.appendSlice(allocator, if (rt.config.cloak_key != null) "true" else "false");
+        if (rt.config.cloak_key) |ck| {
+            const fp = wire.cloakKeyFingerprint(ck);
+            try out.appendSlice(allocator, ",\"cloak_fp\":");
+            try wire.jsonEscapeAppend(allocator, &out, &fp);
+        }
+        try out.appendSlice(allocator, ",\"stealth\":");
+        try out.appendSlice(allocator, if (rt.config.effectiveStealth()) "true" else "false");
         try out.appendSlice(allocator, "}\n");
         compat.writeStdout(out.items);
         return;
@@ -2495,6 +2596,13 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
     ui.printFactColored(allocator, "overlay v4", .info, id.overlayIpv4Str());
     ui.printFactColored(allocator, "overlay v6", .info, id.overlayIpv6Str());
     ui.printFactColored(allocator, "listen", .pink, rt.config.listen);
+    if (rt.config.cloak_key) |ck| {
+        const fp = wire.cloakKeyFingerprint(ck);
+        ui.printFactBadge(allocator, "udp cloak", "enabled", .ok, &fp);
+    }
+    if (rt.config.effectiveStealth()) {
+        ui.printFactBadge(allocator, "stealth", "silent-drop", .ok, "");
+    }
     ui.printFact(allocator, "state dir", p.state_dir);
     var mb: [32]u8 = undefined;
     ui.printFactColored(allocator, "meshes", .accent, std.fmt.bufPrint(&mb, "{d}", .{ms.meshes.items.len}) catch "1");
@@ -2644,6 +2752,110 @@ pub fn handleKey(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     ui.printErr(allocator, "unknown key subcommand: {s} (expected status, encrypt, decrypt, or passwd)", .{sub});
     std.process.exit(2);
+}
+
+pub fn handleCloak(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{"config"});
+    defer parsed.deinit();
+
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    const cloak_path = try p.cloakKeyFile();
+    defer allocator.free(cloak_path);
+
+    const do_init = parsed.hasFlag("init");
+    const do_show = parsed.hasFlag("show");
+    const do_raw = parsed.hasFlag("raw");
+    const do_json = parsed.hasFlag("json");
+
+    if (do_init) {
+        try p.ensureStateDirs();
+        const lock = try compat.FileLock.acquireStrict(allocator, cloak_path);
+        defer lock.release();
+        if (compat.fileExists(cloak_path) and !parsed.hasFlag("force")) {
+            ui.printErr(allocator, "cloak key already exists at {s}", .{cloak_path});
+            ui.printHintStderr(allocator, "pass --force to rotate and overwrite it (all peers must update their key)", .{});
+            std.process.exit(2);
+        }
+        var key = wire.generateCloakKey();
+        defer std.crypto.secureZero(u8, &key);
+        var hex = wire.formatCloakKeyHex(key);
+        defer std.crypto.secureZero(u8, &hex);
+        var line: [wire.CLOAK_KEY_LEN * 2 + 1]u8 = undefined;
+        defer std.crypto.secureZero(u8, &line);
+        @memcpy(line[0 .. wire.CLOAK_KEY_LEN * 2], &hex);
+        line[wire.CLOAK_KEY_LEN * 2] = '\n';
+        try compat.writeFileAtomic(allocator, cloak_path, &line, 0o600);
+        const fp = wire.cloakKeyFingerprint(key);
+
+        if (do_raw) {
+            compat.printStdout(allocator, "{s}\n", .{hex});
+            return;
+        }
+        if (do_json) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            try out.appendSlice(allocator, "{\"path\":");
+            try wire.jsonEscapeAppend(allocator, &out, cloak_path);
+            try out.appendSlice(allocator, ",\"fingerprint\":");
+            try wire.jsonEscapeAppend(allocator, &out, &fp);
+            try out.appendSlice(allocator, "}\n");
+            compat.writeStdout(out.items);
+            return;
+        }
+        ui.printOk(allocator, "wrote 0600 cloak key to {s} (fp: {s})", .{ cloak_path, fp });
+        ui.printHint(allocator, "restart daemon to activate; `knot m invite` will embed it automatically", .{});
+        ui.printHint(allocator, "export raw key for a relay with `knot n cloak --show --raw`", .{});
+        return;
+    }
+
+    if (do_show) {
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        const ck = rt.config.cloak_key orelse {
+            if (do_json) {
+                compat.writeStdout("{\"enabled\":false}\n");
+                return;
+            }
+            ui.printWarn(allocator, "UDP cloak is not configured", .{});
+            ui.printHint(allocator, "initialize a cloak key with `knot n cloak --init`", .{});
+            return;
+        };
+        const fp = wire.cloakKeyFingerprint(ck);
+        if (do_raw) {
+            var hex = wire.formatCloakKeyHex(ck);
+            defer std.crypto.secureZero(u8, &hex);
+            compat.printStdout(allocator, "{s}\n", .{hex});
+            return;
+        }
+        if (do_json) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            try out.appendSlice(allocator, "{\"enabled\":true,\"fingerprint\":");
+            try wire.jsonEscapeAppend(allocator, &out, &fp);
+            try out.appendSlice(allocator, ",\"default_path\":");
+            try wire.jsonEscapeAppend(allocator, &out, cloak_path);
+            try out.appendSlice(allocator, "}\n");
+            compat.writeStdout(out.items);
+            return;
+        }
+        ui.printHeadingBadge(allocator, "knot cloak", "enabled", .ok, "pre-parser XChaCha20-Poly1305 UDP wrap");
+        ui.printRule(allocator, 64);
+        ui.printFactColored(allocator, "fingerprint", .accent, &fp);
+        ui.printFact(allocator, "default path", cloak_path);
+        ui.printHint(allocator, "pass --raw to print the raw 64-hex key", .{});
+        return;
+    }
+
+    // Default: generate and print a fresh random 32-byte key (64 hex chars).
+    var key = wire.generateCloakKey();
+    defer std.crypto.secureZero(u8, &key);
+    var hex = wire.formatCloakKeyHex(key);
+    defer std.crypto.secureZero(u8, &hex);
+    compat.printStdout(allocator, "{s}\n", .{hex});
+    if (!do_raw and ui.Style.isStdoutTty()) {
+        ui.printHint(allocator, "save locally with `knot n cloak --init`, or put in a 0600 file and set `knot.cloak_file = \"...\"`", .{});
+    }
 }
 
 pub fn handleUpDown(allocator: std.mem.Allocator, args: []const []const u8, bring_up: bool) !void {

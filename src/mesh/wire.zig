@@ -48,6 +48,79 @@ pub const HANDSHAKE_FRAG_HDR_LEN: usize = 10;
 pub const HANDSHAKE_FRAG_MAX: usize = 1150;
 pub const HANDSHAKE_MAX_FRAGS: usize = 32;
 pub const CONN_ID_LEN: usize = 8;
+pub const CLOAK_KEY_LEN: usize = 32;
+pub const CLOAK_NONCE_LEN: usize = 24;
+pub const CLOAK_TAG_LEN: usize = 16;
+pub const CLOAK_OVERHEAD: usize = CLOAK_NONCE_LEN + CLOAK_TAG_LEN;
+const CLOAK_AAD = "knot-cloak/1";
+const CloakAead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+
+pub fn generateCloakKey() [CLOAK_KEY_LEN]u8 {
+    var key: [CLOAK_KEY_LEN]u8 = undefined;
+    while (true) {
+        compat.randomBytes(&key);
+        var nonzero: u8 = 0;
+        for (key) |b| nonzero |= b;
+        if (nonzero != 0) return key;
+    }
+}
+
+pub fn formatCloakKeyHex(key: [CLOAK_KEY_LEN]u8) [64]u8 {
+    return std.fmt.bytesToHex(key, .lower);
+}
+
+pub fn parseCloakKeyHex(raw: []const u8) ![CLOAK_KEY_LEN]u8 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len != 64) return error.InvalidCloakKey;
+    var out: [CLOAK_KEY_LEN]u8 = undefined;
+    var nonzero: u8 = 0;
+    for (0..CLOAK_KEY_LEN) |i| {
+        const hi = std.fmt.charToDigit(s[i * 2], 16) catch return error.InvalidCloakKey;
+        const lo = std.fmt.charToDigit(s[i * 2 + 1], 16) catch return error.InvalidCloakKey;
+        out[i] = (hi << 4) | lo;
+        nonzero |= out[i];
+    }
+    if (nonzero == 0) return error.InvalidCloakKey;
+    return out;
+}
+
+pub fn cloakKeyFingerprint(key: [CLOAK_KEY_LEN]u8) [16]u8 {
+    var h = std.crypto.hash.sha3.Sha3_256.init(.{});
+    h.update("knot-cloak-fp/1\n");
+    h.update(&key);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    const hex_chars = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    for (0..8) |i| {
+        out[i * 2] = hex_chars[digest[i] >> 4];
+        out[i * 2 + 1] = hex_chars[digest[i] & 0x0f];
+    }
+    return out;
+}
+
+pub fn cloakPacket(key: [CLOAK_KEY_LEN]u8, plaintext: []const u8, out_buf: []u8) ![]const u8 {
+    if (plaintext.len == 0 or plaintext.len + CLOAK_OVERHEAD > out_buf.len) return error.PacketTooLarge;
+    var nonce: [CLOAK_NONCE_LEN]u8 = undefined;
+    compat.randomBytes(&nonce);
+    @memcpy(out_buf[0..CLOAK_NONCE_LEN], &nonce);
+    const ct = out_buf[CLOAK_NONCE_LEN .. CLOAK_NONCE_LEN + plaintext.len];
+    var tag: [CLOAK_TAG_LEN]u8 = undefined;
+    CloakAead.encrypt(ct, &tag, plaintext, CLOAK_AAD, nonce, key);
+    @memcpy(out_buf[CLOAK_NONCE_LEN + plaintext.len .. CLOAK_OVERHEAD + plaintext.len], &tag);
+    return out_buf[0 .. CLOAK_OVERHEAD + plaintext.len];
+}
+
+pub fn uncloakPacket(key: [CLOAK_KEY_LEN]u8, wire_data: []const u8, out_buf: []u8) ?[]const u8 {
+    if (wire_data.len < CLOAK_OVERHEAD + 1) return null;
+    const pt_len = wire_data.len - CLOAK_OVERHEAD;
+    if (pt_len > out_buf.len) return null;
+    const nonce: [CLOAK_NONCE_LEN]u8 = wire_data[0..CLOAK_NONCE_LEN].*;
+    const ct = wire_data[CLOAK_NONCE_LEN .. CLOAK_NONCE_LEN + pt_len];
+    const tag: [CLOAK_TAG_LEN]u8 = wire_data[CLOAK_NONCE_LEN + pt_len ..][0..CLOAK_TAG_LEN].*;
+    CloakAead.decrypt(out_buf[0..pt_len], ct, tag, CLOAK_AAD, nonce, key) catch return null;
+    return out_buf[0..pt_len];
+}
 
 pub fn cidKey(cid: [CONN_ID_LEN]u8) u64 {
     return std.mem.readInt(u64, &cid, .big);
@@ -100,6 +173,44 @@ pub fn bindUdpSocket(host: []const u8, port: u16) !struct { fd: posix.socket_t, 
         .bound_port = std.mem.bigToNative(u16, sin.port),
         .addr = actual,
     };
+}
+
+pub const BoundUdpSocket = struct {
+    fd: posix.socket_t,
+    bound_port: u16,
+    addr: posix.sockaddr.storage,
+};
+
+/// Bind an exclusive UDP socket without SO_REUSEADDR.
+pub fn bindExclusiveUdp(host: []const u8, port: u16) !BoundUdpSocket {
+    const rc = linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SocketFailed;
+    const fd: posix.socket_t = @intCast(rc);
+    errdefer compat.closeFd(fd);
+    var buf_sz: c_int = 4 * 1024 * 1024;
+    _ = linux.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, std.mem.asBytes(&buf_sz).ptr, @sizeOf(c_int));
+    _ = linux.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&buf_sz).ptr, @sizeOf(c_int));
+
+    const addr_in = try parseIpv4Sockaddr(host, port);
+    const brc = linux.bind(fd, @ptrCast(&addr_in), @sizeOf(posix.sockaddr.in));
+    if (linux.errno(brc) != .SUCCESS) return error.BindFailed;
+
+    var actual: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
+    var actual_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&actual), &actual_len)) != .SUCCESS) {
+        return error.GetsocknameFailed;
+    }
+    const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&actual));
+    return .{
+        .fd = fd,
+        .bound_port = std.mem.bigToNative(u16, sin.port),
+        .addr = actual,
+    };
+}
+
+/// Bind an exclusive ephemeral UDP socket on 127.0.0.1:0 without SO_REUSEADDR.
+pub fn bindExclusiveLoopbackUdp() !BoundUdpSocket {
+    return bindExclusiveUdp("127.0.0.1", 0);
 }
 
 pub fn parseHostPort(spec: []const u8, default_port: u16) !struct { host: []const u8, port: u16 } {
@@ -231,6 +342,18 @@ pub fn recvfromStorage(fd: posix.socket_t, buf: []u8, nonblocking: bool) !struct
     }
 }
 
+pub fn sendtoStorageCloaked(
+    fd: posix.socket_t,
+    data: []const u8,
+    dest: posix.sockaddr.storage,
+    cloak_key: ?[CLOAK_KEY_LEN]u8,
+) !usize {
+    const key = cloak_key orelse return sendtoStorage(fd, data, dest);
+    var wrapped: [2128]u8 = undefined;
+    const wire_pkt = try cloakPacket(key, data, &wrapped);
+    return sendtoStorage(fd, wire_pkt, dest);
+}
+
 pub fn pollFdReadable(fd: posix.fd_t, timeout_ms: i32) bool {
     var fds = [_]posix.pollfd{.{
         .fd = fd,
@@ -239,6 +362,22 @@ pub fn pollFdReadable(fd: posix.fd_t, timeout_ms: i32) bool {
     }};
     const rc = linux.poll(&fds, 1, timeout_ms);
     return linux.errno(rc) == .SUCCESS and rc > 0 and (fds[0].revents & posix.POLL.IN) != 0;
+}
+
+pub fn pollTwoFdsReadable(fd_a: posix.fd_t, fd_b: posix.fd_t, timeout_ms: i32) struct { a: bool, b: bool } {
+    if (fd_b < 0) {
+        return .{ .a = pollFdReadable(fd_a, timeout_ms), .b = false };
+    }
+    var fds = [_]posix.pollfd{
+        .{ .fd = fd_a, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = fd_b, .events = posix.POLL.IN, .revents = 0 },
+    };
+    const rc = linux.poll(&fds, 2, timeout_ms);
+    if (linux.errno(rc) != .SUCCESS or rc <= 0) return .{ .a = false, .b = false };
+    return .{
+        .a = (fds[0].revents & posix.POLL.IN) != 0,
+        .b = (fds[1].revents & posix.POLL.IN) != 0,
+    };
 }
 
 pub fn writeFrameFd(fd: posix.fd_t, payload: []const u8) !void {
@@ -341,8 +480,18 @@ pub fn jsonEscapeAppend(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s
 }
 
 pub fn sendHandshakeChunked(fd: posix.socket_t, payload: []const u8, msg_id: u32, dest: posix.sockaddr.storage) !void {
+    return sendHandshakeChunkedCloaked(fd, payload, msg_id, dest, null);
+}
+
+pub fn sendHandshakeChunkedCloaked(
+    fd: posix.socket_t,
+    payload: []const u8,
+    msg_id: u32,
+    dest: posix.sockaddr.storage,
+    cloak_key: ?[CLOAK_KEY_LEN]u8,
+) !void {
     if (payload.len <= HANDSHAKE_FRAG_MAX) {
-        _ = try sendtoStorage(fd, payload, dest);
+        _ = try sendtoStorageCloaked(fd, payload, dest, cloak_key);
         return;
     }
     const total = (payload.len + HANDSHAKE_FRAG_MAX - 1) / HANDSHAKE_FRAG_MAX;
@@ -361,7 +510,7 @@ pub fn sendHandshakeChunked(fd: posix.socket_t, payload: []const u8, msg_id: u32
         const chunk = payload[start..end];
         pkt[8] = @intCast(idx);
         @memcpy(pkt[HANDSHAKE_FRAG_HDR_LEN .. HANDSHAKE_FRAG_HDR_LEN + chunk.len], chunk);
-        _ = try sendtoStorage(fd, pkt[0 .. HANDSHAKE_FRAG_HDR_LEN + chunk.len], dest);
+        _ = try sendtoStorageCloaked(fd, pkt[0 .. HANDSHAKE_FRAG_HDR_LEN + chunk.len], dest, cloak_key);
     }
 }
 
@@ -912,4 +1061,49 @@ test "hardening: isSafePeerName, 2-choice RateLimiter anti-lockout, and frag hea
     try std.testing.expect(!HandshakeReassembler.isValidFragmentHeaderForSrc(&hdr_ext_big, ext_src));
     try std.testing.expect(HandshakeReassembler.isValidFragmentHeaderForSrc(&hdr_ext_big, lo_src));
     try std.testing.expect(!HandshakeReassembler.isValidFragmentHeaderForSrc(&hdr_too_big, lo_src));
+}
+
+test "hardening: XChaCha20-Poly1305 UDP cloak round-trip, tamper rejection, and key validation" {
+    const key = generateCloakKey();
+    const hex = formatCloakKeyHex(key);
+    const parsed = try parseCloakKeyHex(&hex);
+    try std.testing.expectEqualSlices(u8, &key, &parsed);
+    try std.testing.expectEqualSlices(u8, &cloakKeyFingerprint(key), &cloakKeyFingerprint(parsed));
+
+    // Reject all-zero, wrong-length, and non-hex keys.
+    try std.testing.expectError(error.InvalidCloakKey, parseCloakKeyHex("0000000000000000000000000000000000000000000000000000000000000000"));
+    try std.testing.expectError(error.InvalidCloakKey, parseCloakKeyHex("abababababababababababababababab"));
+    try std.testing.expectError(error.InvalidCloakKey, parseCloakKeyHex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+
+    const payload = "knot-cloaked-udp-packet-test";
+    var wire_buf: [256]u8 = undefined;
+    var out_buf: [256]u8 = undefined;
+
+    const ct = try cloakPacket(key, payload, &wire_buf);
+    try std.testing.expectEqual(payload.len + CLOAK_OVERHEAD, ct.len);
+
+    // Valid decrypt.
+    const pt = uncloakPacket(key, ct, &out_buf).?;
+    try std.testing.expectEqualStrings(payload, pt);
+
+    // Wrong key drops cleanly.
+    var wrong_key = key;
+    wrong_key[0] ^= 0x01;
+    try std.testing.expect(uncloakPacket(wrong_key, ct, &out_buf) == null);
+
+    // Truncated / undersized packet drops cleanly.
+    try std.testing.expect(uncloakPacket(key, ct[0..CLOAK_OVERHEAD], &out_buf) == null);
+    try std.testing.expect(uncloakPacket(key, "short", &out_buf) == null);
+
+    // Flipping any byte in nonce, ciphertext, or tag fails authentication.
+    var tampered: [256]u8 = undefined;
+    @memcpy(tampered[0..ct.len], ct);
+    tampered[0] ^= 0x80;
+    try std.testing.expect(uncloakPacket(key, tampered[0..ct.len], &out_buf) == null);
+    tampered[0] ^= 0x80;
+    tampered[CLOAK_NONCE_LEN] ^= 0x01;
+    try std.testing.expect(uncloakPacket(key, tampered[0..ct.len], &out_buf) == null);
+    tampered[CLOAK_NONCE_LEN] ^= 0x01;
+    tampered[ct.len - 1] ^= 0x40;
+    try std.testing.expect(uncloakPacket(key, tampered[0..ct.len], &out_buf) == null);
 }

@@ -180,6 +180,7 @@ fn dispatchNode(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, s
     if (std.mem.eql(u8, sub, "run")) return daemon_cmd.handleDaemon(allocator, rest);
     if (std.mem.eql(u8, sub, "status")) return daemon_cmd.handleStatus(allocator, rest);
     if (std.mem.eql(u8, sub, "key")) return daemon_cmd.handleKey(allocator, rest);
+    if (std.mem.eql(u8, sub, "cloak")) return daemon_cmd.handleCloak(allocator, rest);
     if (std.mem.eql(u8, sub, "doctor")) return handleDoctor(allocator, rest);
     if (std.mem.eql(u8, sub, "logs")) return top_cmd.handleEvents(allocator, rest);
     if (std.mem.eql(u8, sub, "config")) return handleConfig(allocator, rest);

@@ -1,0 +1,36 @@
+#!/usr/sbin/nft -f
+# Kernel-level UDP pre-filter for a public knot blind relay with UDP cloak enabled.
+# WARNING: Requires UDP cloak enabled (`knot.cloak_file` / `cloak.key`); do not apply the
+# `udp length < 49` rule to an uncloaked relay or small 1-RTT PING/ACK packets will be dropped.
+# Adjust KNOT_RELAY_PORT to your chosen non-default UDP port (e.g. 51827).
+
+define KNOT_RELAY_PORT = 51827
+
+table inet knot_relay
+flush table inet knot_relay
+
+table inet knot_relay {
+    set flood_sources {
+        type ipv4_addr
+        size 65535
+        flags dynamic, timeout
+        timeout 60s
+    }
+
+    chain input {
+        type filter hook input priority -10; policy accept;
+
+        # Drop IPv6 UDP to the IPv4-only relay port.
+        meta nfproto ipv6 udp dport $KNOT_RELAY_PORT counter drop
+
+        # Drop undersized UDP datagrams to the relay port before userspace wakeup.
+        # 8B UDP header + 24B XChaCha20 nonce + >=1B payload + 16B Poly1305 tag = 49 bytes.
+        udp dport $KNOT_RELAY_PORT udp length < 49 counter drop
+
+        # Per-source-IP dynamic rate limit (refreshes timeout on active flooders).
+        udp dport $KNOT_RELAY_PORT update @flood_sources { ip saddr limit rate over 2000/second burst 4000 packets } counter drop
+
+        # Global aggregate ceiling so spoofed-IP exhaustion of @flood_sources never fails open.
+        udp dport $KNOT_RELAY_PORT limit rate over 50000/second burst 100000 packets counter drop
+    }
+}

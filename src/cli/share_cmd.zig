@@ -71,13 +71,20 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const ttl_sec = try invite_mod.parseTtlSec(ttl_label);
         const bind_spec = parsed.getValue("bind") orelse parsed.getValue("listen") orelse "0.0.0.0:0";
 
-        var srv = try share_mod.ShareServer.init(
+        var p_nc = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+        defer p_nc.deinit();
+        var rt_nc = try lua_runtime.LuaRuntime.init(allocator, &p_nc, parsed.getValue("config"));
+        defer rt_nc.deinit();
+
+        var srv = try share_mod.ShareServer.initWithCloak(
             allocator,
             bind_spec,
             parsed.getValue("addr"),
             .{ .nc = .{ .in_fd = posix.STDIN_FILENO, .out_fd = posix.STDOUT_FILENO } },
             ttl_sec,
             true,
+            rt_nc.config.cloak_key,
+            rt_nc.config.effectiveStealth(),
         );
         defer srv.deinit();
 
@@ -431,14 +438,24 @@ pub fn handleShareServe(allocator: std.mem.Allocator, args: []const []const u8) 
         }
     }
     defer allocator.free(target_display);
+    var target_owned = true;
+    errdefer if (target_owned) target.deinit(allocator);
 
-    var srv = try share_mod.ShareServer.init(
+    var p_sh = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p_sh.deinit();
+    var rt_sh = try lua_runtime.LuaRuntime.init(allocator, &p_sh, parsed.getValue("config"));
+    defer rt_sh.deinit();
+
+    target_owned = false;
+    var srv = try share_mod.ShareServer.initWithCloak(
         allocator,
         listen_spec,
         parsed.getValue("addr"),
         target,
         ttl_sec,
         once,
+        rt_sh.config.cloak_key,
+        rt_sh.config.effectiveStealth(),
     );
     defer srv.deinit();
 
@@ -580,7 +597,11 @@ fn runShareGuest(
             } else {
                 compat.writeStderr(res.stderr);
             }
-            if (res.exit_code != 0) std.process.exit(res.exit_code);
+            if (res.exit_code != 0) {
+                sc.session.transport.sendClose() catch {};
+                if (sc.cloak) |cl| cl.pump();
+                std.process.exit(res.exit_code);
+            }
             return;
         }
 
@@ -600,7 +621,11 @@ fn runShareGuest(
             defer allocator.free(res.stdout);
             break :blk res.exit_code;
         };
-        if (exit_code != 0) std.process.exit(exit_code);
+        if (exit_code != 0) {
+            sc.session.transport.sendClose() catch {};
+            if (sc.cloak) |cl| cl.pump();
+            std.process.exit(exit_code);
+        }
         return;
     }
 

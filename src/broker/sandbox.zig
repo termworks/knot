@@ -7,8 +7,17 @@ const config_mod = @import("../core/lua/config.zig");
 const privilege = @import("../fleet/privilege.zig");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn clearenv() c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+
+fn stripKnotSecretEnv() void {
+    _ = unsetenv("KNOT_CLOAK");
+    _ = unsetenv("KNOT_KEY_PASS");
+    _ = unsetenv("KNOT_KEY_NEW_PASS");
+    _ = unsetenv("KNOT_INVITE_URI");
+    _ = unsetenv("KNOT_SHARE_URI");
+}
 
 fn closeFdsFrom(start_fd: i32) void {
     compat.closeFdsFrom(start_fd);
@@ -520,6 +529,7 @@ pub fn spawnPiped(
         } else {
             privilege.dropRootInChildOrExit();
             compat.dropAllCaps();
+            stripKnotSecretEnv();
         }
         for (extra_env) |kv| {
             const kz = allocator.dupeSentinel(u8, kv.key, 0) catch continue;
@@ -608,6 +618,7 @@ pub fn spawnSocketPair(
         } else {
             privilege.dropRootInChildOrExit();
             compat.dropAllCaps();
+            stripKnotSecretEnv();
         }
         _ = setenv("KNOT_PIPE_FD", "3", 1);
         for (extra_env) |kv| {

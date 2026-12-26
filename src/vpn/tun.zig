@@ -72,7 +72,7 @@ pub const VpnEngine = struct {
             .ifname = ifr.name,
             .local_address = libvine.core.types.VineAddress.init(local_ipv4),
             .prefix_len = prefix_len,
-            .mtu = 1400,
+            .mtu = 1280,
         });
 
         const cur = linux.fcntl(tun.fd, posix.F.GETFL, @as(usize, 0));
@@ -153,7 +153,7 @@ pub const VpnEngine = struct {
         if (1 + valid.len > dgram_buf.len) return error.PacketTooLarge;
         dgram_buf[0] = @backingInt(wire.DatagramKind.vpn);
         @memcpy(dgram_buf[1 .. 1 + valid.len], valid);
-        try sess.transport.sendDatagram(dgram_buf[0 .. 1 + valid.len]);
+        try sess.sendDatagram(dgram_buf[0 .. 1 + valid.len]);
         return true;
     }
 
