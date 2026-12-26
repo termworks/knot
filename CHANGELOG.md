@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.3] - 2026-12-26
+
+### <!-- 0 -->⛰️  Features
+
+- Add UDP cloak and stealth mode
+
+## [0.7.2] - 2026-12-24
+
 ## [0.7.2] - 2026-12-24
 
 ### <!-- 1 -->🐛 Bug Fixes
