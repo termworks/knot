@@ -2,6 +2,16 @@ const std = @import("std");
 const posix = std.posix;
 const linux = std.os.linux;
 
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+pub fn stripKnotSecretEnv() void {
+    _ = unsetenv("KNOT_CLOAK");
+    _ = unsetenv("KNOT_KEY_PASS");
+    _ = unsetenv("KNOT_KEY_NEW_PASS");
+    _ = unsetenv("KNOT_INVITE_URI");
+    _ = unsetenv("KNOT_SHARE_URI");
+}
+
 pub fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
@@ -98,12 +108,22 @@ pub fn dropBoundingCaps() void {
 }
 
 pub fn dropAllCaps() void {
-    // Drop entire bounding set BEFORE clearing effective/permitted (PR_CAPBSET_DROP requires CAP_SETPCAP).
-    dropBoundingCaps();
-    dropAmbientCaps();
     const CapHeader = extern struct { version: u32, pid: i32 };
     const CapData = extern struct { effective: u32, permitted: u32, inheritable: u32 };
     var hdr = CapHeader{ .version = 0x20080522, .pid = 0 };
+    var cur: [2]CapData = .{
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+    };
+    const have_cur = linux.errno(linux.syscall2(.capget, @intFromPtr(&hdr), @intFromPtr(&cur))) == .SUCCESS;
+    const any_cap = !have_cur or
+        (cur[0].effective | cur[0].permitted | cur[0].inheritable |
+            cur[1].effective | cur[1].permitted | cur[1].inheritable) != 0;
+    if (!any_cap) return;
+
+    // Drop entire bounding set BEFORE clearing effective/permitted (PR_CAPBSET_DROP requires CAP_SETPCAP).
+    dropBoundingCaps();
+    dropAmbientCaps();
     var data = [2]CapData{
         .{ .effective = 0, .permitted = 0, .inheritable = 0 },
         .{ .effective = 0, .permitted = 0, .inheritable = 0 },
@@ -734,6 +754,7 @@ fn tryWriteCommandStdin(argv: []const [:0]const u8, data: []const u8) bool {
             _ = linux.dup2(dn, posix.STDERR_FILENO);
             closeFd(dn);
         }
+        stripKnotSecretEnv();
         var c_argv: [8]?[*:0]const u8 = @splat(null);
         for (argv, 0..) |a, i| if (i < 7) {
             c_argv[i] = a.ptr;
@@ -773,6 +794,7 @@ fn tryReadCommandStdout(allocator: std.mem.Allocator, argv: []const [:0]const u8
             _ = linux.dup2(dn, posix.STDERR_FILENO);
             closeFd(dn);
         }
+        stripKnotSecretEnv();
         var c_argv: [8]?[*:0]const u8 = @splat(null);
         for (argv, 0..) |a, i| if (i < 7) {
             c_argv[i] = a.ptr;

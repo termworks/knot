@@ -82,11 +82,13 @@ pub const ShareToken = struct {
     secret: [32]u8,
     expires_at: i64,
     once: bool = false,
+    cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null,
     mac_b64: []u8,
     sig_b64: []u8,
 
     pub fn deinit(self: *ShareToken, allocator: std.mem.Allocator) void {
         std.crypto.secureZero(u8, &self.secret);
+        if (self.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
         allocator.free(self.id);
         allocator.free(self.host_did);
         allocator.free(self.host_addr);
@@ -101,12 +103,22 @@ pub const ShareToken = struct {
 
     pub fn signingBytes(self: *const ShareToken, allocator: std.mem.Allocator) ![]u8 {
         var sec_b64_buf: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &sec_b64_buf);
         const sec_b64 = std.base64.standard.Encoder.encode(&sec_b64_buf, &self.secret);
         var pin_b64_buf: [64]u8 = undefined;
         const pin_b64 = std.base64.url_safe_no_pad.Encoder.encode(&pin_b64_buf, &self.host_pq_pin);
+        var cloak_suffix_buf: [7 + wire.CLOAK_KEY_LEN * 2]u8 = undefined;
+        defer std.crypto.secureZero(u8, &cloak_suffix_buf);
+        const cloak_suffix: []const u8 = if (self.cloak_key) |ck| blk: {
+            var hex = wire.formatCloakKeyHex(ck);
+            defer std.crypto.secureZero(u8, &hex);
+            @memcpy(cloak_suffix_buf[0..7], "\ncloak=");
+            @memcpy(cloak_suffix_buf[7..], &hex);
+            break :blk &cloak_suffix_buf;
+        } else "";
         return std.fmt.allocPrint(
             allocator,
-            "knot-share/2\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}\n{s}\n{d}\n{d}",
+            "knot-share/2\n{s}\n{s}\n{s}\n{s}\n{s}\n{d}\n{s}\n{d}\n{d}{s}",
             .{
                 self.id,
                 self.host_did,
@@ -117,6 +129,7 @@ pub const ShareToken = struct {
                 sec_b64,
                 self.expires_at,
                 @intFromBool(self.once),
+                cloak_suffix,
             },
         );
     }
@@ -125,7 +138,10 @@ pub const ShareToken = struct {
         if (self.version != 2) return false;
         if (compat.nowSec() > self.expires_at) return false;
         const msg = self.signingBytes(allocator) catch return false;
-        defer allocator.free(msg);
+        defer {
+            std.crypto.secureZero(u8, msg);
+            allocator.free(msg);
+        }
 
         var got_mac: [32]u8 = undefined;
         const mac_len = std.base64.standard.Decoder.calcSizeForSlice(self.mac_b64) catch return false;
@@ -146,6 +162,7 @@ pub const ShareToken = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         var sec_b64_buf: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &sec_b64_buf);
         const sec_b64 = std.base64.standard.Encoder.encode(&sec_b64_buf, &self.secret);
         var pin_b64_buf: [64]u8 = undefined;
         const pin_b64 = std.base64.url_safe_no_pad.Encoder.encode(&pin_b64_buf, &self.host_pq_pin);
@@ -171,6 +188,12 @@ pub const ShareToken = struct {
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{self.expires_at}));
         if (self.once) {
             try out.appendSlice(allocator, ",\"once\":true");
+        }
+        if (self.cloak_key) |ck| {
+            var ck_hex = wire.formatCloakKeyHex(ck);
+            defer std.crypto.secureZero(u8, &ck_hex);
+            try out.appendSlice(allocator, ",\"cloak\":");
+            try wire.jsonEscapeAppend(allocator, &out, &ck_hex);
         }
         try out.appendSlice(allocator, ",\"mac\":");
         try wire.jsonEscapeAppend(allocator, &out, self.mac_b64);
@@ -255,6 +278,7 @@ pub const ShareToken = struct {
         };
 
         var secret: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &secret);
         const sec_len = std.base64.standard.Decoder.calcSizeForSlice(sec_b64) catch return error.InvalidShareToken;
         if (sec_len != 32) return error.InvalidShareToken;
         std.base64.standard.Decoder.decode(&secret, sec_b64) catch return error.InvalidShareToken;
@@ -263,6 +287,15 @@ pub const ShareToken = struct {
         const pin_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(pin_b64) catch return error.InvalidShareToken;
         if (pin_len != identity_mod.PQ_PIN_LEN) return error.InvalidShareToken;
         std.base64.url_safe_no_pad.Decoder.decode(&pq_pin, pin_b64) catch return error.InvalidShareToken;
+
+        const cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = blk: {
+            if (obj.get("cloak")) |cv| {
+                if (cv != .string) return error.InvalidShareToken;
+                if (cv.string.len == 0) break :blk null;
+                break :blk wire.parseCloakKeyHex(cv.string) catch return error.InvalidShareToken;
+            }
+            break :blk null;
+        };
 
         return .{
             .version = 2,
@@ -275,6 +308,7 @@ pub const ShareToken = struct {
             .secret = secret,
             .expires_at = exp_v.integer,
             .once = once,
+            .cloak_key = cloak_key,
             .mac_b64 = try allocator.dupe(u8, mac_s),
             .sig_b64 = try allocator.dupe(u8, sig_s),
         };
@@ -290,6 +324,19 @@ pub fn mintShareToken(
     ttl_sec: i64,
     once: bool,
 ) !ShareToken {
+    return mintShareTokenWithCloak(allocator, id, host_addr, kind, port_hint, ttl_sec, once, null);
+}
+
+pub fn mintShareTokenWithCloak(
+    allocator: std.mem.Allocator,
+    id: *const identity_mod.NodeIdentity,
+    host_addr: []const u8,
+    kind: ShareKind,
+    port_hint: u16,
+    ttl_sec: i64,
+    once: bool,
+    cloak_key: ?[wire.CLOAK_KEY_LEN]u8,
+) !ShareToken {
     var rand_id: [8]u8 = undefined;
     compat.randomBytes(&rand_id);
     const hex_chars = "0123456789abcdef";
@@ -300,6 +347,7 @@ pub fn mintShareToken(
     }
 
     var secret: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &secret);
     compat.randomBytes(&secret);
 
     var tok = ShareToken{
@@ -313,13 +361,17 @@ pub fn mintShareToken(
         .secret = secret,
         .expires_at = compat.nowSec() + ttl_sec,
         .once = once,
+        .cloak_key = cloak_key,
         .mac_b64 = try allocator.dupe(u8, ""),
         .sig_b64 = try allocator.dupe(u8, ""),
     };
     errdefer tok.deinit(allocator);
 
     const msg = try tok.signingBytes(allocator);
-    defer allocator.free(msg);
+    defer {
+        std.crypto.secureZero(u8, msg);
+        allocator.free(msg);
+    }
 
     var mac: [32]u8 = undefined;
     identity_mod.HmacSha3.create(&mac, msg, &secret);
@@ -791,6 +843,7 @@ const ShareShellStream = struct {
         try stream.write(&hdr);
         if (payload.len > 0) try stream.write(payload);
         try self.session.transport.flush();
+        if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
     }
 
     fn pumpExec(self: *ShareShellStream) void {
@@ -935,6 +988,12 @@ pub const ShareServer = struct {
     token: ShareToken,
     udp_fd: posix.socket_t,
     bound_port: u16,
+    cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null,
+    stealth: bool = false,
+    cloak_sink_fd: posix.socket_t = -1,
+    cloak_sink_addr: ?posix.sockaddr.storage = null,
+    cloak_tx_fd: posix.socket_t = -1,
+    cloak_tx_port: u16 = 0,
     consumed: bool = false,
     nc_done: bool = false,
     sessions_accepted: usize = 0,
@@ -962,6 +1021,19 @@ pub const ShareServer = struct {
         ttl_sec: i64,
         once: bool,
     ) !ShareServer {
+        return initWithCloak(allocator, listen_spec, advertise_override, target, ttl_sec, once, null, false);
+    }
+
+    pub fn initWithCloak(
+        allocator: std.mem.Allocator,
+        listen_spec: []const u8,
+        advertise_override: ?[]const u8,
+        target: ShareTarget,
+        ttl_sec: i64,
+        once: bool,
+        cloak_key: ?[wire.CLOAK_KEY_LEN]u8,
+        stealth: bool,
+    ) !ShareServer {
         var owned_target = target;
         errdefer owned_target.deinit(allocator);
 
@@ -974,6 +1046,23 @@ pub const ShareServer = struct {
         const hp = try wire.parseHostPort(listen_spec, 0);
         const bound = try wire.bindUdpSocket(hp.host, hp.port);
         errdefer compat.closeFd(bound.fd);
+
+        var cloak_sink_fd: posix.socket_t = -1;
+        var cloak_sink_addr: ?posix.sockaddr.storage = null;
+        var cloak_tx_fd: posix.socket_t = -1;
+        var cloak_tx_port: u16 = 0;
+        if (cloak_key != null) {
+            const sink = try wire.bindExclusiveLoopbackUdp();
+            cloak_sink_fd = sink.fd;
+            cloak_sink_addr = sink.addr;
+            const tx = try wire.bindExclusiveLoopbackUdp();
+            cloak_tx_fd = tx.fd;
+            cloak_tx_port = tx.bound_port;
+        }
+        errdefer {
+            if (cloak_sink_fd >= 0) compat.closeFd(cloak_sink_fd);
+            if (cloak_tx_fd >= 0) compat.closeFd(cloak_tx_fd);
+        }
 
         var adv_owned: ?[]u8 = null;
         defer if (adv_owned) |a| allocator.free(a);
@@ -988,7 +1077,7 @@ pub const ShareServer = struct {
             break :blk adv_owned.?;
         };
 
-        var tok = try mintShareToken(
+        var tok = try mintShareTokenWithCloak(
             allocator,
             &id,
             adv_addr,
@@ -996,6 +1085,7 @@ pub const ShareServer = struct {
             owned_target.portHint(),
             ttl_sec,
             once,
+            cloak_key,
         );
         errdefer tok.deinit(allocator);
 
@@ -1006,9 +1096,54 @@ pub const ShareServer = struct {
             .token = tok,
             .udp_fd = bound.fd,
             .bound_port = bound.bound_port,
+            .cloak_key = cloak_key,
+            .stealth = stealth or (cloak_key != null),
+            .cloak_sink_fd = cloak_sink_fd,
+            .cloak_sink_addr = cloak_sink_addr,
+            .cloak_tx_fd = cloak_tx_fd,
+            .cloak_tx_port = cloak_tx_port,
             .sessions = std.AutoHashMap(u64, *qs.PeerSession).init(allocator),
             .reassembler = wire.HandshakeReassembler.init(allocator),
         };
+    }
+
+    fn pumpCloakTxCallback(ctx: ?*anyopaque) void {
+        const self: *ShareServer = @ptrCast(@alignCast(ctx orelse return));
+        self.pumpCloakTx();
+    }
+
+    fn pumpCloakTx(self: *ShareServer) void {
+        const ck = self.cloak_key orelse return;
+        if (self.cloak_sink_fd < 0 or self.cloak_tx_port == 0) return;
+        var buf: [2048]u8 = undefined;
+        var rounds: usize = 0;
+        while (rounds < 4096) : (rounds += 1) {
+            const pkt = wire.recvfromStorage(self.cloak_sink_fd, &buf, true) catch break;
+            if (pkt.len < 1 + wire.CONN_ID_LEN + 1 + 16) continue;
+            if (pkt.src.family != posix.AF.INET) continue;
+            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pkt.src));
+            if (std.mem.bigToNative(u32, sin.addr) != 0x7f000001) continue;
+            if (std.mem.bigToNative(u16, sin.port) != self.cloak_tx_port) continue;
+
+            const dcid = buf[1 .. 1 + wire.CONN_ID_LEN];
+            var it = self.sessions.valueIterator();
+            while (it.next()) |sp| {
+                const s = sp.*;
+                const dst = s.wire_peer_addr orelse continue;
+                if (std.mem.eql(u8, &s.remote_cid, dcid)) {
+                    _ = wire.sendtoStorageCloaked(self.udp_fd, buf[0..pkt.len], dst, ck) catch {};
+                    break;
+                }
+            }
+        }
+    }
+
+    fn hasRemoteCid(self: *const ShareServer, cid: [wire.CONN_ID_LEN]u8) bool {
+        var it = self.sessions.valueIterator();
+        while (it.next()) |sp| {
+            if (std.mem.eql(u8, &sp.*.remote_cid, &cid)) return true;
+        }
+        return false;
     }
 
     pub fn deinit(self: *ShareServer) void {
@@ -1018,13 +1153,16 @@ pub const ShareServer = struct {
         for (self.shells.items) |sh| sh.deinit();
         self.shells.deinit(self.allocator);
 
+        var sit_close = self.sessions.valueIterator();
+        while (sit_close.next()) |s| s.*.transport.sendClose() catch {};
+        self.pumpCloakTx();
         var sit = self.sessions.valueIterator();
-        while (sit.next()) |s| {
-            s.*.transport.sendClose() catch {};
-            s.*.deinit();
-        }
+        while (sit.next()) |s| s.*.deinit();
         self.sessions.deinit();
         self.reassembler.deinit();
+        if (self.cloak_sink_fd >= 0) compat.closeFd(self.cloak_sink_fd);
+        if (self.cloak_tx_fd >= 0) compat.closeFd(self.cloak_tx_fd);
+        if (self.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
         compat.closeFd(self.udp_fd);
         self.token.deinit(self.allocator);
         self.target.deinit(self.allocator);
@@ -1042,13 +1180,22 @@ pub const ShareServer = struct {
             return false;
         }
 
-        if (wire.pollFdReadable(self.udp_fd, poll_ms)) {
-            var buf: [2048]u8 = undefined;
+        self.pumpCloakTx();
+        const ready = wire.pollTwoFdsReadable(self.udp_fd, self.cloak_sink_fd, poll_ms);
+        if (ready.b) self.pumpCloakTx();
+        if (ready.a) {
+            var buf: [2128]u8 = undefined;
+            var uncloak_buf: [2128]u8 = undefined;
             var count: usize = 0;
             while (count < 128) : (count += 1) {
                 const pkt = wire.recvfromStorage(self.udp_fd, &buf, true) catch break;
                 if (pkt.len == 0) continue;
-                self.handleUdpPacket(buf[0..pkt.len], pkt.src);
+                const payload = if (self.cloak_key) |ck|
+                    (wire.uncloakPacket(ck, buf[0..pkt.len], &uncloak_buf) orelse continue)
+                else
+                    buf[0..pkt.len];
+                if (payload.len == 0) continue;
+                self.handleUdpPacket(payload, pkt.src);
             }
         }
 
@@ -1132,6 +1279,7 @@ pub const ShareServer = struct {
         // Flush any newly written stream bytes immediately.
         var fit = self.sessions.valueIterator();
         while (fit.next()) |s| s.*.transport.flush() catch {};
+        self.pumpCloakTx();
 
         for (closed_keys.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
@@ -1148,12 +1296,14 @@ pub const ShareServer = struct {
     }
 
     fn closeAllSessions(self: *ShareServer) void {
-        var it = self.sessions.valueIterator();
-        while (it.next()) |s| {
+        var it_close = self.sessions.valueIterator();
+        while (it_close.next()) |s| {
             self.dropStreamsForSession(s.*);
             s.*.transport.sendClose() catch {};
-            s.*.deinit();
         }
+        self.pumpCloakTx();
+        var it = self.sessions.valueIterator();
+        while (it.next()) |s| s.*.deinit();
         self.sessions.clearRetainingCapacity();
         if (self.on_disconnect) |cb| cb(self.on_event_ctx, 0);
     }
@@ -1231,6 +1381,9 @@ pub const ShareServer = struct {
         var ch = qs.ClientHello.decodeAndVerify(self.allocator, data) catch return;
         defer ch.deinit(self.allocator);
 
+        const use_cloak = self.cloak_key != null and self.cloak_sink_addr != null and self.cloak_tx_fd >= 0;
+        if (use_cloak and self.hasRemoteCid(ch.client_cid)) return;
+
         if (!self.replay_cache.checkAndInsert(data, now_ms)) return;
 
         var status: qs.HandshakeStatus = .ok;
@@ -1240,6 +1393,7 @@ pub const ShareServer = struct {
             status = .rejected_invite;
         }
         if (status != .ok) {
+            if (self.stealth or self.cloak_key != null) return;
             if (!self.reject_rl.allow(src, now_ms) or !self.global_reject_rl.allow(now_ms)) return;
             const srv_cid = qs.randomCid();
             var srv_nonce: [16]u8 = undefined;
@@ -1259,7 +1413,7 @@ pub const ShareServer = struct {
                 ch.raw_bytes,
             ) catch return;
             defer self.allocator.free(sh_raw);
-            wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch {};
+            wire.sendHandshakeChunkedCloaked(self.udp_fd, sh_raw, srv_msg_id, src, self.cloak_key) catch {};
             return;
         }
 
@@ -1285,7 +1439,7 @@ pub const ShareServer = struct {
         ) catch return;
         defer self.allocator.free(sh_raw);
 
-        wire.sendHandshakeChunked(self.udp_fd, sh_raw, srv_msg_id, src) catch return;
+        wire.sendHandshakeChunkedCloaked(self.udp_fd, sh_raw, srv_msg_id, src, self.cloak_key) catch return;
 
         if (self.token.once) self.consumed = true;
         self.sessions_accepted += 1;
@@ -1294,15 +1448,20 @@ pub const ShareServer = struct {
         defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
         const sess = qs.PeerSession.init(
             self.allocator,
-            self.udp_fd,
+            if (use_cloak) self.cloak_tx_fd else self.udp_fd,
             srv_cid,
             ch.client_cid,
             secrets,
             true,
-            src,
+            if (use_cloak) self.cloak_sink_addr.? else src,
             ch.client_did,
             ch.client_name,
         ) catch return;
+        if (use_cloak) {
+            sess.wire_peer_addr = src;
+            sess.cloak_ctx = self;
+            sess.on_cloak_flush = pumpCloakTxCallback;
+        }
 
         self.sessions.put(qs.cidToU64(srv_cid), sess) catch {
             sess.deinit();
@@ -1452,11 +1611,52 @@ pub const ShareServer = struct {
     }
 };
 
+const ShareClientCloak = struct {
+    udp_fd: posix.socket_t,
+    cloak_sink_fd: posix.socket_t,
+    cloak_sink_addr: posix.sockaddr.storage,
+    cloak_tx_fd: posix.socket_t,
+    cloak_tx_port: u16,
+    cloak_key: [wire.CLOAK_KEY_LEN]u8,
+    session: ?*qs.PeerSession = null,
+
+    pub fn pump(self: *ShareClientCloak) void {
+        const sess = self.session orelse return;
+        var buf: [2048]u8 = undefined;
+        var rounds: usize = 0;
+        while (rounds < 4096) : (rounds += 1) {
+            const pkt = wire.recvfromStorage(self.cloak_sink_fd, &buf, true) catch break;
+            if (pkt.len < 1 + wire.CONN_ID_LEN + 1 + 16) continue;
+            if (pkt.src.family != posix.AF.INET) continue;
+            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pkt.src));
+            if (std.mem.bigToNative(u32, sin.addr) != 0x7f000001) continue;
+            if (std.mem.bigToNative(u16, sin.port) != self.cloak_tx_port) continue;
+            const dst = sess.wire_peer_addr orelse continue;
+            if (std.mem.eql(u8, &sess.remote_cid, buf[1 .. 1 + wire.CONN_ID_LEN])) {
+                _ = wire.sendtoStorageCloaked(self.udp_fd, buf[0..pkt.len], dst, self.cloak_key) catch {};
+            }
+        }
+    }
+
+    fn flushCb(ctx: ?*anyopaque) void {
+        const self: *ShareClientCloak = @ptrCast(@alignCast(ctx orelse return));
+        self.pump();
+    }
+
+    fn deinit(self: *ShareClientCloak, allocator: std.mem.Allocator) void {
+        compat.closeFd(self.cloak_sink_fd);
+        compat.closeFd(self.cloak_tx_fd);
+        std.crypto.secureZero(u8, &self.cloak_key);
+        allocator.destroy(self);
+    }
+};
+
 // Standalone zero-roster PQ QUIC client connecting to a single-target ShareServer.
 pub const ShareClient = struct {
     allocator: std.mem.Allocator,
     identity: identity_mod.NodeIdentity,
     udp_fd: posix.socket_t,
+    cloak: ?*ShareClientCloak = null,
     session: *qs.PeerSession,
     reassembler: wire.HandshakeReassembler,
     last_ping_ms: i64,
@@ -1517,12 +1717,13 @@ pub const ShareClient = struct {
 
         const deadline = compat.monoMs() + @as(i64, timeout_ms);
         var last_send: i64 = 0;
-        var buf: [2048]u8 = undefined;
+        var buf: [2128]u8 = undefined;
+        var uncloak_buf: [2128]u8 = undefined;
 
         while (compat.monoMs() < deadline) {
             const now = compat.monoMs();
             if (now - last_send >= 150) {
-                try wire.sendHandshakeChunked(bound.fd, ch_raw, msg_id, target_storage);
+                try wire.sendHandshakeChunkedCloaked(bound.fd, ch_raw, msg_id, target_storage, tok.cloak_key);
                 last_send = now;
             }
             if (!wire.pollFdReadable(bound.fd, 20)) continue;
@@ -1533,12 +1734,18 @@ pub const ShareClient = struct {
                 if (pkt.len == 0) break;
                 if (!wire.SrcKey.fromStorage(pkt.src).eql(wire.SrcKey.fromStorage(target_storage))) continue;
 
+                const raw_pkt = if (tok.cloak_key) |ck|
+                    (wire.uncloakPacket(ck, buf[0..pkt.len], &uncloak_buf) orelse continue)
+                else
+                    buf[0..pkt.len];
+                if (raw_pkt.len == 0) continue;
+
                 var owned_full: ?[]u8 = null;
                 defer if (owned_full) |f| allocator.free(f);
-                const sh_bytes: []const u8 = if (buf[0] == wire.PACKET_HANDSHAKE_FRAG) blk: {
-                    owned_full = (reasm.feed(buf[0..pkt.len], pkt.src) catch null) orelse continue;
+                const sh_bytes: []const u8 = if (raw_pkt[0] == wire.PACKET_HANDSHAKE_FRAG) blk: {
+                    owned_full = (reasm.feed(raw_pkt, pkt.src) catch null) orelse continue;
                     break :blk owned_full.?;
-                } else if (buf[0] == wire.PACKET_SERVER_HELLO) buf[0..pkt.len] else continue;
+                } else if (raw_pkt[0] == wire.PACKET_SERVER_HELLO) raw_pkt else continue;
 
                 var sh = qs.ServerHello.decodeAndVerify(allocator, sh_bytes, ch_raw) catch continue;
                 defer sh.deinit(allocator);
@@ -1561,21 +1768,48 @@ pub const ShareClient = struct {
                 defer std.crypto.secureZero(u8, &shared);
                 var secrets = qs.deriveSecrets(shared, ch_raw, sh.raw_bytes);
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
+
+                var cloak_opt: ?*ShareClientCloak = null;
+                errdefer if (cloak_opt) |cl| cl.deinit(allocator);
+                if (tok.cloak_key) |ck| {
+                    const sink = try wire.bindExclusiveLoopbackUdp();
+                    errdefer compat.closeFd(sink.fd);
+                    const tx = try wire.bindExclusiveLoopbackUdp();
+                    errdefer compat.closeFd(tx.fd);
+                    const cl = try allocator.create(ShareClientCloak);
+                    cl.* = .{
+                        .udp_fd = bound.fd,
+                        .cloak_sink_fd = sink.fd,
+                        .cloak_sink_addr = sink.addr,
+                        .cloak_tx_fd = tx.fd,
+                        .cloak_tx_port = tx.bound_port,
+                        .cloak_key = ck,
+                    };
+                    cloak_opt = cl;
+                }
+
                 const sess = try qs.PeerSession.init(
                     allocator,
-                    bound.fd,
+                    if (cloak_opt) |cl| cl.cloak_tx_fd else bound.fd,
                     cid,
                     sh.server_cid,
                     secrets,
                     false,
-                    pkt.src,
+                    if (cloak_opt) |cl| cl.cloak_sink_addr else pkt.src,
                     sh.server_did,
                     sh.server_name,
                 );
+                if (cloak_opt) |cl| {
+                    cl.session = sess;
+                    sess.wire_peer_addr = pkt.src;
+                    sess.cloak_ctx = cl;
+                    sess.on_cloak_flush = ShareClientCloak.flushCb;
+                }
                 return .{
                     .allocator = allocator,
                     .identity = id,
                     .udp_fd = bound.fd,
+                    .cloak = cloak_opt,
                     .session = sess,
                     .reassembler = reasm,
                     .last_ping_ms = compat.monoMs(),
@@ -1587,21 +1821,32 @@ pub const ShareClient = struct {
 
     pub fn deinit(self: *ShareClient) void {
         self.session.transport.sendClose() catch {};
+        if (self.cloak) |cl| cl.pump();
         self.session.deinit();
+        if (self.cloak) |cl| cl.deinit(self.allocator);
         self.reassembler.deinit();
         compat.closeFd(self.udp_fd);
         self.identity.deinit();
     }
 
     pub fn tick(self: *ShareClient, poll_ms: i32) !bool {
-        if (wire.pollFdReadable(self.udp_fd, poll_ms)) {
-            var buf: [2048]u8 = undefined;
+        if (self.cloak) |cl| cl.pump();
+        const sink_fd: posix.socket_t = if (self.cloak) |cl| cl.cloak_sink_fd else -1;
+        const ready = wire.pollTwoFdsReadable(self.udp_fd, sink_fd, poll_ms);
+        if (ready.b) if (self.cloak) |cl| cl.pump();
+        if (ready.a) {
+            var buf: [2128]u8 = undefined;
+            var uncloak_buf: [2128]u8 = undefined;
             var count: usize = 0;
             while (count < 128) : (count += 1) {
                 const pkt = wire.recvfromStorage(self.udp_fd, &buf, true) catch break;
                 if (pkt.len == 0) break;
-                if ((buf[0] & 0xC0) == 0x40 and pkt.len >= 1 + wire.CONN_ID_LEN + 1 + 16) {
-                    if (self.session.feedPacketSafe(buf[0..pkt.len], pkt.src)) |_| {
+                const payload = if (self.cloak) |cl|
+                    (wire.uncloakPacket(cl.cloak_key, buf[0..pkt.len], &uncloak_buf) orelse continue)
+                else
+                    buf[0..pkt.len];
+                if (payload.len >= 1 + wire.CONN_ID_LEN + 1 + 16 and (payload[0] & 0xC0) == 0x40) {
+                    if (self.session.feedPacketSafe(payload, pkt.src)) |_| {
                         self.session.last_rx_ms = compat.monoMs();
                     } else |_| {}
                 }
@@ -1622,6 +1867,7 @@ pub const ShareClient = struct {
         }
         self.session.drainCtrlFrames(&ctrl_frames) catch {};
         self.session.transport.flush() catch {};
+        if (self.cloak) |cl| cl.pump();
         return !self.session.transport.isRemoteClosed();
     }
 
@@ -1629,6 +1875,7 @@ pub const ShareClient = struct {
         const sid = try self.session.transport.openStream();
         try self.session.transport.sendOnStream(sid, &[_]u8{OP_DATA});
         try self.session.transport.flush();
+        if (self.cloak) |cl| cl.pump();
         return sid;
     }
 
@@ -1687,6 +1934,7 @@ pub const ShareClient = struct {
                 }
             }
             self.session.transport.flush() catch {};
+            if (self.cloak) |cl| cl.pump();
             if (quic_eof and (local_eof or in_is_tty)) {
                 if (self.session.transport.unacked_frames.items.len == 0) break;
                 const now = compat.monoMs();
@@ -1707,6 +1955,7 @@ pub const ShareClient = struct {
         try attached.sendFrame(&self.session.transport, sid, .req_exec, req);
         try attached.sendFrame(&self.session.transport, sid, .eof, "");
         try self.session.transport.flush();
+        if (self.cloak) |cl| cl.pump();
 
         var rx_buf: std.ArrayList(u8) = .empty;
         defer rx_buf.deinit(self.allocator);
@@ -2119,4 +2368,107 @@ test "ShareServer forwards TCP, rejects tampered secret and non-share handshakes
         }
     }
     try std.testing.expect(closed);
+}
+
+test "hardening: cloaked ShareToken signing, tamper rejection, live cloaked ShareServer/ShareClient, and silent-drop on uncloaked probes" {
+    const allocator = std.testing.allocator;
+    const ck = wire.generateCloakKey();
+
+    const tcp_backend = try forward.bindTcpListener("127.0.0.1", 0);
+    defer compat.closeFd(tcp_backend.fd);
+
+    var srv = try ShareServer.initWithCloak(
+        allocator,
+        "127.0.0.1:0",
+        null,
+        .{ .tcp = .{ .host = try allocator.dupe(u8, "127.0.0.1"), .port = tcp_backend.port } },
+        10,
+        true,
+        ck,
+        true,
+    );
+    defer srv.deinit();
+
+    const uri = try srv.token.toUri(allocator);
+    defer allocator.free(uri);
+
+    // Token carries signed cloak_key; tampering invalidates signature.
+    var parsed = try ShareToken.fromUri(allocator, uri);
+    defer parsed.deinit(allocator);
+    try std.testing.expect(parsed.verify(allocator));
+    try std.testing.expect(parsed.cloak_key != null);
+    try std.testing.expectEqualSlices(u8, &ck, &parsed.cloak_key.?);
+    var tampered = try ShareToken.fromUri(allocator, uri);
+    defer tampered.deinit(allocator);
+    tampered.cloak_key.?[0] ^= 0xaa;
+    try std.testing.expect(!tampered.verify(allocator));
+
+    var stop = std.atomic.Value(bool).init(false);
+    const Loop = struct {
+        srv: *ShareServer,
+        backend_fd: posix.socket_t,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            var cfd: posix.socket_t = -1;
+            defer if (cfd >= 0) compat.closeFd(cfd);
+            var buf: [256]u8 = undefined;
+            while (!ctx.stop.load(.acquire)) {
+                _ = ctx.srv.tick(5);
+                if (cfd < 0) {
+                    if (forward.acceptNonblock(ctx.backend_fd)) |a| {
+                        cfd = a;
+                        forward.setNonBlock(cfd);
+                    }
+                } else {
+                    const rc = linux.read(cfd, &buf, buf.len);
+                    const e = linux.errno(rc);
+                    if (e == .SUCCESS and rc > 0) {
+                        compat.writeAllFd(cfd, "cloaked:") catch {};
+                        compat.writeAllFd(cfd, buf[0..rc]) catch {};
+                    } else if (e == .SUCCESS and rc == 0) {
+                        compat.closeFd(cfd);
+                        cfd = -1;
+                    }
+                }
+            }
+        }
+    };
+    var lctx = Loop{ .srv = &srv, .backend_fd = tcp_backend.fd, .stop = &stop };
+    const th = try std.Thread.spawn(.{}, Loop.run, .{&lctx});
+    defer {
+        stop.store(true, .release);
+        th.join();
+    }
+
+    // Uncloaked probe gets zero bytes back.
+    const probe = try wire.bindExclusiveLoopbackUdp();
+    defer compat.closeFd(probe.fd);
+    const dest = wire.sockaddrToStorage(try wire.parseIpv4Sockaddr("127.0.0.1", srv.bound_port));
+    _ = try wire.sendtoStorage(probe.fd, "uncloaked-share-probe-payload-12345678901234567890", dest);
+    try std.testing.expect(!wire.pollFdReadable(probe.fd, 80));
+
+    // Cloaked ShareClient connects, exchanges stream data over cloaked QUIC, and gets exact response.
+    var cli = try ShareClient.connect(allocator, &parsed, 2000);
+    defer cli.deinit();
+    const sid = try cli.openDataStream();
+    try cli.session.sendOnStreamNonblock(sid, "secret-msg");
+    try cli.session.transport.closeStream(sid);
+    if (cli.cloak) |cl| cl.pump();
+
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(allocator);
+    var rbuf: [128]u8 = undefined;
+    const dl = compat.monoMs() + 2000;
+    while (compat.monoMs() < dl) {
+        if (!try cli.tick(5)) break;
+        const n = cli.session.transport.receiveFromStream(sid, &rbuf) catch |err| {
+            if (err == error.StreamClosed) break;
+            continue;
+        };
+        if (n > 0) try got.appendSlice(allocator, rbuf[0..n]);
+    }
+    try std.testing.expectEqualStrings("cloaked:secret-msg", got.items);
+
+    // Second connect on --once cloaked/stealth server must get 0 bytes (DialTimeout, NOT ShareRejected).
+    try std.testing.expectError(error.DialTimeout, ShareClient.connect(allocator, &parsed, 350));
 }

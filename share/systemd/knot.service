@@ -1,0 +1,20 @@
+[Unit]
+Description=knot PQ QUIC mesh daemon (userspace)
+Documentation=https://github.com/bresilla/knot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/knot n run --userspace
+Restart=on-failure
+RestartSec=3
+
+# Note: NoNewPrivileges=yes blocks setuid binaries (e.g. sudo) inside remote `knot <peer>` shells;
+# remove it if you need sudo inside interactive remote sessions.
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LimitNOFILE=8192
+
+[Install]
+WantedBy=default.target

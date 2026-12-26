@@ -205,6 +205,10 @@ pub const Config = struct {
     relays: std.ArrayList([]u8) = .empty,
     fallback_http3: bool = true,
     auto_trust: bool = false,
+    stealth: bool = false,
+    public_stun: bool = false,
+    cloak_key: ?[32]u8 = null,
+    cloak_file: ?[]u8 = null,
     timeout_ms: u32 = 30_000,
     shell_detach_ttl_sec: u32 = 1800,
     vpn: VpnConfig,
@@ -214,8 +218,14 @@ pub const Config = struct {
     exposes: std.ArrayList(ExposeSpec) = .empty,
     hosts: std.ArrayList(HostPreset) = .empty,
 
+    pub fn effectiveStealth(self: *const Config) bool {
+        return self.stealth or self.cloak_key != null or self.node_role == .relay;
+    }
+
     pub fn deinit(self: *Config) void {
         const a = self.allocator;
+        if (self.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
+        if (self.cloak_file) |cf| a.free(cf);
         for (self.loaded_files.items) |s| a.free(s);
         self.loaded_files.deinit(a);
         a.free(self.node_name);

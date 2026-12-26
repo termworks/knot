@@ -522,6 +522,13 @@ pub const PeerSession = struct {
     pending_mig_sent_ms: i64 = 0,
     last_path_resp_ms: i64 = 0,
     migrated_addr_dirty: bool = false,
+    wire_peer_addr: ?posix.sockaddr.storage = null,
+    cloak_ctx: ?*anyopaque = null,
+    on_cloak_flush: ?*const fn (?*anyopaque) void = null,
+
+    pub fn effectivePeerAddress(self: *const PeerSession) ?posix.sockaddr.storage {
+        return self.wire_peer_addr orelse self.transport.peer_address;
+    }
 
     pub fn isIntroSession(self: *const PeerSession) bool {
         return self.is_intro_client or self.intro_allow.items.len > 0 or self.intro_voucher_did != null;
@@ -616,6 +623,7 @@ pub const PeerSession = struct {
         try stream.write(&len_buf);
         if (payload.len > 0) try stream.write(payload);
         try self.transport.flush();
+        if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
     }
 
     pub fn writeStreamFrameNonblock(self: *PeerSession, stream_id: u64, msg_type: u8, payload: []const u8) !void {
@@ -636,6 +644,7 @@ pub const PeerSession = struct {
         try stream.write(&hdr);
         if (payload.len > 0) try stream.write(payload);
         try self.transport.flush();
+        if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
     }
 
     pub fn writeStreamEofAndExitNonblock(self: *PeerSession, stream_id: u64, eof_type: u8, exit_type: u8, exit_code: u8) !void {
@@ -652,6 +661,12 @@ pub const PeerSession = struct {
         try stream.send_buffer.ensureUnusedCapacity(stream.allocator, need);
         try stream.write(&buf);
         try self.transport.flush();
+        if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
+    }
+
+    pub fn sendDatagram(self: *PeerSession, payload: []const u8) !void {
+        try self.transport.sendDatagram(payload);
+        if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
     }
 
     pub fn sendCtrlJson(self: *PeerSession, payload: []const u8) !void {
@@ -688,6 +703,7 @@ pub const PeerSession = struct {
         const chunk = @min(data.len, available);
         try stream.write(data[0..chunk]);
         try self.transport.flush();
+        if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
         return chunk;
     }
 
@@ -740,11 +756,14 @@ pub const PeerSession = struct {
             self.rx_pn_mask |= (@as(u64, 1) << @intCast(delta));
         }
 
-        const prev_addr = self.transport.peer_address;
-        // Pass prev_addr to libfast so MAX_STREAM_DATA window updates are never reflected to an unvalidated src.
-        try self.transport.feedPacket(data, prev_addr orelse src);
+        const prev_transport_addr = self.transport.peer_address;
+        const prev_addr = self.effectivePeerAddress();
+        // Pass prev_transport_addr to libfast so MAX_STREAM_DATA window updates stay on the validated/cloaked target.
+        try self.transport.feedPacket(data, prev_transport_addr orelse src);
+        if (prev_transport_addr) |pta| {
+            self.transport.peer_address = pta;
+        }
         if (prev_addr) |pa| {
-            self.transport.peer_address = pa;
             const migrated = self.processPathDatagramsInPayload(payload, src, pa);
             if (!migrated and is_newer and !self.isIntroSession() and self.path != .relay and data.len >= 32) {
                 if (!wire.SrcKey.fromStorage(src).eql(wire.SrcKey.fromStorage(pa))) {
@@ -757,9 +776,17 @@ pub const PeerSession = struct {
                         var ch_dgram: [9]u8 = undefined;
                         ch_dgram[0] = @backingInt(wire.DatagramKind.path_challenge);
                         @memcpy(ch_dgram[1..9], &self.pending_mig_token);
-                        self.transport.peer_address = src;
-                        self.transport.sendDatagram(&ch_dgram) catch {};
-                        self.transport.peer_address = pa;
+                        if (self.wire_peer_addr != null) {
+                            if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
+                            self.wire_peer_addr = src;
+                            self.transport.sendDatagram(&ch_dgram) catch {};
+                            if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
+                            self.wire_peer_addr = pa;
+                        } else {
+                            self.transport.peer_address = src;
+                            self.transport.sendDatagram(&ch_dgram) catch {};
+                            self.transport.peer_address = pa;
+                        }
                     }
                 }
             }
@@ -818,10 +845,19 @@ pub const PeerSession = struct {
                                 var resp: [9]u8 = undefined;
                                 resp[0] = @backingInt(wire.DatagramKind.path_response);
                                 @memcpy(resp[1..9], dgram[1..9]);
-                                const saved_addr = self.transport.peer_address;
-                                self.transport.peer_address = src;
-                                self.transport.sendDatagram(&resp) catch {};
-                                self.transport.peer_address = if (migrated) saved_addr else prev_addr;
+                                if (self.wire_peer_addr != null) {
+                                    if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
+                                    const saved_wire = self.wire_peer_addr;
+                                    self.wire_peer_addr = src;
+                                    self.transport.sendDatagram(&resp) catch {};
+                                    if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
+                                    self.wire_peer_addr = if (migrated) saved_wire else prev_addr;
+                                } else {
+                                    const saved_addr = self.transport.peer_address;
+                                    self.transport.peer_address = src;
+                                    self.transport.sendDatagram(&resp) catch {};
+                                    self.transport.peer_address = if (migrated) saved_addr else prev_addr;
+                                }
                             }
                         } else if (dk == .path_response) {
                             if (self.pending_mig_addr) |cand| {
@@ -829,7 +865,11 @@ pub const PeerSession = struct {
                                     wire.SrcKey.fromStorage(src).eql(wire.SrcKey.fromStorage(cand)) and
                                     std.crypto.timing_safe.eql([8]u8, dgram[1..9].*, self.pending_mig_token))
                                 {
-                                    self.transport.peer_address = cand;
+                                    if (self.wire_peer_addr != null) {
+                                        self.wire_peer_addr = cand;
+                                    } else {
+                                        self.transport.peer_address = cand;
+                                    }
                                     self.pending_mig_addr = null;
                                     self.migrated_addr_dirty = true;
                                     migrated = true;

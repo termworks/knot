@@ -195,6 +195,7 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
             .allow = allow.items,
             .ttl_sec = ttl_sec,
             .peer_ttl_sec = peer_ttl_sec,
+            .cloak_key = rt.config.cloak_key,
         });
         defer tok.deinit(allocator);
 
@@ -510,15 +511,34 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
     defer ms.deinit();
     const def_m = ms.defaultMesh();
 
+    const cloak_path = try p.cloakKeyFile();
+    defer allocator.free(cloak_path);
+
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &def_m.roster, &def_m.invites, "0.0.0.0:0");
     defer mgr.deinit();
     mgr.mesh_store = &ms;
     mgr.roster_path = def_m.roster_path;
+    mgr.cloak_key_path = cloak_path;
 
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 6000;
     var jres = try mgr.joinWithInviteHostCap(&tok, desired_alias, host_caps.items, timeout_ms);
     defer jres.deinit(allocator);
     try ms.save();
+    if (tok.cloak_key) |ck| {
+        if (rt.config.cloak_key == null) {
+            const ck_lock = try compat.FileLock.acquireStrict(allocator, cloak_path);
+            defer ck_lock.release();
+            if (!compat.fileExists(cloak_path)) {
+                var line_buf: [wire.CLOAK_KEY_LEN * 2 + 1]u8 = undefined;
+                defer std.crypto.secureZero(u8, &line_buf);
+                var hex = wire.formatCloakKeyHex(ck);
+                defer std.crypto.secureZero(u8, &hex);
+                @memcpy(line_buf[0 .. wire.CLOAK_KEY_LEN * 2], &hex);
+                line_buf[wire.CLOAK_KEY_LEN * 2] = '\n';
+                try compat.writeFileAtomic(allocator, cloak_path, &line_buf, 0o600);
+            }
+        }
+    }
     var did_buf: [40]u8 = undefined;
     ui.printOk(allocator, "joined {s}{s}{s} ({s}{s}{s}){s} — host_cap: {s}", .{
         st.bold(),

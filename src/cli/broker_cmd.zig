@@ -125,13 +125,16 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
         while (true) {
             try mgr.tick(5);
             if (!stdin_eof and wire.pollFdReadable(posix.STDIN_FILENO, 0)) {
-                const rc = linux.read(posix.STDIN_FILENO, &buf, buf.len);
-                if (linux.errno(rc) == .SUCCESS) {
-                    if (rc == 0) {
-                        stdin_eof = true;
-                        sess.transport.closeStream(sid) catch {};
-                    } else {
-                        try sess.transport.sendOnStream(sid, buf[0..rc]);
+                const avail = sess.streamWritableBytes(sid);
+                if (avail > 0) {
+                    const rc = linux.read(posix.STDIN_FILENO, &buf, @min(buf.len, avail));
+                    if (linux.errno(rc) == .SUCCESS) {
+                        if (rc == 0) {
+                            stdin_eof = true;
+                            sess.transport.closeStream(sid) catch {};
+                        } else {
+                            try sess.sendOnStreamNonblock(sid, buf[0..rc]);
+                        }
                     }
                 }
             }
@@ -147,6 +150,7 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
     }
 
     const code = try pipe.clientPipeLocalCmd(allocator, &mgr, sess, opts, tool_spec.?.local_cmd.items, tool_spec.?.transport);
+    mgr.pumpCloakTx();
     if (code != 0) std.process.exit(code);
 }
 

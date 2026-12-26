@@ -19,6 +19,10 @@ pub const KnotPrelude: [:0]const u8 =
     \\knot.listen = "0.0.0.0:7443"
     \\knot.relays = {}
     \\knot.auto_trust = false
+    \\knot.stealth = false
+    \\knot.public_stun = false
+    \\knot.cloak = ""
+    \\knot.cloak_file = ""
     \\knot.timeout_ms = 30000
     \\knot.fallback = {
     \\  http3 = true,
@@ -67,6 +71,9 @@ pub const StarterInitLua =
     \\-- knot.node.tags = { "dev" }
     \\-- knot.listen = "0.0.0.0:7443"
     \\-- knot.relays = { "hive.bresilla.com:7443" }
+    \\-- knot.cloak_file = "~/.local/state/knot/cloak.key"  -- 32B hex key for silent-drop UDP stealth
+    \\-- knot.stealth = false             -- silent-drop even revoked/error handshakes (auto-on with cloak/relay)
+    \\-- knot.public_stun = false         -- answer unauthenticated RFC 5389 STUN (disabled by default)
     \\-- knot.fallback.http3 = true
     \\
     \\-- Overlay VPN (libvine — active in --system / --tun mode; DNS is opt-in only)
@@ -96,9 +103,20 @@ const LUA_SANDBOX_INIT: [:0]const u8 =
     \\dofile = nil
     \\loadfile = nil
     \\coroutine = nil
+    \\local _raw_type = type
+    \\local _raw_find = string.find
     \\if os then
+    \\  local _raw_getenv = os.getenv
     \\  os = {
-    \\    getenv = os.getenv,
+    \\    getenv = function(k)
+    \\      if _raw_type(k) ~= "string" or _raw_find(k, "\0", 1, true) ~= nil then
+    \\        return nil
+    \\      end
+    \\      if k == "KNOT_CLOAK" or k == "KNOT_KEY_PASS" or k == "KNOT_KEY_NEW_PASS" or k == "KNOT_INVITE_URI" or k == "KNOT_SHARE_URI" then
+    \\        return nil
+    \\      end
+    \\      return _raw_getenv(k)
+    \\    end,
     \\    time = os.time,
     \\    date = os.date,
     \\    clock = os.clock,
@@ -115,9 +133,7 @@ const LUA_SANDBOX_INIT: [:0]const u8 =
     \\local _raw_pcall = pcall
     \\local _raw_xpcall = xpcall
     \\local _raw_error = error
-    \\local _raw_type = type
     \\local _raw_rawget = rawget
-    \\local _raw_find = string.find
     \\local _raw_pack = table.pack
     \\local _raw_unpack = table.unpack
     \\if string then string.dump = nil end
@@ -370,9 +386,13 @@ pub const LuaRuntime = struct {
             loaded_files.deinit(allocator);
         }
 
+        var pre_cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null;
+        errdefer if (pre_cloak_key) |*ck| std.crypto.secureZero(u8, ck);
+
         if (explicit_config) |path| {
             try execLuaFile(allocator, lua, path);
             try loaded_files.append(allocator, try allocator.dupe(u8, path));
+            if (try extractAndScrubCloakField(allocator, lua)) |ck| pre_cloak_key = ck;
         } else {
             const lua_dir = try paths.luaDir();
             defer allocator.free(lua_dir);
@@ -389,6 +409,8 @@ pub const LuaRuntime = struct {
                 try execLuaFile(allocator, lua, user_cfg);
                 try loaded_files.append(allocator, try allocator.dupe(u8, user_cfg));
             }
+            // Extract and scrub knot.cloak BEFORE loading plugins so plugins cannot read it.
+            if (try extractAndScrubCloakField(allocator, lua)) |ck| pre_cloak_key = ck;
             const plugin_dir = try paths.pluginDir();
             defer allocator.free(plugin_dir);
             if (compat.dirExists(plugin_dir)) {
@@ -397,6 +419,12 @@ pub const LuaRuntime = struct {
         }
 
         var config = try extractConfig(allocator, lua);
+        errdefer config.deinit();
+        if (config.cloak_key == null and pre_cloak_key != null) {
+            config.cloak_key = pre_cloak_key;
+        }
+        if (pre_cloak_key) |*ck| std.crypto.secureZero(u8, ck);
+        try resolveCloakKey(allocator, paths, &config, &loaded_files);
         config.loaded_files = loaded_files;
 
         return .{
@@ -646,6 +674,30 @@ fn rawGetGlobal(lua: *Lua, name: [:0]const u8) void {
     lua.pop(1);
 }
 
+fn rawSetFieldEmpty(lua: *Lua, tbl_idx: i32, field: [:0]const u8) void {
+    const abs_idx = if (tbl_idx < 0) lua.getTop() + 1 + tbl_idx else tbl_idx;
+    _ = lua.pushString(field);
+    _ = lua.pushString("");
+    zlua.c.lua_rawset(@ptrCast(lua), abs_idx);
+}
+
+fn extractAndScrubCloakField(allocator: std.mem.Allocator, lua: *Lua) !?[wire.CLOAK_KEY_LEN]u8 {
+    const base = lua.getTop();
+    defer lua.setTop(base);
+    rawGetGlobal(lua, "knot");
+    if (lua.typeOf(-1) != .table) return null;
+    const root_idx = lua.getTop();
+    const cloak_raw = try getStrField(allocator, lua, root_idx, "cloak", "");
+    defer {
+        std.crypto.secureZero(u8, cloak_raw);
+        allocator.free(cloak_raw);
+    }
+    if (cloak_raw.len == 0) return null;
+    const parsed = try wire.parseCloakKeyHex(cloak_raw);
+    rawSetFieldEmpty(lua, root_idx, "cloak");
+    return parsed;
+}
+
 fn isSafeConfigKey(s: []const u8) bool {
     if (s.len == 0 or s.len > 128) return false;
     for (s) |c| {
@@ -720,6 +772,46 @@ fn parseDurationSec(raw: []const u8) !u32 {
     return @intCast(total);
 }
 
+fn readCloakKeyFile(allocator: std.mem.Allocator, path: []const u8) ![wire.CLOAK_KEY_LEN]u8 {
+    const raw = try compat.readRegularFileOwnedStrict(allocator, path, 256, 0o077);
+    defer {
+        std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    return wire.parseCloakKeyHex(raw);
+}
+
+pub fn resolveCloakKey(
+    allocator: std.mem.Allocator,
+    paths: *const paths_mod.Paths,
+    config: *cfg.Config,
+    loaded_files: *std.ArrayList([]u8),
+) !void {
+    // Always protect configured cloak_file from remote `cp` even when KNOT_CLOAK env overrides it.
+    if (config.cloak_file) |cf| {
+        try loaded_files.append(allocator, try allocator.dupe(u8, cf));
+    }
+    if (compat.getenv("KNOT_CLOAK")) |ev| {
+        const tr = std.mem.trim(u8, ev, " \t\r\n");
+        if (tr.len > 0) {
+            config.cloak_key = try wire.parseCloakKeyHex(tr);
+            return;
+        }
+    }
+    if (config.cloak_file) |cf| {
+        if (config.cloak_key == null) {
+            config.cloak_key = try readCloakKeyFile(allocator, cf);
+        }
+        return;
+    }
+    if (config.cloak_key != null) return;
+    const default_cloak = try paths.cloakKeyFile();
+    defer allocator.free(default_cloak);
+    if (compat.lstatPath(default_cloak) != null) {
+        config.cloak_key = try readCloakKeyFile(allocator, default_cloak);
+    }
+}
+
 fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     const base = lua.getTop();
     defer lua.setTop(base);
@@ -772,6 +864,28 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     try readStringListField(allocator, lua, root_idx, "relays", &relays);
 
     const auto_trust = getBoolField(lua, root_idx, "auto_trust", false);
+    const stealth = getBoolField(lua, root_idx, "stealth", false);
+    const public_stun = getBoolField(lua, root_idx, "public_stun", false);
+    const cloak_raw = try getStrField(allocator, lua, root_idx, "cloak", "");
+    defer {
+        std.crypto.secureZero(u8, cloak_raw);
+        allocator.free(cloak_raw);
+    }
+    var cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null;
+    if (cloak_raw.len > 0) {
+        cloak_key = try wire.parseCloakKeyHex(cloak_raw);
+        // Clear secret key directly via rawset (bypasses any __newindex metamethod).
+        rawSetFieldEmpty(lua, root_idx, "cloak");
+    }
+    const cloak_file_raw = try getStrField(allocator, lua, root_idx, "cloak_file", "");
+    var cloak_file: ?[]u8 = null;
+    errdefer if (cloak_file) |cf| allocator.free(cf);
+    if (cloak_file_raw.len > 0) {
+        defer allocator.free(cloak_file_raw);
+        cloak_file = try compat.expandTilde(allocator, cloak_file_raw);
+    } else {
+        allocator.free(cloak_file_raw);
+    }
     const timeout_raw = getIntField(lua, root_idx, "timeout_ms", 30_000);
     const timeout_ms: u32 = if (timeout_raw > 0 and timeout_raw <= 3_600_000) @intCast(timeout_raw) else 30_000;
 
@@ -1136,6 +1250,10 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         .relays = relays,
         .fallback_http3 = fallback_http3,
         .auto_trust = auto_trust,
+        .stealth = stealth,
+        .public_stun = public_stun,
+        .cloak_key = cloak_key,
+        .cloak_file = cloak_file,
         .timeout_ms = timeout_ms,
         .shell_detach_ttl_sec = shell_detach_ttl_sec,
         .vpn = vpn,
@@ -1353,5 +1471,46 @@ test "lua runtime loads registration-style init.lua and hooks" {
     try std.testing.expectError(error.InvalidConfigKey, LuaRuntime.initFromSource(allocator,
         \\local knot = require("knot")
         \\knot.node.name = "bad name\n"
+    ));
+
+    // Cloak, stealth, and public_stun config fields; secrets are scrubbed from Lua VM & os.getenv.
+    var rt_cloak = try LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.cloak = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        \\knot.stealth = false
+        \\knot.public_stun = false
+        \\assert(os.getenv("KNOT_CLOAK") == nil)
+        \\assert(os.getenv("KNOT_CLOAK\0") == nil)
+        \\assert(os.getenv("KNOT_KEY_PASS") == nil)
+        \\assert(os.getenv("KNOT_KEY_PASS\0x") == nil)
+        \\assert(os.getenv("KNOT_INVITE_URI") == nil)
+        \\assert(os.getenv(123) == nil)
+        \\knot.on.peer_up(function()
+        \\  assert(knot.cloak == "")
+        \\end)
+    );
+    defer rt_cloak.deinit();
+    try std.testing.expect(rt_cloak.config.cloak_key != null);
+    try std.testing.expect(rt_cloak.config.effectiveStealth());
+    try std.testing.expect(!rt_cloak.config.public_stun);
+    rt_cloak.fireHook("_peer_up", &.{.{ "name", "peer" }});
+
+    // Relay role auto-enables effectiveStealth even without cloak.
+    var rt_relay = try LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.node.role = "relay"
+    );
+    defer rt_relay.deinit();
+    try std.testing.expect(rt_relay.config.effectiveStealth());
+    try std.testing.expect(!rt_relay.config.public_stun);
+
+    // Invalid cloak hex and all-zero cloak key are rejected.
+    try std.testing.expectError(error.InvalidCloakKey, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.cloak = "not-a-valid-key"
+    ));
+    try std.testing.expectError(error.InvalidCloakKey, LuaRuntime.initFromSource(allocator,
+        \\local knot = require("knot")
+        \\knot.cloak = "0000000000000000000000000000000000000000000000000000000000000000"
     ));
 }
