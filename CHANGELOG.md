@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.4] - 2026-12-27
+
+### <!-- 0 -->⛰️  Features
+
+- Add knot m relay and state relay store
+
+## [0.7.3] - 2026-12-26
+
 ## [0.7.3] - 2026-12-26
 
 ### <!-- 0 -->⛰️  Features
