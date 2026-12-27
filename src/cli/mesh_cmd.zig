@@ -539,6 +539,11 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
             }
         }
     }
+    if (tok.relay_addr.len > 0 and rt.config.node_role != .relay) {
+        const relays_path = try p.relaysFile();
+        defer allocator.free(relays_path);
+        _ = lua_runtime.addRelayToFile(allocator, relays_path, tok.relay_addr) catch {};
+    }
     var did_buf: [40]u8 = undefined;
     ui.printOk(allocator, "joined {s}{s}{s} ({s}{s}{s}){s} — host_cap: {s}", .{
         st.bold(),
@@ -2567,6 +2572,166 @@ fn formatPeerState(
         return ui.paint(allocator, st, st.warn(), lbl);
     }
     return ui.paint(allocator, st, st.ok(), "● trusted");
+}
+
+pub fn handleRelay(allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var parsed = try cli.parse(allocator, args, &.{"config"});
+    defer parsed.deinit();
+
+    var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
+    defer p.deinit();
+    const sock = try p.socketFile();
+    defer allocator.free(sock);
+
+    const sub = if (parsed.positionals.items.len > 0) parsed.positionals.items[0] else "ls";
+    const json_mode = parsed.hasFlag("json");
+
+    if (std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "list")) {
+        if (client.callDaemon(allocator, sock, "{\"call\":\"admin.relay.list\"}")) |resp| {
+            defer allocator.free(resp);
+            if (json_mode) {
+                compat.printStdout(allocator, "{s}\n", .{resp});
+                return;
+            }
+            const j = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+            defer j.deinit();
+            ui.printHeadingBadge(allocator, "knot relays", "live", .ok, "configured blind relays");
+            ui.printRule(allocator, 64);
+            var count: usize = 0;
+            if (j.value == .object) {
+                if (j.value.object.get("result")) |res| {
+                    if (res == .array and res.array.items.len > 0 and res.array.items[0] == .array) {
+                        for (res.array.items[0].array.items) |it| {
+                            if (it != .object) continue;
+                            const addr = getStr(it.object, "addr") orelse continue;
+                            const conn = if (it.object.get("connected")) |c| (c == .bool and c.bool) else false;
+                            ui.printFactBadge(allocator, "relay", if (conn) "connected" else "offline", if (conn) .ok else .warn, addr);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            if (count == 0) {
+                ui.printHint(allocator, "no relays configured; add one with `knot m relay add <host:port>`", .{});
+            }
+            return;
+        } else |_| {}
+
+        var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
+        defer rt.deinit();
+        if (json_mode) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            try out.appendSlice(allocator, "{\"relays\":[");
+            for (rt.config.relays.items, 0..) |rel, idx| {
+                if (idx > 0) try out.append(allocator, ',');
+                try wire.jsonEscapeAppend(allocator, &out, rel);
+            }
+            try out.appendSlice(allocator, "]}\n");
+            compat.writeStdout(out.items);
+            return;
+        }
+        ui.printHeadingBadge(allocator, "knot relays", "offline", .warn, "saved in state_dir/relays.json + init.lua");
+        ui.printRule(allocator, 64);
+        if (rt.config.relays.items.len == 0) {
+            ui.printHint(allocator, "no relays configured; add one with `knot m relay add <host:port>`", .{});
+            return;
+        }
+        for (rt.config.relays.items) |rel| {
+            ui.printFactColored(allocator, "relay", .pink, rel);
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "add")) {
+        if (parsed.positionals.items.len < 2) {
+            ui.printErr(allocator, "usage: knot m relay add <host:port>", .{});
+            std.process.exit(2);
+        }
+        const addr = lua_runtime.validateRelayAddr(parsed.positionals.items[1]) catch {
+            ui.printErr(allocator, "invalid relay address: {s} (expected host:port)", .{parsed.positionals.items[1]});
+            std.process.exit(2);
+        };
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        try req.appendSlice(allocator, "{\"call\":\"admin.relay.add\",\"arg\":");
+        try wire.jsonEscapeAppend(allocator, &req, addr);
+        try req.append(allocator, '}');
+        if (client.callDaemon(allocator, sock, req.items)) |resp| {
+            defer allocator.free(resp);
+            if (client.daemonReplyError(allocator, resp)) |err_msg| {
+                defer allocator.free(err_msg);
+                ui.printErr(allocator, "relay add failed: {s}", .{err_msg});
+                std.process.exit(1);
+            }
+            if (json_mode) {
+                compat.printStdout(allocator, "{s}\n", .{resp});
+            } else {
+                ui.printOk(allocator, "saved & dialed relay {s} (in state_dir/relays.json)", .{addr});
+            }
+            return;
+        } else |_| {}
+
+        try p.ensureStateDirs();
+        const rp = try p.relaysFile();
+        defer allocator.free(rp);
+        const added = try lua_runtime.addRelayToFile(allocator, rp, addr);
+        if (json_mode) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            try out.appendSlice(allocator, "{\"addr\":");
+            try wire.jsonEscapeAppend(allocator, &out, addr);
+            try out.appendSlice(allocator, ",\"added\":");
+            try out.appendSlice(allocator, if (added) "true" else "false");
+            try out.appendSlice(allocator, "}\n");
+            compat.writeStdout(out.items);
+        } else if (added) {
+            ui.printOk(allocator, "saved relay {s} to {s} (0600)", .{ addr, rp });
+        } else {
+            ui.printInfo(allocator, "relay {s} is already saved in {s}", .{ addr, rp });
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "rm") or std.mem.eql(u8, sub, "del") or std.mem.eql(u8, sub, "remove")) {
+        if (parsed.positionals.items.len < 2) {
+            ui.printErr(allocator, "usage: knot m relay rm <host:port>", .{});
+            std.process.exit(2);
+        }
+        const addr = std.mem.trim(u8, parsed.positionals.items[1], " \t\r\n");
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        try req.appendSlice(allocator, "{\"call\":\"admin.relay.rm\",\"arg\":");
+        try wire.jsonEscapeAppend(allocator, &req, addr);
+        try req.append(allocator, '}');
+        if (client.callDaemon(allocator, sock, req.items)) |resp| {
+            defer allocator.free(resp);
+            if (client.daemonReplyError(allocator, resp)) |err_msg| {
+                defer allocator.free(err_msg);
+                ui.printErr(allocator, "relay rm failed: {s}", .{err_msg});
+                std.process.exit(1);
+            }
+            if (json_mode) {
+                compat.printStdout(allocator, "{s}\n", .{resp});
+            } else {
+                ui.printOk(allocator, "removed relay {s}", .{addr});
+            }
+            return;
+        } else |_| {}
+
+        const rp = try p.relaysFile();
+        defer allocator.free(rp);
+        const removed = try lua_runtime.removeRelayFromFile(allocator, rp, addr);
+        if (!removed) {
+            ui.printErr(allocator, "relay not found in {s}: {s}", .{ rp, addr });
+            std.process.exit(1);
+        }
+        ui.printOk(allocator, "removed relay {s} from {s}", .{ addr, rp });
+        return;
+    }
+
+    ui.printErr(allocator, "unknown relay subcommand: {s} (expected ls, add, or rm)", .{sub});
+    std.process.exit(2);
 }
 
 fn splitCsv(allocator: std.mem.Allocator, raw: ?[]const u8) !std.ArrayList([]u8) {

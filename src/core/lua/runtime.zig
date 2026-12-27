@@ -425,6 +425,9 @@ pub const LuaRuntime = struct {
         }
         if (pre_cloak_key) |*ck| std.crypto.secureZero(u8, ck);
         try resolveCloakKey(allocator, paths, &config, &loaded_files);
+        const relays_path = try paths.relaysFile();
+        defer allocator.free(relays_path);
+        loadRelaysFile(allocator, relays_path, &config.relays) catch {};
         config.loaded_files = loaded_files;
 
         return .{
@@ -810,6 +813,100 @@ pub fn resolveCloakKey(
     if (compat.lstatPath(default_cloak) != null) {
         config.cloak_key = try readCloakKeyFile(allocator, default_cloak);
     }
+}
+
+pub const MAX_SAVED_RELAYS: usize = 32;
+
+pub fn validateRelayAddr(raw: []const u8) ![]const u8 {
+    const tr = std.mem.trim(u8, raw, " \t\r\n");
+    if (tr.len == 0 or tr.len > 128 or !wire.isSafeLabel(tr, 128)) return error.InvalidRelayAddr;
+    if (std.mem.lastIndexOfScalar(u8, tr, ':') == null) return error.InvalidRelayAddr;
+    const hp = wire.parseHostPort(tr, 0) catch return error.InvalidRelayAddr;
+    if (hp.host.len == 0 or hp.port == 0) return error.InvalidRelayAddr;
+    return tr;
+}
+
+pub fn appendUniqueRelay(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), addr: []const u8) !bool {
+    const tr = try validateRelayAddr(addr);
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, tr)) return false;
+    }
+    if (list.items.len >= MAX_SAVED_RELAYS) return error.TooManyRelays;
+    try list.append(allocator, try allocator.dupe(u8, tr));
+    return true;
+}
+
+pub fn loadRelaysFile(allocator: std.mem.Allocator, path: []const u8, out: *std.ArrayList([]u8)) !void {
+    const raw = compat.readRegularFileOwnedStrict(allocator, path, 64 * 1024, 0o077) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer allocator.free(raw);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return error.InvalidRelaysFile;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidRelaysFile;
+    const arr = parsed.value.object.get("relays") orelse return;
+    if (arr != .array) return error.InvalidRelaysFile;
+    for (arr.array.items) |it| {
+        if (it != .string) continue;
+        _ = appendUniqueRelay(allocator, out, it.string) catch continue;
+    }
+}
+
+fn saveRelaysFileUnlocked(allocator: std.mem.Allocator, path: []const u8, relays: []const []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"relays\":[");
+    for (relays, 0..) |r, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try wire.jsonEscapeAppend(allocator, &out, r);
+    }
+    try out.appendSlice(allocator, "]}\n");
+    try compat.writeFileAtomic(allocator, path, out.items, 0o600);
+}
+
+pub fn addRelayToFile(allocator: std.mem.Allocator, path: []const u8, raw_addr: []const u8) !bool {
+    const addr = try validateRelayAddr(raw_addr);
+    const lock = try compat.FileLock.acquireStrict(allocator, path);
+    defer lock.release();
+    var list: std.ArrayList([]u8) = .empty;
+    defer {
+        for (list.items) |s| allocator.free(s);
+        list.deinit(allocator);
+    }
+    try loadRelaysFile(allocator, path, &list);
+    const added = try appendUniqueRelay(allocator, &list, addr);
+    if (added) {
+        try saveRelaysFileUnlocked(allocator, path, list.items);
+    }
+    return added;
+}
+
+pub fn removeRelayFromFile(allocator: std.mem.Allocator, path: []const u8, raw_addr: []const u8) !bool {
+    const tr = std.mem.trim(u8, raw_addr, " \t\r\n");
+    const lock = try compat.FileLock.acquireStrict(allocator, path);
+    defer lock.release();
+    var list: std.ArrayList([]u8) = .empty;
+    defer {
+        for (list.items) |s| allocator.free(s);
+        list.deinit(allocator);
+    }
+    try loadRelaysFile(allocator, path, &list);
+    var removed = false;
+    var i: usize = 0;
+    while (i < list.items.len) {
+        if (std.mem.eql(u8, list.items[i], tr)) {
+            allocator.free(list.items[i]);
+            _ = list.orderedRemove(i);
+            removed = true;
+        } else {
+            i += 1;
+        }
+    }
+    if (removed) {
+        try saveRelaysFileUnlocked(allocator, path, list.items);
+    }
+    return removed;
 }
 
 fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
@@ -1513,4 +1610,39 @@ test "lua runtime loads registration-style init.lua and hooks" {
         \\local knot = require("knot")
         \\knot.cloak = "0000000000000000000000000000000000000000000000000000000000000000"
     ));
+
+    // state_dir/relays.json store validation, dedup, 0600 persistence, and removal.
+    try std.testing.expectError(error.InvalidRelayAddr, validateRelayAddr("198.51.100.10"));
+    try std.testing.expectError(error.InvalidRelayAddr, validateRelayAddr("198.51.100.10:0"));
+    try std.testing.expectError(error.InvalidRelayAddr, validateRelayAddr("bad;cmd:50345"));
+    try std.testing.expectEqualStrings("198.51.100.10:50345", try validateRelayAddr(" 198.51.100.10:50345\n"));
+
+    var rnd: [8]u8 = undefined;
+    compat.randomBytes(&rnd);
+    const tmp_rel = try std.fmt.allocPrint(allocator, "/tmp/knot-relays-test-{x}.json", .{rnd});
+    defer allocator.free(tmp_rel);
+    defer compat.deleteFile(tmp_rel);
+
+    try std.testing.expect(try addRelayToFile(allocator, tmp_rel, "198.51.100.10:50345"));
+    try std.testing.expect(!try addRelayToFile(allocator, tmp_rel, "198.51.100.10:50345"));
+    try std.testing.expect(try addRelayToFile(allocator, tmp_rel, "203.0.113.5:50345"));
+
+    var loaded_rel: std.ArrayList([]u8) = .empty;
+    defer {
+        for (loaded_rel.items) |s| allocator.free(s);
+        loaded_rel.deinit(allocator);
+    }
+    try loadRelaysFile(allocator, tmp_rel, &loaded_rel);
+    try std.testing.expectEqual(@as(usize, 2), loaded_rel.items.len);
+    try std.testing.expectEqualStrings("198.51.100.10:50345", loaded_rel.items[0]);
+    try std.testing.expectEqualStrings("203.0.113.5:50345", loaded_rel.items[1]);
+
+    try std.testing.expect(try removeRelayFromFile(allocator, tmp_rel, "198.51.100.10:50345"));
+    try std.testing.expect(!try removeRelayFromFile(allocator, tmp_rel, "198.51.100.10:50345"));
+
+    for (loaded_rel.items) |s| allocator.free(s);
+    loaded_rel.clearRetainingCapacity();
+    try loadRelaysFile(allocator, tmp_rel, &loaded_rel);
+    try std.testing.expectEqual(@as(usize, 1), loaded_rel.items.len);
+    try std.testing.expectEqualStrings("203.0.113.5:50345", loaded_rel.items[0]);
 }
