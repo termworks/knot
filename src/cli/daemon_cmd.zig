@@ -817,11 +817,15 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     var rt = try lua_runtime.LuaRuntime.init(allocator, &p, parsed.getValue("config"));
     defer rt.deinit();
 
-    // Ephemeral guest joins must not inherit the host's personal persistent cloak.key.
+    // Ephemeral guest joins must not inherit the host's personal persistent cloak.key or relays.json.
     const has_cloak_env = if (compat.getenv("KNOT_CLOAK")) |ev| std.mem.trim(u8, ev, " \t\r\n").len > 0 else false;
-    if (ephemeral and parsed.getValue("join") != null and !has_cloak_env) {
-        if (rt.config.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
-        rt.config.cloak_key = null;
+    if (ephemeral and parsed.getValue("join") != null) {
+        if (!has_cloak_env) {
+            if (rt.config.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
+            rt.config.cloak_key = null;
+        }
+        for (rt.config.relays.items) |r| allocator.free(r);
+        rt.config.relays.clearRetainingCapacity();
     }
 
     if (parsed.hasFlag("relay")) {
@@ -872,12 +876,15 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     const def_mesh = ms.defaultMesh();
     const cloak_path = if (!ephemeral) try p.cloakKeyFile() else null;
     defer if (cloak_path) |cp| allocator.free(cp);
+    const relays_path = if (!ephemeral) try p.relaysFile() else null;
+    defer if (relays_path) |rp| allocator.free(rp);
     var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &def_mesh.roster, &def_mesh.invites, parsed.getValue("listen"));
     defer mgr.deinit();
     mgr.mesh_store = &ms;
     mgr.roster_path = def_mesh.roster_path;
     mgr.invites_path = def_mesh.invites_path;
     mgr.cloak_key_path = cloak_path;
+    mgr.relays_path = relays_path;
 
     var disp = dispatcher.StreamDispatcher.init(allocator);
     defer disp.deinit();
@@ -1041,6 +1048,15 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
                     }
                 }
             }
+        }
+        if (tok.relay_addr.len > 0 and rt.config.node_role != .relay) {
+            if (!ephemeral) {
+                if (mgr.relays_path) |rp| {
+                    _ = lua_runtime.addRelayToFile(allocator, rp, tok.relay_addr) catch {};
+                }
+            }
+            _ = lua_runtime.appendUniqueRelay(allocator, &rt.config.relays, tok.relay_addr) catch {};
+            mgr.addConfiguredRelayKey(tok.relay_addr);
         }
         const via_label = if (jres.via_relay) tok.relay_addr else tok.inviter_addr;
         if (tok.peer_ttl_sec > 0) {
@@ -1307,7 +1323,7 @@ pub fn dispatchIpcRequest(
     allocator: std.mem.Allocator,
     mgr: *peer_mgr.PeerManager,
     disp: *dispatcher.StreamDispatcher,
-    rt: *const lua_runtime.LuaRuntime,
+    rt: *lua_runtime.LuaRuntime,
     events: *EventLog,
     sock_path: []const u8,
     userspace: bool,
@@ -1332,7 +1348,7 @@ pub fn dispatchIpcRequest(
 
     // Check existing live daemon session or trigger ICE hole-punch when checking a peer.
     if (std.mem.eql(u8, call_name, "verbs")) {
-        return allocator.dupe(u8, "{\"ok\":true,\"n\":1,\"result\":[[\"verbs\",\"client\",\"session\",\"status\",\"id\",\"peers\",\"peer\",\"events\",\"ping\",\"routes\",\"tunnels\",\"tools\",\"mesh.list\",\"mesh.create\",\"mesh.rename\",\"mesh.default\",\"mesh.leave\",\"mesh.cap.set\",\"bridge.list\",\"bridge.add\",\"bridge.rm\",\"admin.invite\",\"admin.join\",\"admin.punch\",\"fleet.exec\"]]}");
+        return allocator.dupe(u8, "{\"ok\":true,\"n\":1,\"result\":[[\"verbs\",\"client\",\"session\",\"status\",\"id\",\"peers\",\"peer\",\"events\",\"ping\",\"routes\",\"tunnels\",\"tools\",\"mesh.list\",\"mesh.create\",\"mesh.rename\",\"mesh.default\",\"mesh.leave\",\"mesh.cap.set\",\"bridge.list\",\"bridge.add\",\"bridge.rm\",\"admin.relay.list\",\"admin.relay.add\",\"admin.relay.rm\",\"admin.invite\",\"admin.join\",\"admin.punch\",\"fleet.exec\"]]}");
     }
     if (std.mem.eql(u8, call_name, "client")) {
         var out: std.ArrayList(u8) = .empty;
@@ -2191,11 +2207,20 @@ pub fn dispatchIpcRequest(
                 }
             }
         }
-        if (jres.via_relay) {
+        if (tok.relay_addr.len > 0 and rt.config.node_role != .relay) {
+            if (!ephemeral) {
+                if (mgr.relays_path) |rp| {
+                    _ = lua_runtime.addRelayToFile(allocator, rp, tok.relay_addr) catch {};
+                }
+            }
+            _ = lua_runtime.appendUniqueRelay(allocator, &rt.config.relays, tok.relay_addr) catch {};
+            mgr.addConfiguredRelayKey(tok.relay_addr);
             dialConfiguredRelays(mgr, rt);
-            if (mgr.findRelaySession() == null and tok.relay_addr.len > 0) {
+            if (mgr.findRelaySession() == null) {
                 _ = mgr.dial(tok.relay_addr, null, 2000) catch {};
             }
+        } else if (jres.via_relay) {
+            dialConfiguredRelays(mgr, rt);
         }
         const joined_alias: []const u8 = if (mgr.mesh_store) |ms| blk: {
             if (ms.findMesh(tok.mesh_id)) |jm| break :blk jm.alias;
@@ -2213,6 +2238,91 @@ pub fn dispatchIpcRequest(
         try wire.jsonEscapeAppend(allocator, &out, joined_alias);
         try out.appendSlice(allocator, ",\"via_relay\":");
         try out.appendSlice(allocator, if (jres.via_relay) "true" else "false");
+        try out.appendSlice(allocator, "}]}");
+        return out.toOwnedSlice(allocator);
+    }
+
+    if (std.mem.eql(u8, call_name, "admin.relay.list")) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[[");
+        for (rt.config.relays.items, 0..) |rel, idx| {
+            if (idx > 0) try out.append(allocator, ',');
+            const connected = blk: {
+                const rhp = wire.parseHostPort(rel, 7443) catch break :blk false;
+                const rsin = wire.parseIpv4Sockaddr(rhp.host, rhp.port) catch break :blk false;
+                const rk = wire.SrcKey.fromStorage(wire.sockaddrToStorage(rsin));
+                var sit = mgr.sessions.valueIterator();
+                while (sit.next()) |sp| {
+                    if (!sp.*.confirmed or sp.*.transport.isRemoteClosed()) continue;
+                    if (sp.*.effectivePeerAddress()) |pa| {
+                        if (wire.SrcKey.fromStorage(pa).eql(rk)) break :blk true;
+                    }
+                }
+                break :blk false;
+            };
+            try out.appendSlice(allocator, "{\"addr\":");
+            try wire.jsonEscapeAppend(allocator, &out, rel);
+            try out.appendSlice(allocator, ",\"connected\":");
+            try out.appendSlice(allocator, if (connected) "true" else "false");
+            try out.append(allocator, '}');
+        }
+        try out.appendSlice(allocator, "]]}");
+        return out.toOwnedSlice(allocator);
+    }
+    if (std.mem.eql(u8, call_name, "admin.relay.add")) {
+        if (!isAdminIpcCaller(caller_uid)) return error.AccessDenied;
+        const raw = if (arg_v) |a| (if (a == .string) a.string else if (a == .object) (getStr(a.object, "addr") orelse "") else "") else "";
+        const addr = try lua_runtime.validateRelayAddr(raw);
+        if (!ephemeral) {
+            if (mgr.relays_path) |rp| {
+                _ = try lua_runtime.addRelayToFile(allocator, rp, addr);
+            }
+        }
+        const added = try lua_runtime.appendUniqueRelay(allocator, &rt.config.relays, addr);
+        mgr.addConfiguredRelayKey(addr);
+        if (rt.config.node_role != .relay) {
+            _ = mgr.dial(addr, null, 1500) catch {};
+        }
+        events.push("relay", addr, if (added) "added relay" else "re-dialed relay");
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[{\"addr\":");
+        try wire.jsonEscapeAppend(allocator, &out, addr);
+        try out.appendSlice(allocator, ",\"added\":");
+        try out.appendSlice(allocator, if (added) "true" else "false");
+        try out.appendSlice(allocator, "}]}");
+        return out.toOwnedSlice(allocator);
+    }
+    if (std.mem.eql(u8, call_name, "admin.relay.rm")) {
+        if (!isAdminIpcCaller(caller_uid)) return error.AccessDenied;
+        const raw = if (arg_v) |a| (if (a == .string) a.string else if (a == .object) (getStr(a.object, "addr") orelse "") else "") else "";
+        const tr = std.mem.trim(u8, raw, " \t\r\n");
+        if (tr.len == 0) return error.InvalidRelayAddr;
+        var removed_disk = false;
+        if (!ephemeral) {
+            if (mgr.relays_path) |rp| {
+                removed_disk = try lua_runtime.removeRelayFromFile(allocator, rp, tr);
+            }
+        }
+        var removed_mem = false;
+        var ri: usize = 0;
+        while (ri < rt.config.relays.items.len) {
+            if (std.mem.eql(u8, rt.config.relays.items[ri], tr)) {
+                allocator.free(rt.config.relays.items[ri]);
+                _ = rt.config.relays.orderedRemove(ri);
+                removed_mem = true;
+            } else {
+                ri += 1;
+            }
+        }
+        mgr.removeConfiguredRelayKey(tr);
+        if (!removed_disk and !removed_mem) return error.RelayNotFound;
+        events.push("relay", tr, "removed relay");
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[{\"removed\":");
+        try wire.jsonEscapeAppend(allocator, &out, tr);
         try out.appendSlice(allocator, "}]}");
         return out.toOwnedSlice(allocator);
     }

@@ -200,6 +200,7 @@ fn dispatchMesh(allocator: std.mem.Allocator, group: *const help_cmd.GroupDoc, s
     if (std.mem.eql(u8, sub, "deny")) return mesh_cmd.handleDeny(allocator, rest);
     if (std.mem.eql(u8, sub, "policy")) return mesh_cmd.handlePolicy(allocator, rest);
     if (std.mem.eql(u8, sub, "group")) return mesh_cmd.handleGroup(allocator, rest);
+    if (std.mem.eql(u8, sub, "relay")) return mesh_cmd.handleRelay(allocator, rest);
     if (std.mem.eql(u8, sub, "ping")) return mesh_cmd.handlePing(allocator, rest);
     if (std.mem.eql(u8, sub, "facts")) return fleet_cmd.handleFacts(allocator, rest);
     if (std.mem.eql(u8, sub, "acl")) return mesh_cmd.handleAcl(allocator, rest);

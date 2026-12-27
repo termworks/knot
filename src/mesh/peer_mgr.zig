@@ -61,6 +61,7 @@ pub const PeerManager = struct {
     roster_path: ?[]const u8 = null,
     invites_path: ?[]const u8 = null,
     cloak_key_path: ?[]const u8 = null,
+    relays_path: ?[]const u8 = null,
     invites_mtime_sec: i64 = 0,
     invites_mtime_nsec: i64 = 0,
     invites_size: u64 = 0,
@@ -449,6 +450,30 @@ pub const PeerManager = struct {
         }
         const dec = self.roster.evaluateAccess(self.config, sess.peer_did, self.identity.did, capability);
         return .{ .decision = dec, .mesh = null, .peer = self.roster.findPeerByDid(sess.peer_did) };
+    }
+
+    pub fn addConfiguredRelayKey(self: *PeerManager, addr: []const u8) void {
+        const rhp = wire.parseHostPort(addr, 7443) catch return;
+        const rsin = wire.parseIpv4Sockaddr(rhp.host, rhp.port) catch return;
+        const rk = wire.SrcKey.fromStorage(wire.sockaddrToStorage(rsin));
+        for (self.configured_relay_keys.items) |existing| {
+            if (existing.eql(rk)) return;
+        }
+        self.configured_relay_keys.append(self.allocator, rk) catch {};
+    }
+
+    pub fn removeConfiguredRelayKey(self: *PeerManager, addr: []const u8) void {
+        const rhp = wire.parseHostPort(addr, 7443) catch return;
+        const rsin = wire.parseIpv4Sockaddr(rhp.host, rhp.port) catch return;
+        const rk = wire.SrcKey.fromStorage(wire.sockaddrToStorage(rsin));
+        var i: usize = 0;
+        while (i < self.configured_relay_keys.items.len) {
+            if (self.configured_relay_keys.items[i].eql(rk)) {
+                _ = self.configured_relay_keys.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     pub fn isConfiguredRelaySession(self: *const PeerManager, sess: *const qs.PeerSession) bool {

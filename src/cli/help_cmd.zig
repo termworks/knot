@@ -236,6 +236,23 @@ pub const ALL_GROUPS = [_]GroupDoc{
                 },
             },
             .{
+                .name = "relay",
+                .summary = "Manage persistent blind relay endpoints in 0600 state_dir/relays.json",
+                .usage = "knot m relay <ls | add <host:port> | rm <host:port>> [--json] [--system]",
+                .options = &.{
+                    .{ .flag = "ls", .desc = "List configured relays and live connection state (default)" },
+                    .{ .flag = "add HOST:PORT", .desc = "Save relay to 0600 state_dir/relays.json and dial immediately" },
+                    .{ .flag = "rm HOST:PORT", .desc = "Remove relay from state_dir/relays.json and daemon" },
+                    .{ .flag = "--json", .desc = "Emit machine-readable JSON" },
+                    .{ .flag = "--system", .desc = "Operate on system daemon relays" },
+                },
+                .examples = &.{
+                    .{ .cmd = "knot m relay add 198.51.100.10:50345", .note = "persist relay outside ~/.config and dial now" },
+                    .{ .cmd = "knot m relay ls", .note = "list relays and live connection state" },
+                    .{ .cmd = "knot m relay rm 198.51.100.10:50345", .note = "remove a saved relay" },
+                },
+            },
+            .{
                 .name = "revoke",
                 .summary = "Permanently revoke a peer and gossip the signed revocation mesh-wide",
                 .usage = "knot m revoke <peer|did> [-y|--yes] [--system]",

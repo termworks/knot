@@ -97,6 +97,10 @@ pub const Paths = struct {
         return std.fmt.allocPrint(self.allocator, "{s}/cloak.key", .{self.state_dir});
     }
 
+    pub fn relaysFile(self: *const Paths) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}/relays.json", .{self.state_dir});
+    }
+
     pub fn rosterLockFile(self: *const Paths) ![]u8 {
         return std.fmt.allocPrint(self.allocator, "{s}/roster.lock", .{self.state_dir});
     }
