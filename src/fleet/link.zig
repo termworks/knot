@@ -696,6 +696,66 @@ fn applySafeChildEnv(env_pairs: []const OwnedEnvPair) void {
     }
 }
 
+fn pathHasDir(path: []const u8, dir: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, ':');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, dir)) return true;
+    }
+    return false;
+}
+
+fn ensureUsableChildPath() void {
+    const cur = compat.getenv("PATH") orelse "";
+    var buf: [4096]u8 = undefined;
+    if (compat.fileExists("/run/current-system/sw/bin")) {
+        if (pathHasDir(cur, "/run/current-system/sw/bin")) return;
+        const home = compat.getHome();
+        const user = compat.getUserName();
+        var pos: usize = 0;
+        const append = struct {
+            fn f(dst: []u8, p: *usize, s: []const u8) void {
+                if (s.len == 0 or p.* + s.len + 2 >= dst.len) return;
+                if (p.* > 0) {
+                    dst[p.*] = ':';
+                    p.* += 1;
+                }
+                @memcpy(dst[p.* .. p.* + s.len], s);
+                p.* += s.len;
+            }
+        }.f;
+        append(&buf, &pos, "/run/wrappers/bin");
+        if (home.len > 0 and !std.mem.eql(u8, home, "/nonexistent")) {
+            var hbuf: [512]u8 = undefined;
+            if (std.fmt.bufPrint(&hbuf, "{s}/.local/bin", .{home})) |s| append(&buf, &pos, s) else |_| {}
+            if (std.fmt.bufPrint(&hbuf, "{s}/.nix-profile/bin", .{home})) |s| append(&buf, &pos, s) else |_| {}
+            if (std.fmt.bufPrint(&hbuf, "{s}/.local/state/nix/profile/bin", .{home})) |s| append(&buf, &pos, s) else |_| {}
+        }
+        if (user.len > 0) {
+            var ubuf: [256]u8 = undefined;
+            if (std.fmt.bufPrint(&ubuf, "/etc/profiles/per-user/{s}/bin", .{user})) |s| append(&buf, &pos, s) else |_| {}
+        }
+        append(&buf, &pos, "/nix/var/nix/profiles/default/bin");
+        append(&buf, &pos, "/run/current-system/sw/bin");
+        if (cur.len > 0) append(&buf, &pos, cur);
+        buf[pos] = 0;
+        _ = setenv("PATH", buf[0..pos :0], 1);
+        return;
+    }
+    if (cur.len == 0) {
+        _ = setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    }
+}
+
+fn buildLoginArgv0(shell_slice: []const u8, out: *[256]u8) [*:0]const u8 {
+    const base = std.fs.path.basename(shell_slice);
+    const use_base = if (base.len > 0) base else "sh";
+    const n = @min(use_base.len, out.len - 2);
+    out[0] = '-';
+    @memcpy(out[1 .. 1 + n], use_base[0..n]);
+    out[1 + n] = 0;
+    return out[0 .. 1 + n :0];
+}
+
 pub fn spawnExecSafe(cd: []const u8, cmd: []const u8) !SafeExecResult {
     return spawnExecSafeExt(cd, cmd, "", &.{});
 }
@@ -776,6 +836,7 @@ pub fn spawnExecSafeExt(
         privilege.dropRootInChildOrExit();
         compat.dropAllCaps();
         stripKnotSecretEnv();
+        ensureUsableChildPath();
         applySafeChildEnv(env_pairs);
         if (cd.len > 0) {
             if (linux.errno(linux.chdir(cd_buf[0..cd.len :0])) != .SUCCESS) linux.exit_group(126);
@@ -890,13 +951,25 @@ pub fn spawnPtySafeExt(
     const raw_shell = if (shell_override.len > 0 and isValidShellSpec(shell_override))
         shell_override
     else
-        (compat.getenv("SHELL") orelse "/bin/sh");
+        compat.getUserShell();
     const shell_slice = if (raw_shell.len > 0 and raw_shell.len <= 255) raw_shell else "/bin/sh";
     var shell_buf: [256]u8 = undefined;
     const slen = shell_slice.len;
     @memcpy(shell_buf[0..slen], shell_slice);
     shell_buf[slen] = 0;
+    var login_argv0_buf: [256]u8 = undefined;
+    const login_z = buildLoginArgv0(shell_slice, &login_argv0_buf);
     const sh_has_slash = std.mem.indexOfScalar(u8, shell_slice, '/') != null;
+    var home_buf: [4096]u8 = undefined;
+    var home_len: usize = 0;
+    if (cd.len == 0 and cmd.len == 0) {
+        const h = compat.getHome();
+        if (h.len > 0 and h.len < home_buf.len and !std.mem.eql(u8, h, "/nonexistent")) {
+            @memcpy(home_buf[0..h.len], h);
+            home_buf[h.len] = 0;
+            home_len = h.len;
+        }
+    }
 
     const pid_rc = linux.fork();
     if (linux.errno(pid_rc) != .SUCCESS) return error.ForkFailed;
@@ -919,21 +992,25 @@ pub fn spawnPtySafeExt(
         _ = linux.fcntl(2, posix.F.SETFD, @as(usize, 0));
         compat.closeFdsFrom(3);
         stripKnotSecretEnv();
+        ensureUsableChildPath();
+        const sh_z: [*:0]const u8 = shell_buf[0..slen :0];
+        _ = setenv("SHELL", sh_z, 1);
         if (tlen > 0) _ = setenv("TERM", term_buf[0..tlen :0], 1);
         applySafeChildEnv(env_pairs);
         if (cd.len > 0) {
             if (linux.errno(linux.chdir(cd_buf[0..cd.len :0])) != .SUCCESS) linux.exit_group(126);
+        } else if (home_len > 0) {
+            _ = linux.chdir(home_buf[0..home_len :0]);
         }
-        const sh_z: [*:0]const u8 = shell_buf[0..slen :0];
         if (cmd.len > 0) {
             const argv = [_:null]?[*:0]const u8{ sh_z, "-c", cmd_buf[0..cmd.len :0] };
             if (sh_has_slash) _ = execv(sh_z, &argv) else _ = execvp(sh_z, &argv);
             const fb_cmd = [_:null]?[*:0]const u8{ "/bin/sh", "-c", cmd_buf[0..cmd.len :0] };
             _ = execv("/bin/sh", &fb_cmd);
         } else {
-            const argv = [_:null]?[*:0]const u8{sh_z};
+            const argv = [_:null]?[*:0]const u8{login_z};
             if (sh_has_slash) _ = execv(sh_z, &argv) else _ = execvp(sh_z, &argv);
-            const fb_argv = [_:null]?[*:0]const u8{"/bin/sh"};
+            const fb_argv = [_:null]?[*:0]const u8{"-sh"};
             _ = execv("/bin/sh", &fb_argv);
         }
         linux.exit_group(127);
@@ -2042,6 +2119,7 @@ pub const ActiveShellStream = struct {
                 };
                 if (sent_fin or drain_expired) {
                     self.session.transport.closeStream(self.stream_id) catch {};
+                    if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                     self.resumable = false;
                     if (ps.attached_stream == self) ps.attached_stream = null;
                     if (self.pty_pool) |pool| pool.removeAndDestroy(ps) else ps.deinit();
@@ -2097,6 +2175,7 @@ pub const ActiveShellStream = struct {
                 };
                 if (sent_fin or drain_expired) {
                     self.session.transport.closeStream(self.stream_id) catch {};
+                    if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                     self.mode = .done;
                 }
             }
@@ -4455,4 +4534,13 @@ test "hardening: Osc44xxxFilter strips obfuscated OSC 44xxx while preserving ANS
     try std.testing.expectEqualStrings("ABCDEFG\xc0HIJK44401;event;splice1\x07L401;event;splice2\x07M\xc2\x804401;event;badprefix\x07NO]44401;event;escsplice1\x07P]44401;event;escsplice2\x07Q]44401;event;escsplice3\x07R\x1b]52;c;ok\x07\x1b[32mgreen\x1b[0m \xe2\x80\x9d44", out);
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b]44") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b]4") == null);
+}
+
+test "buildLoginArgv0 and pathHasDir" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("-oslo", std.mem.span(buildLoginArgv0("/run/current-system/sw/bin/oslo", &buf)));
+    try std.testing.expectEqualStrings("-zsh", std.mem.span(buildLoginArgv0("zsh", &buf)));
+    try std.testing.expect(pathHasDir("/usr/bin:/run/current-system/sw/bin:/bin", "/run/current-system/sw/bin"));
+    try std.testing.expect(!pathHasDir("/usr/bin:/bin", "/run/current-system/sw/bin"));
+    try std.testing.expect(compat.getUserShell().len > 0);
 }

@@ -79,6 +79,36 @@ pub fn getHome() []const u8 {
     return "/nonexistent";
 }
 
+pub fn getUserName() []const u8 {
+    if (getpwuid(getUid())) |pw| {
+        if (pw.pw_name) |name| {
+            const s = std.mem.span(name);
+            if (s.len > 0) return s;
+        }
+    }
+    if (getenv("USER")) |u| {
+        if (u.len > 0) return u;
+    }
+    return "";
+}
+
+pub fn getUserShell() []const u8 {
+    if (getpwuid(getUid())) |pw| {
+        if (pw.pw_shell) |sh| {
+            const s = std.mem.span(sh);
+            if (s.len > 0 and !std.mem.endsWith(u8, s, "nologin") and !std.mem.endsWith(u8, s, "/false")) {
+                return s;
+            }
+        }
+    }
+    if (getenv("SHELL")) |sh| {
+        if (sh.len > 0 and !std.mem.endsWith(u8, sh, "nologin") and !std.mem.endsWith(u8, sh, "/false")) {
+            return sh;
+        }
+    }
+    return "/bin/sh";
+}
+
 pub fn realpathAlloc(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
     var in_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len == 0 or path.len >= in_buf.len) return null;
