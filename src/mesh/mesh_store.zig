@@ -313,6 +313,16 @@ pub const MeshStore = struct {
         id: *const identity_mod.NodeIdentity,
         self_alias: []const u8,
     ) !MeshStore {
+        return initInMemoryWithRole(allocator, id, self_alias, self_alias, .admin);
+    }
+
+    pub fn initInMemoryWithRole(
+        allocator: std.mem.Allocator,
+        id: *const identity_mod.NodeIdentity,
+        self_alias: []const u8,
+        founder_name: []const u8,
+        founder_role: config_mod.NodeRole,
+    ) !MeshStore {
         const personal_id = computeMeshId(id.did, &id.pq_pub_bytes);
         var store = MeshStore{
             .allocator = allocator,
@@ -324,9 +334,11 @@ pub const MeshStore = struct {
         errdefer store.deinit();
 
         const alias_use = if (isValidMeshAlias(self_alias)) self_alias else "self";
-        const ctx = try store.createMeshContext(&personal_id, alias_use, true, &.{"*"}, compat.nowSec());
+        const name_use = if (founder_name.len > 0 and wire.isSafePeerName(founder_name, 64)) founder_name else alias_use;
+        const caps: []const []const u8 = if (founder_role == .relay) &.{} else &.{"*"};
+        const ctx = try store.createMeshContext(&personal_id, alias_use, true, caps, compat.nowSec());
         errdefer ctx.deinit(allocator);
-        try seedPersonalFounderAttestation(allocator, ctx, id, alias_use);
+        try seedPersonalFounderAttestation(allocator, ctx, id, name_use, founder_role);
         try store.meshes.append(allocator, ctx);
         return store;
     }
@@ -336,6 +348,7 @@ pub const MeshStore = struct {
         ctx: *MeshContext,
         id: *const identity_mod.NodeIdentity,
         name: []const u8,
+        founder_role: config_mod.NodeRole,
     ) !void {
         if (ctx.roster.attestations.items.len > 0) return;
         var att = try ctx.roster.issue(id, .{
@@ -343,7 +356,7 @@ pub const MeshStore = struct {
             .subject_did = id.did,
             .subject_pq_pub = id.pq_pub_bytes,
             .subject_name = name,
-            .role = .admin,
+            .role = if (founder_role == .relay) .relay else .admin,
             .overlay_ipv4 = id.overlayIpv4Str(),
             .overlay_ipv6 = id.overlayIpv6Str(),
         });
@@ -355,6 +368,17 @@ pub const MeshStore = struct {
         paths: *const paths_mod.Paths,
         id: *const identity_mod.NodeIdentity,
         self_alias: []const u8,
+    ) !MeshStore {
+        return loadOrInitWithRole(allocator, paths, id, self_alias, self_alias, .admin);
+    }
+
+    pub fn loadOrInitWithRole(
+        allocator: std.mem.Allocator,
+        paths: *const paths_mod.Paths,
+        id: *const identity_mod.NodeIdentity,
+        self_alias: []const u8,
+        founder_name: []const u8,
+        founder_role: config_mod.NodeRole,
     ) !MeshStore {
         try paths.ensureStateDirs();
         const personal_id = computeMeshId(id.did, &id.pq_pub_bytes);
@@ -415,14 +439,17 @@ pub const MeshStore = struct {
         // Ensure the node's personal mesh always exists and is never empty/bootstrappable.
         if (store.findMeshByIdMut(&personal_id)) |pm| {
             if (pm.roster.attestations.items.len == 0) {
-                try seedPersonalFounderAttestation(allocator, pm, id, pm.alias);
+                const name_use = if (founder_name.len > 0 and wire.isSafePeerName(founder_name, 64)) founder_name else pm.alias;
+                try seedPersonalFounderAttestation(allocator, pm, id, name_use, founder_role);
                 try store.save();
             }
         } else {
             const alias_use = if (isValidMeshAlias(self_alias)) self_alias else "self";
-            const ctx = try store.createMeshContext(&personal_id, alias_use, true, &.{"*"}, compat.nowSec());
+            const name_use = if (founder_name.len > 0 and wire.isSafePeerName(founder_name, 64)) founder_name else alias_use;
+            const caps: []const []const u8 = if (founder_role == .relay) &.{} else &.{"*"};
+            const ctx = try store.createMeshContext(&personal_id, alias_use, true, caps, compat.nowSec());
             errdefer ctx.deinit(allocator);
-            try seedPersonalFounderAttestation(allocator, ctx, id, alias_use);
+            try seedPersonalFounderAttestation(allocator, ctx, id, name_use, founder_role);
             try store.meshes.insert(allocator, 0, ctx);
             try store.save();
         }
@@ -661,7 +688,8 @@ pub const MeshStore = struct {
         var rand_salt: [8]u8 = undefined;
         compat.randomBytes(&rand_salt);
         const mid = computeOwnedMeshId(id.did, &id.pq_pub_bytes, &rand_salt);
-        const ctx = try self.createMeshContext(&mid, alias, true, &.{"*"}, compat.nowSec());
+        const caps: []const []const u8 = if (role == .relay) &.{} else &.{"*"};
+        const ctx = try self.createMeshContext(&mid, alias, true, caps, compat.nowSec());
         errdefer ctx.deinit(self.allocator);
         var att = try ctx.roster.issue(id, .{
             .action = .trust,

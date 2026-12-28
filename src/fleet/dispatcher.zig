@@ -2362,3 +2362,165 @@ test "blind E2E chained hop (--mode e2e) via dual-signed IntroToken" {
     }
     try std.testing.expect(mgr_core.findSessionByDid(id_bob.did) == null);
 }
+
+test "cloaked relay bootstrap -> admin invite -> peer 0xD2 blind rendezvous" {
+    const allocator = std.testing.allocator;
+
+    var cloak_key: [wire.CLOAK_KEY_LEN]u8 = undefined;
+    for (&cloak_key, 0..) |*b, idx| b.* = @intCast((idx * 17 + 0x5a) & 0xff);
+
+    var id_gate = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x91));
+    defer id_gate.deinit();
+    var id_core = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x92));
+    defer id_core.deinit();
+    var id_tron = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x93));
+    defer id_tron.deinit();
+
+    var ms_gate = try mesh_store_mod.MeshStore.initInMemoryWithRole(allocator, &id_gate, "self", "gate", .relay);
+    defer ms_gate.deinit();
+    var ms_core = try mesh_store_mod.MeshStore.initInMemoryWithRole(allocator, &id_core, "self", "core", .admin);
+    defer ms_core.deinit();
+    var ms_tron = try mesh_store_mod.MeshStore.initInMemoryWithRole(allocator, &id_tron, "self", "tron", .admin);
+    defer ms_tron.deinit();
+
+    // Relay personal mesh seeds founder with role=relay, name="gate", and empty host_cap.
+    const gate_self = ms_gate.personalMesh().roster.findPeerByDid(id_gate.did).?;
+    try std.testing.expectEqual(config_mod.NodeRole.relay, gate_self.role);
+    try std.testing.expectEqualStrings("gate", gate_self.name);
+    try std.testing.expectEqual(@as(usize, 0), ms_gate.personalMesh().host_cap.items.len);
+
+    var cfg_gate = try makeSlice2Config(allocator, "gate");
+    defer cfg_gate.deinit();
+    cfg_gate.node_role = .relay;
+    cfg_gate.cloak_key = cloak_key;
+
+    var cfg_core = try makeSlice2Config(allocator, "core");
+    defer cfg_core.deinit();
+    cfg_core.node_role = .admin;
+
+    var cfg_tron = try makeSlice2Config(allocator, "tron");
+    defer cfg_tron.deinit();
+    cfg_tron.node_role = .peer;
+
+    var mgr_gate = try peer_mgr.PeerManager.init(allocator, &id_gate, &cfg_gate, &ms_gate.personalMesh().roster, &ms_gate.personalMesh().invites, "127.0.0.1:0");
+    defer mgr_gate.deinit();
+    mgr_gate.mesh_store = &ms_gate;
+    var disp_gate = StreamDispatcher.init(allocator);
+    defer disp_gate.deinit();
+    disp_gate.attach(&mgr_gate);
+
+    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.personalMesh().roster, &ms_core.personalMesh().invites, "127.0.0.1:0");
+    defer mgr_core.deinit();
+    mgr_core.mesh_store = &ms_core;
+    var disp_core = StreamDispatcher.init(allocator);
+    defer disp_core.deinit();
+    disp_core.attach(&mgr_core);
+
+    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.personalMesh().roster, &ms_tron.personalMesh().invites, "127.0.0.1:0");
+    defer mgr_tron.deinit();
+    mgr_tron.mesh_store = &ms_tron;
+    var disp_tron = StreamDispatcher.init(allocator);
+    defer disp_tron.deinit();
+    disp_tron.attach(&mgr_tron);
+
+    const gate_addr = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_gate.bound_port});
+    defer allocator.free(gate_addr);
+
+    // Gate mints one-shot bootstrap admin invite for core with cloak key and self as relay.
+    var tok_gc = try invite_mod.mintInvite(allocator, &id_gate, .{
+        .mesh_id = ms_gate.personalMesh().id,
+        .mesh_name = "main",
+        .inviter_addr = gate_addr,
+        .relay_addr = gate_addr,
+        .name = "core",
+        .role = .admin,
+        .cloak_key = cloak_key,
+    });
+    defer tok_gc.deinit(allocator);
+    try ms_gate.personalMesh().invites.add(try tok_gc.clone(allocator));
+
+    const NodeCtx = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+
+    var stop_gate = std.atomic.Value(bool).init(false);
+    var gate_ctx = NodeCtx{ .mgr = &mgr_gate, .disp = &disp_gate, .stop = &stop_gate };
+    const th_gate: ?std.Thread = try std.Thread.spawn(.{}, NodeCtx.run, .{&gate_ctx});
+    defer if (th_gate) |t| {
+        stop_gate.store(true, .release);
+        t.join();
+    };
+
+    // Uncloaked core joins gate's bootstrap invite and auto-enables the cloak.
+    var j_gc = try mgr_core.joinWithInviteHostCap(&tok_gc, "main", &.{"*"}, 4000);
+    defer j_gc.deinit(allocator);
+    try std.testing.expect(!j_gc.via_relay);
+    try std.testing.expect(mgr_core.cloak_key != null);
+    try std.testing.expectEqualSlices(u8, &cloak_key, &mgr_core.cloak_key.?);
+    disp_core.ice_mgr.cloak_key = mgr_core.cloak_key;
+    disp_core.relay_service.cloak_key = mgr_core.cloak_key;
+
+    try cfg_core.relays.append(allocator, try allocator.dupe(u8, gate_addr));
+    mgr_core.addConfiguredRelayKey(gate_addr);
+    try ms_core.setDefaultMesh("main");
+
+    const core_main = ms_core.findMeshMut("main").?;
+    const gate_in_core = core_main.roster.findPeerByDid(id_gate.did).?;
+    try std.testing.expectEqual(config_mod.NodeRole.relay, gate_in_core.role);
+    try std.testing.expectEqualStrings("gate", gate_in_core.name);
+    const core_in_core = core_main.roster.findPeerByDid(id_core.did).?;
+    try std.testing.expectEqual(config_mod.NodeRole.admin, core_in_core.role);
+
+    // Core sets admin policy and mints an invite for tron with unreachable inviter_addr + gate relay.
+    try mgr_core.setPolicyInMesh("main", .{
+        .id = "allow:role_admin->_",
+        .src = "role:admin",
+        .dst = "*",
+        .both = false,
+        .allow = &.{ "shell", "exec", "cp" },
+    });
+    var tok_ct = try invite_mod.mintInvite(allocator, &id_core, .{
+        .mesh_id = core_main.id,
+        .mesh_name = "main",
+        .inviter_addr = "127.0.0.1:1",
+        .relay_addr = gate_addr,
+        .name = "tron",
+        .role = .peer,
+        .cloak_key = cloak_key,
+    });
+    defer tok_ct.deinit(allocator);
+    try core_main.invites.add(try tok_ct.clone(allocator));
+    disp_core.relay_client.syncInvitesNow();
+
+    var stop_core = std.atomic.Value(bool).init(false);
+    var core_ctx = NodeCtx{ .mgr = &mgr_core, .disp = &disp_core, .stop = &stop_core };
+    const th_core_rel = try std.Thread.spawn(.{}, NodeCtx.run, .{&core_ctx});
+    defer {
+        stop_core.store(true, .release);
+        th_core_rel.join();
+    }
+
+    // Wait briefly so core registers invite_ready on gate.
+    compat.sleepMs(250);
+
+    // Uncloaked tron joins core via gate's cloaked 0xD2 blind rendezvous.
+    var j_ct = try mgr_tron.joinWithInviteHostCap(&tok_ct, "main", &.{"*"}, 5000);
+    defer j_ct.deinit(allocator);
+    try std.testing.expect(j_ct.via_relay);
+    try std.testing.expect(mgr_tron.cloak_key != null);
+    try std.testing.expectEqualSlices(u8, &cloak_key, &mgr_tron.cloak_key.?);
+
+    const tron_main = ms_tron.findMesh("main").?;
+    try std.testing.expectEqual(config_mod.NodeRole.relay, tron_main.roster.findPeerByDid(id_gate.did).?.role);
+    try std.testing.expectEqual(config_mod.NodeRole.admin, tron_main.roster.findPeerByDid(id_core.did).?.role);
+    try std.testing.expectEqual(config_mod.NodeRole.peer, tron_main.roster.findPeerByDid(id_tron.did).?.role);
+    try std.testing.expect(tron_main.roster.policies.items.len >= 1);
+}

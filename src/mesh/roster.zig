@@ -1327,7 +1327,7 @@ pub const Roster = struct {
         return false;
     }
 
-    fn hasAnyAdmin(self: *const Roster) bool {
+    pub fn hasAnyAdmin(self: *const Roster) bool {
         for (self.peers.items) |p| {
             if (p.role == .admin and p.status != .revoked) return true;
         }
@@ -1606,7 +1606,7 @@ pub const Roster = struct {
                 break :blk (self.peers.items.len == 0 and is_bootstrap) or std.mem.eql(u8, att.issuer_did, self.self_did);
             };
 
-            if (issuer_is_admin and att.seq >= self.next_seq and att.seq < MAX_SEQ) {
+            if ((issuer_is_admin or bootstrap_relay_ok) and att.seq >= self.next_seq and att.seq < MAX_SEQ) {
                 self.next_seq = att.seq + 1;
             }
 
