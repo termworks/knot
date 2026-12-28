@@ -1762,21 +1762,21 @@ test "multi-mesh isolation and sovereign host_cap enforcement" {
     var ms_bob = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_bob, "self");
     defer ms_bob.deinit();
 
-    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.defaultMesh().roster, &ms_core.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.defaultMesh().?.roster, &ms_core.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_core.deinit();
     mgr_core.mesh_store = &ms_core;
     var disp_core = StreamDispatcher.init(allocator);
     defer disp_core.deinit();
     disp_core.attach(&mgr_core);
 
-    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.defaultMesh().roster, &ms_tron.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.defaultMesh().?.roster, &ms_tron.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_tron.deinit();
     mgr_tron.mesh_store = &ms_tron;
     var disp_tron = StreamDispatcher.init(allocator);
     defer disp_tron.deinit();
     disp_tron.attach(&mgr_tron);
 
-    var mgr_bob = try peer_mgr.PeerManager.init(allocator, &id_bob, &cfg_bob, &ms_bob.defaultMesh().roster, &ms_bob.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_bob = try peer_mgr.PeerManager.init(allocator, &id_bob, &cfg_bob, &ms_bob.defaultMesh().?.roster, &ms_bob.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_bob.deinit();
     mgr_bob.mesh_store = &ms_bob;
     var disp_bob = StreamDispatcher.init(allocator);
@@ -1902,28 +1902,28 @@ test "4-node invisible bastion proxy chain (core -> tron -> bob -> pi) with pinn
     var ms_pi = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_pi, "self");
     defer ms_pi.deinit();
 
-    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.defaultMesh().roster, &ms_core.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.defaultMesh().?.roster, &ms_core.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_core.deinit();
     mgr_core.mesh_store = &ms_core;
     var disp_core = StreamDispatcher.init(allocator);
     defer disp_core.deinit();
     disp_core.attach(&mgr_core);
 
-    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.defaultMesh().roster, &ms_tron.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.defaultMesh().?.roster, &ms_tron.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_tron.deinit();
     mgr_tron.mesh_store = &ms_tron;
     var disp_tron = StreamDispatcher.init(allocator);
     defer disp_tron.deinit();
     disp_tron.attach(&mgr_tron);
 
-    var mgr_bob = try peer_mgr.PeerManager.init(allocator, &id_bob, &cfg_bob, &ms_bob.defaultMesh().roster, &ms_bob.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_bob = try peer_mgr.PeerManager.init(allocator, &id_bob, &cfg_bob, &ms_bob.defaultMesh().?.roster, &ms_bob.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_bob.deinit();
     mgr_bob.mesh_store = &ms_bob;
     var disp_bob = StreamDispatcher.init(allocator);
     defer disp_bob.deinit();
     disp_bob.attach(&mgr_bob);
 
-    var mgr_pi = try peer_mgr.PeerManager.init(allocator, &id_pi, &cfg_pi, &ms_pi.defaultMesh().roster, &ms_pi.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_pi = try peer_mgr.PeerManager.init(allocator, &id_pi, &cfg_pi, &ms_pi.defaultMesh().?.roster, &ms_pi.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_pi.deinit();
     mgr_pi.mesh_store = &ms_pi;
     var disp_pi = StreamDispatcher.init(allocator);
@@ -2163,21 +2163,21 @@ test "blind E2E chained hop (--mode e2e) via dual-signed IntroToken" {
     var ms_bob = try mesh_store_mod.MeshStore.initInMemory(allocator, &id_bob, "self");
     defer ms_bob.deinit();
 
-    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.defaultMesh().roster, &ms_core.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_core = try peer_mgr.PeerManager.init(allocator, &id_core, &cfg_core, &ms_core.defaultMesh().?.roster, &ms_core.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_core.deinit();
     mgr_core.mesh_store = &ms_core;
     var disp_core = StreamDispatcher.init(allocator);
     defer disp_core.deinit();
     disp_core.attach(&mgr_core);
 
-    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.defaultMesh().roster, &ms_tron.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_tron = try peer_mgr.PeerManager.init(allocator, &id_tron, &cfg_tron, &ms_tron.defaultMesh().?.roster, &ms_tron.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_tron.deinit();
     mgr_tron.mesh_store = &ms_tron;
     var disp_tron = StreamDispatcher.init(allocator);
     defer disp_tron.deinit();
     disp_tron.attach(&mgr_tron);
 
-    var mgr_bob = try peer_mgr.PeerManager.init(allocator, &id_bob, &cfg_bob, &ms_bob.defaultMesh().roster, &ms_bob.defaultMesh().invites, "127.0.0.1:0");
+    var mgr_bob = try peer_mgr.PeerManager.init(allocator, &id_bob, &cfg_bob, &ms_bob.defaultMesh().?.roster, &ms_bob.defaultMesh().?.invites, "127.0.0.1:0");
     defer mgr_bob.deinit();
     mgr_bob.mesh_store = &ms_bob;
     var disp_bob = StreamDispatcher.init(allocator);

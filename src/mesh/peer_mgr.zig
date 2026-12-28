@@ -55,6 +55,8 @@ pub const PeerManager = struct {
     config: *const config_mod.Config,
     roster: *roster_mod.Roster,
     invites: *invite_mod.InviteStore,
+    fallback_roster: *roster_mod.Roster,
+    fallback_invites: *invite_mod.InviteStore,
     mesh_store: ?*mesh_store_mod.MeshStore = null,
     active_join_mesh_id: ?[]const u8 = null,
     active_join_inviter_did: ?[]const u8 = null,
@@ -158,6 +160,8 @@ pub const PeerManager = struct {
             .config = cfg,
             .roster = roster,
             .invites = invites,
+            .fallback_roster = roster,
+            .fallback_invites = invites,
             .udp_fd = bound.fd,
             .bound_port = bound.bound_port,
             .listen_addr = listen_str,
@@ -296,11 +300,17 @@ pub const PeerManager = struct {
 
     pub fn syncDefaultMeshPointers(self: *PeerManager) void {
         const ms = self.mesh_store orelse return;
-        const def = ms.defaultMesh();
-        self.roster = &def.roster;
-        self.invites = &def.invites;
-        self.roster_path = def.roster_path;
-        self.invites_path = def.invites_path;
+        if (ms.defaultMesh()) |def| {
+            self.roster = &def.roster;
+            self.invites = &def.invites;
+            self.roster_path = def.roster_path;
+            self.invites_path = def.invites_path;
+        } else {
+            self.roster = self.fallback_roster;
+            self.invites = self.fallback_invites;
+            self.roster_path = null;
+            self.invites_path = null;
+        }
         self.invites_mtime_sec = 0;
         self.invites_mtime_nsec = 0;
         self.invites_size = 0;
@@ -1513,7 +1523,10 @@ pub const PeerManager = struct {
 
     fn resolveTargetRoster(self: *PeerManager, mesh_q: ?[]const u8) !*roster_mod.Roster {
         if (self.mesh_store) |ms| {
-            const m = if (mesh_q) |q| (if (q.len > 0) (ms.findMeshMut(q) orelse return error.MeshNotFound) else ms.defaultMesh()) else ms.defaultMesh();
+            const m = if (mesh_q) |q|
+                (if (q.len > 0) (ms.findMeshMut(q) orelse return error.MeshNotFound) else (ms.defaultMesh() orelse return error.NoMeshConfigured))
+            else
+                (ms.defaultMesh() orelse return error.NoMeshConfigured);
             return &m.roster;
         }
         return self.roster;
@@ -1540,7 +1553,7 @@ pub const PeerManager = struct {
                     },
                     else => {},
                 }
-                const dm = ms.defaultMesh();
+                const dm = ms.defaultMesh() orelse return error.NoMeshConfigured;
                 resolved_mesh = dm;
                 break :blk &dm.roster;
             }

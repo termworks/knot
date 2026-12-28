@@ -866,24 +866,37 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
     const founder_role: config_mod.NodeRole = if (rt.config.node_role == .relay) .relay else .admin;
     var ms = if (ephemeral)
-        try mesh_store_mod.MeshStore.initInMemoryWithRole(allocator, &id, "self", rt.config.node_name, founder_role)
+        try mesh_store_mod.MeshStore.initInMemoryWithRole(allocator, &id, "", rt.config.node_name, founder_role)
     else
-        try mesh_store_mod.MeshStore.loadOrInitWithRole(allocator, &p, &id, "self", rt.config.node_name, founder_role);
+        try mesh_store_mod.MeshStore.loadOrInitWithRole(allocator, &p, &id, "", rt.config.node_name, founder_role);
     defer ms.deinit();
     defer if (!ephemeral) {
         ms.save() catch {};
     };
 
+    var fallback_roster = try roster_mod.Roster.init(allocator, id.did);
+    defer fallback_roster.deinit();
+    var fallback_invites = invite_mod.InviteStore.init(allocator);
+    defer fallback_invites.deinit();
     const def_mesh = ms.defaultMesh();
     const cloak_path = if (!ephemeral) try p.cloakKeyFile() else null;
     defer if (cloak_path) |cp| allocator.free(cp);
     const relays_path = if (!ephemeral) try p.relaysFile() else null;
     defer if (relays_path) |rp| allocator.free(rp);
-    var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &def_mesh.roster, &def_mesh.invites, parsed.getValue("listen"));
+    var mgr = try peer_mgr.PeerManager.init(
+        allocator,
+        &id,
+        &rt.config,
+        if (def_mesh) |dm| &dm.roster else &fallback_roster,
+        if (def_mesh) |dm| &dm.invites else &fallback_invites,
+        parsed.getValue("listen"),
+    );
     defer mgr.deinit();
+    mgr.fallback_roster = &fallback_roster;
+    mgr.fallback_invites = &fallback_invites;
     mgr.mesh_store = &ms;
-    mgr.roster_path = def_mesh.roster_path;
-    mgr.invites_path = def_mesh.invites_path;
+    mgr.roster_path = if (def_mesh) |dm| dm.roster_path else null;
+    mgr.invites_path = if (def_mesh) |dm| dm.invites_path else null;
     mgr.cloak_key_path = cloak_path;
     mgr.relays_path = relays_path;
 
@@ -1734,6 +1747,7 @@ pub fn dispatchIpcRequest(
         const ms = mgr.mesh_store orelse return error.MultiMeshUnavailable;
         const name = if (arg_v) |a| (if (a == .string) a.string else if (a == .object) (getStr(a.object, "name") orelse "") else "") else "";
         const m = try ms.createOwnedMesh(name, mgr.identity, rt.config.node_name, rt.config.node_role, rt.config.tags.items);
+        mgr.syncDefaultMeshPointers();
         events.push("mesh", m.alias, "created owned mesh");
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -1936,7 +1950,7 @@ pub fn dispatchIpcRequest(
             if (req_mesh) |mq| if (mq.len > 0) {
                 break :blk ms.findMeshMut(mq) orelse return error.MeshNotFound;
             };
-            break :blk ms.defaultMesh();
+            break :blk ms.defaultMesh() orelse return error.NoMeshConfigured;
         } else null;
         const target_roster: *const roster_mod.Roster = if (target_mesh) |tm| &tm.roster else mgr.roster;
         if (rt.config.node_role == .relay) {
@@ -2048,18 +2062,19 @@ pub fn dispatchIpcRequest(
     }
     if (std.mem.eql(u8, call_name, "admin.policy.list")) {
         const mesh_q: ?[]const u8 = if (arg_v) |a| (if (a == .string) a.string else if (a == .object) getStr(a.object, "mesh") else null) else null;
-        const target_roster: *const roster_mod.Roster = if (mgr.mesh_store) |ms| blk: {
+        const target_roster: ?*const roster_mod.Roster = if (mgr.mesh_store) |ms| blk: {
             if (mesh_q) |mq| if (mq.len > 0) {
                 const m = ms.findMesh(mq) orelse return error.MeshNotFound;
                 break :blk &m.roster;
             };
-            break :blk &ms.defaultMesh().roster;
+            break :blk if (ms.defaultMesh()) |dm| &dm.roster else null;
         } else mgr.roster;
+        if (target_roster == null) return allocator.dupe(u8, "{\"ok\":true,\"n\":1,\"result\":[[]]}");
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         var nbuf: [32]u8 = undefined;
         try out.appendSlice(allocator, "{\"ok\":true,\"n\":1,\"result\":[[");
-        for (target_roster.policies.items, 0..) |pol, idx| {
+        for (target_roster.?.policies.items, 0..) |pol, idx| {
             if (idx > 0) try out.append(allocator, ',');
             try out.appendSlice(allocator, "{\"id\":");
             try wire.jsonEscapeAppend(allocator, &out, pol.id);
@@ -2189,6 +2204,7 @@ pub fn dispatchIpcRequest(
         if (!tok.verify(allocator)) return error.InvalidInviteSignature;
         var jres = try mgr.joinWithInviteHostCap(&tok, alias_opt orelse "", host_cap_list.items, 6000);
         defer jres.deinit(allocator);
+        mgr.syncDefaultMeshPointers();
         if (tok.cloak_key) |ck| {
             disp.ice_mgr.cloak_key = mgr.cloak_key;
             disp.relay_service.cloak_key = mgr.cloak_key;
@@ -2660,7 +2676,7 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
     const status_role: config_mod.NodeRole = if (rt.config.node_role == .relay) .relay else .admin;
-    var ms = try mesh_store_mod.MeshStore.loadOrInitWithRole(allocator, &p, &id, "self", rt.config.node_name, status_role);
+    var ms = try mesh_store_mod.MeshStore.loadOrInitWithRole(allocator, &p, &id, "", rt.config.node_name, status_role);
     defer ms.deinit();
     var total_peers: usize = 0;
     for (ms.meshes.items) |m| total_peers += m.roster.peers.items.len;

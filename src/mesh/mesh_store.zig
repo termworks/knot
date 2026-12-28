@@ -329,17 +329,19 @@ pub const MeshStore = struct {
             .self_did = try allocator.dupe(u8, id.did),
             .self_pq_pub_bytes = id.pq_pub_bytes,
             .self_pq_pub_b64 = try allocator.dupe(u8, id.pq_pub_b64),
-            .default_mesh_id = try allocator.dupe(u8, &personal_id),
+            .default_mesh_id = try allocator.dupe(u8, if (self_alias.len > 0) &personal_id else ""),
         };
         errdefer store.deinit();
 
-        const alias_use = if (isValidMeshAlias(self_alias)) self_alias else "self";
-        const name_use = if (founder_name.len > 0 and wire.isSafePeerName(founder_name, 64)) founder_name else alias_use;
-        const caps: []const []const u8 = if (founder_role == .relay) &.{} else &.{"*"};
-        const ctx = try store.createMeshContext(&personal_id, alias_use, true, caps, compat.nowSec());
-        errdefer ctx.deinit(allocator);
-        try seedPersonalFounderAttestation(allocator, ctx, id, name_use, founder_role);
-        try store.meshes.append(allocator, ctx);
+        if (self_alias.len > 0) {
+            const alias_use = if (isValidMeshAlias(self_alias)) self_alias else "self";
+            const name_use = if (founder_name.len > 0 and wire.isSafePeerName(founder_name, 64)) founder_name else alias_use;
+            const caps: []const []const u8 = if (founder_role == .relay) &.{} else &.{"*"};
+            const ctx = try store.createMeshContext(&personal_id, alias_use, true, caps, compat.nowSec());
+            errdefer ctx.deinit(allocator);
+            try seedPersonalFounderAttestation(allocator, ctx, id, name_use, founder_role);
+            try store.meshes.append(allocator, ctx);
+        }
         return store;
     }
 
@@ -380,15 +382,15 @@ pub const MeshStore = struct {
         founder_name: []const u8,
         founder_role: config_mod.NodeRole,
     ) !MeshStore {
+        _ = self_alias;
         try paths.ensureStateDirs();
-        const personal_id = computeMeshId(id.did, &id.pq_pub_bytes);
         var store = MeshStore{
             .allocator = allocator,
             .self_did = try allocator.dupe(u8, id.did),
             .self_pq_pub_bytes = id.pq_pub_bytes,
             .self_pq_pub_b64 = try allocator.dupe(u8, id.pq_pub_b64),
             .state_dir = try allocator.dupe(u8, paths.state_dir),
-            .default_mesh_id = try allocator.dupe(u8, &personal_id),
+            .default_mesh_id = try allocator.dupe(u8, ""),
         };
         errdefer store.deinit();
 
@@ -436,23 +438,20 @@ pub const MeshStore = struct {
             }
         }
 
-        // Ensure the node's personal mesh always exists and is never empty/bootstrappable.
-        if (store.findMeshByIdMut(&personal_id)) |pm| {
-            if (pm.roster.attestations.items.len == 0) {
-                const name_use = if (founder_name.len > 0 and wire.isSafePeerName(founder_name, 64)) founder_name else pm.alias;
-                try seedPersonalFounderAttestation(allocator, pm, id, name_use, founder_role);
-                try store.save();
+        // Repair any owned mesh whose roster is empty and normalize default_mesh_id.
+        var dirty = false;
+        for (store.meshes.items) |m| {
+            if (m.owned and m.roster.attestations.items.len == 0) {
+                const name_use = if (founder_name.len > 0 and wire.isSafePeerName(founder_name, 64)) founder_name else m.alias;
+                try seedPersonalFounderAttestation(allocator, m, id, name_use, founder_role);
+                dirty = true;
             }
-        } else {
-            const alias_use = if (isValidMeshAlias(self_alias)) self_alias else "self";
-            const name_use = if (founder_name.len > 0 and wire.isSafePeerName(founder_name, 64)) founder_name else alias_use;
-            const caps: []const []const u8 = if (founder_role == .relay) &.{} else &.{"*"};
-            const ctx = try store.createMeshContext(&personal_id, alias_use, true, caps, compat.nowSec());
-            errdefer ctx.deinit(allocator);
-            try seedPersonalFounderAttestation(allocator, ctx, id, name_use, founder_role);
-            try store.meshes.insert(allocator, 0, ctx);
-            try store.save();
         }
+        if (store.findMeshById(store.default_mesh_id) == null) {
+            allocator.free(store.default_mesh_id);
+            store.default_mesh_id = try allocator.dupe(u8, if (store.meshes.items.len > 0) store.meshes.items[0].id else "");
+        }
+        if (dirty) try store.save();
         return store;
     }
 
@@ -593,15 +592,20 @@ pub const MeshStore = struct {
         for (self.meshes.items) |m| try m.save(self.allocator);
     }
 
-    pub fn personalMesh(self: *MeshStore) *MeshContext {
+    pub fn personalMeshOpt(self: *MeshStore) ?*MeshContext {
         const pid = computeMeshId(self.self_did, &self.self_pq_pub_bytes);
-        if (self.findMeshMut(&pid)) |m| return m;
+        return self.findMeshMut(&pid);
+    }
+
+    pub fn personalMesh(self: *MeshStore) *MeshContext {
+        if (self.personalMeshOpt()) |m| return m;
         return self.meshes.items[0];
     }
 
-    pub fn defaultMesh(self: *MeshStore) *MeshContext {
+    pub fn defaultMesh(self: *MeshStore) ?*MeshContext {
         if (self.findMeshMut(self.default_mesh_id)) |m| return m;
-        return self.personalMesh();
+        if (self.meshes.items.len > 0) return self.meshes.items[0];
+        return null;
     }
 
     pub fn findMeshById(self: *const MeshStore, id: []const u8) ?*const MeshContext {
@@ -670,6 +674,10 @@ pub const MeshStore = struct {
         defer self.allocator.free(uniq_alias);
         const ctx = try self.createMeshContext(mesh_id, uniq_alias, false, host_cap, compat.nowSec());
         try self.meshes.append(self.allocator, ctx);
+        if (self.default_mesh_id.len == 0 or self.findMeshById(self.default_mesh_id) == null) {
+            self.allocator.free(self.default_mesh_id);
+            self.default_mesh_id = try self.allocator.dupe(u8, ctx.id);
+        }
         try self.save();
         return ctx;
     }
@@ -703,6 +711,10 @@ pub const MeshStore = struct {
         });
         att.deinit(self.allocator);
         try self.meshes.append(self.allocator, ctx);
+        if (self.default_mesh_id.len == 0 or self.findMeshById(self.default_mesh_id) == null) {
+            self.allocator.free(self.default_mesh_id);
+            self.default_mesh_id = try self.allocator.dupe(u8, ctx.id);
+        }
         try self.save();
         return ctx;
     }
@@ -730,16 +742,11 @@ pub const MeshStore = struct {
     }
 
     pub fn leaveMesh(self: *MeshStore, query: []const u8) ![]u8 {
-        const personal_id = computeMeshId(self.self_did, &self.self_pq_pub_bytes);
         for (self.meshes.items, 0..) |m, idx| {
             if (std.mem.eql(u8, m.id, query) or std.mem.eql(u8, m.alias, query)) {
-                if (std.mem.eql(u8, m.id, &personal_id)) return error.CannotLeavePersonalMesh;
                 const removed_id = try self.allocator.dupe(u8, m.id);
                 errdefer self.allocator.free(removed_id);
-                if (std.mem.eql(u8, self.default_mesh_id, m.id)) {
-                    self.allocator.free(self.default_mesh_id);
-                    self.default_mesh_id = try self.allocator.dupe(u8, &personal_id);
-                }
+                const was_default = std.mem.eql(u8, self.default_mesh_id, m.id);
                 if (self.state_dir) |sd| {
                     if (wire.isStrictHex(m.id, 16, 16)) {
                         const mdir = std.fmt.allocPrint(self.allocator, "{s}/meshes/{s}", .{ sd, m.id }) catch null;
@@ -776,6 +783,10 @@ pub const MeshStore = struct {
                 }
                 m.deinit(self.allocator);
                 _ = self.meshes.orderedRemove(idx);
+                if (was_default) {
+                    self.allocator.free(self.default_mesh_id);
+                    self.default_mesh_id = try self.allocator.dupe(u8, if (self.meshes.items.len > 0) self.meshes.items[0].id else "");
+                }
                 try self.save();
                 return removed_id;
             }
@@ -1461,12 +1472,13 @@ pub const MeshStore = struct {
             return .not_found;
         }
 
-        // 3. Exact match in personal mesh first.
-        const pm = self.personalMesh();
-        for (pm.roster.peers.items) |*p| {
-            if (!p.isActive(now_sec) or std.mem.eql(u8, p.did, self.self_did)) continue;
-            if (std.mem.eql(u8, p.name, query) or std.mem.eql(u8, p.did, query)) {
-                return .{ .direct = .{ .mesh = pm, .peer = p } };
+        // 3. Exact match in personal mesh first (if present).
+        if (self.personalMeshOpt()) |pm| {
+            for (pm.roster.peers.items) |*p| {
+                if (!p.isActive(now_sec) or std.mem.eql(u8, p.did, self.self_did)) continue;
+                if (std.mem.eql(u8, p.name, query) or std.mem.eql(u8, p.did, query)) {
+                    return .{ .direct = .{ .mesh = pm, .peer = p } };
+                }
             }
         }
 
@@ -1795,4 +1807,24 @@ test "MeshStore hardening: founder non-empty, owned collision, cross-mesh PQ loc
         .alias = "bad@alias",
         .allow = &.{"cp"},
     }));
+}
+
+test "MeshStore starts empty without auto self mesh and allows leaving any mesh" {
+    const allocator = std.testing.allocator;
+    var id = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x88));
+    defer id.deinit();
+
+    var store = try MeshStore.initInMemoryWithRole(allocator, &id, "", "core", .admin);
+    defer store.deinit();
+    try std.testing.expectEqual(@as(usize, 0), store.meshes.items.len);
+    try std.testing.expect(store.defaultMesh() == null);
+
+    const m = try store.createOwnedMesh("main", &id, "core", .admin, &.{});
+    try std.testing.expectEqual(@as(usize, 1), store.meshes.items.len);
+    try std.testing.expectEqualStrings(m.id, store.defaultMesh().?.id);
+
+    const left = try store.leaveMesh("main");
+    defer allocator.free(left);
+    try std.testing.expectEqual(@as(usize, 0), store.meshes.items.len);
+    try std.testing.expect(store.defaultMesh() == null);
 }
