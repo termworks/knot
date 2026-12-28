@@ -1738,6 +1738,7 @@ pub const PeerManager = struct {
             if (self.sessions.get(key)) |sess| {
                 sess.feedPacketSafe(data, src) catch return;
                 sess.last_rx_ms = compat.monoMs();
+                sess.clearCachedServerHello();
                 if (sess.migrated_addr_dirty) {
                     sess.migrated_addr_dirty = false;
                     if (sess.effectivePeerAddress()) |pa| {
@@ -1762,7 +1763,22 @@ pub const PeerManager = struct {
                     }
                     if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
                     if (!sess.isIntroSession()) {
-                        self.sendRosterSync(sess) catch {};
+                        if (sess.join_redeemed) {
+                            self.sendRosterSyncWithPriority(sess, sess.pending_join_mesh_id) catch {};
+                            var oit = self.sessions.valueIterator();
+                            while (oit.next()) |other| {
+                                if (other.* != sess and other.*.confirmed and !other.*.isIntroSession()) {
+                                    self.sendRosterSync(other.*) catch {};
+                                }
+                            }
+                            if (sess.pending_join_mesh_id) |jm| {
+                                self.allocator.free(jm);
+                                sess.pending_join_mesh_id = null;
+                            }
+                            sess.join_redeemed = false;
+                        } else {
+                            self.sendRosterSync(sess) catch {};
+                        }
                     }
                 }
             }
@@ -1841,6 +1857,24 @@ pub const PeerManager = struct {
         if (self.isE2eIntroTunnelStorage(src, null, null) and meta.mode != .intro) return;
 
         if (!self.handshake_rl.allow(src, now_ms)) return;
+        var ch_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(data, &ch_hash, .{});
+        {
+            const src_key = wire.SrcKey.fromStorage(src);
+            var sit = self.sessions.valueIterator();
+            while (sit.next()) |sp| {
+                const existing = sp.*;
+                if (!existing.is_server or existing.rx_pn_init) continue;
+                const cached_hash = existing.cached_client_hello_hash orelse continue;
+                const cached_sh = existing.cached_server_hello orelse continue;
+                const peer_addr = existing.effectivePeerAddress() orelse continue;
+                if (!wire.SrcKey.fromStorage(peer_addr).eql(src_key)) continue;
+                if (std.crypto.timing_safe.eql([32]u8, cached_hash, ch_hash)) {
+                    wire.sendHandshakeChunkedCloaked(self.udp_fd, cached_sh, existing.cached_server_hello_msg_id, src, self.cloakKeyForDest(src)) catch {};
+                    return;
+                }
+            }
+        }
         if (meta.mode == .join) {
             if (!self.join_rl.allow(src, now_ms)) return;
             if (self.mesh_store != null) {
@@ -2159,15 +2193,15 @@ pub const PeerManager = struct {
         }
         sess.peer_pq_pub = ch.client_pq_pub;
         sess.has_peer_pq_pub = true;
-        // Wait for the client's first authenticated 1-RTT packet before replacing an existing session or migrating endpoints.
-        sess.confirmed = (redeemed_invite != null);
-        if (sess.confirmed) {
-            self.disconnectDid(ch.client_did);
-            if (!is_relayed) {
-                if (wire.formatStorage(self.allocator, src)) |src_ep| {
-                    defer self.allocator.free(src_ep);
-                    self.updatePeerEndpoint(ch.client_did, src_ep);
-                } else |_| {}
+        sess.cached_client_hello_hash = ch_hash;
+        sess.cached_server_hello = self.allocator.dupe(u8, sh_raw) catch null;
+        sess.cached_server_hello_msg_id = srv_msg_id;
+        // Wait for the client's first authenticated 1-RTT packet before confirming or pushing the roster.
+        sess.confirmed = false;
+        if (redeemed_invite != null) {
+            sess.join_redeemed = true;
+            if (redeemed_mesh) |rm| {
+                sess.pending_join_mesh_id = self.allocator.dupe(u8, rm.id) catch null;
             }
         }
         if (is_relayed) sess.path = .relay;

@@ -525,6 +525,19 @@ pub const PeerSession = struct {
     wire_peer_addr: ?posix.sockaddr.storage = null,
     cloak_ctx: ?*anyopaque = null,
     on_cloak_flush: ?*const fn (?*anyopaque) void = null,
+    cached_client_hello_hash: ?[32]u8 = null,
+    cached_server_hello: ?[]u8 = null,
+    cached_server_hello_msg_id: u32 = 0,
+    pending_join_mesh_id: ?[]u8 = null,
+    join_redeemed: bool = false,
+
+    pub fn clearCachedServerHello(self: *PeerSession) void {
+        if (self.cached_server_hello) |sh| {
+            self.allocator.free(sh);
+            self.cached_server_hello = null;
+        }
+        self.cached_client_hello_hash = null;
+    }
 
     pub fn effectivePeerAddress(self: *const PeerSession) ?posix.sockaddr.storage {
         return self.wire_peer_addr orelse self.transport.peer_address;
@@ -599,6 +612,8 @@ pub const PeerSession = struct {
         self.intro_allow.deinit(self.allocator);
         if (self.intro_voucher_did) |d| self.allocator.free(d);
         if (self.intro_mesh_id) |m| self.allocator.free(m);
+        if (self.cached_server_hello) |sh| self.allocator.free(sh);
+        if (self.pending_join_mesh_id) |jm| self.allocator.free(jm);
         std.crypto.secureZero(u8, std.mem.asBytes(&self.transport.crypto));
         self.transport.deinit();
         self.allocator.free(self.peer_did);

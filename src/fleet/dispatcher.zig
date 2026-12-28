@@ -2524,3 +2524,101 @@ test "cloaked relay bootstrap -> admin invite -> peer 0xD2 blind rendezvous" {
     try std.testing.expectEqual(config_mod.NodeRole.peer, tron_main.roster.findPeerByDid(id_tron.did).?.role);
     try std.testing.expect(tron_main.roster.policies.items.len >= 1);
 }
+
+test "join ClientHello retransmit after dropped ServerHello uses cached reply" {
+    const allocator = std.testing.allocator;
+    var cloak_key: [wire.CLOAK_KEY_LEN]u8 = undefined;
+    for (&cloak_key, 0..) |*b, idx| b.* = @intCast((idx * 23 + 0x33) & 0xff);
+
+    var id_srv = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x94));
+    defer id_srv.deinit();
+    var id_cli = try identity_mod.NodeIdentity.fromSeed(allocator, @splat(0x95));
+    defer id_cli.deinit();
+
+    var ms_srv = try mesh_store_mod.MeshStore.initInMemoryWithRole(allocator, &id_srv, "self", "gate", .relay);
+    defer ms_srv.deinit();
+    var cfg_srv = try makeSlice2Config(allocator, "gate");
+    defer cfg_srv.deinit();
+    cfg_srv.node_role = .relay;
+    cfg_srv.cloak_key = cloak_key;
+
+    var mgr_srv = try peer_mgr.PeerManager.init(allocator, &id_srv, &cfg_srv, &ms_srv.personalMesh().roster, &ms_srv.personalMesh().invites, "127.0.0.1:0");
+    defer mgr_srv.deinit();
+    mgr_srv.mesh_store = &ms_srv;
+
+    const srv_addr = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_srv.bound_port});
+    defer allocator.free(srv_addr);
+
+    var tok = try invite_mod.mintInvite(allocator, &id_srv, .{
+        .mesh_id = ms_srv.personalMesh().id,
+        .mesh_name = "main",
+        .inviter_addr = srv_addr,
+        .relay_addr = srv_addr,
+        .name = "core",
+        .role = .admin,
+        .cloak_key = cloak_key,
+    });
+    defer tok.deinit(allocator);
+    try ms_srv.personalMesh().invites.add(try tok.clone(allocator));
+
+    const cli_sock = try wire.bindExclusiveLoopbackUdp();
+    defer compat.closeFd(cli_sock.fd);
+    const srv_sin = try wire.parseIpv4Sockaddr("127.0.0.1", mgr_srv.bound_port);
+    const srv_dest = wire.sockaddrToStorage(srv_sin);
+
+    const kp = try qs.generateKemKeyPair();
+    const kem_pub_bytes = kp.public_key.toBytes();
+    const cid = qs.randomCid();
+    var nonce: [16]u8 = undefined;
+    compat.randomBytes(&nonce);
+    const proof = invite_mod.computeJoinProof(tok.secret, id_cli.did, &kem_pub_bytes, &id_cli.pq_pub_bytes, nonce);
+    const ch_raw = try qs.ClientHello.encodeSigned(
+        allocator,
+        &id_cli,
+        "core",
+        .join,
+        cid,
+        kem_pub_bytes,
+        nonce,
+        tok.id,
+        proof,
+    );
+    defer allocator.free(ch_raw);
+
+    // Try 1: server redeems the one-time invite and sends ServerHello; client drops all reply packets.
+    try wire.sendHandshakeChunkedCloaked(cli_sock.fd, ch_raw, 0x11223344, srv_dest, cloak_key);
+    for (0..10) |_| try mgr_srv.tick(5);
+    try std.testing.expectEqual(@as(usize, 0), ms_srv.personalMesh().invites.tokens.items.len);
+    var drain_buf: [2128]u8 = undefined;
+    var dropped_pkts: usize = 0;
+    while (wire.pollFdReadable(cli_sock.fd, 5)) {
+        _ = wire.recvfromStorage(cli_sock.fd, &drain_buf, true) catch break;
+        dropped_pkts += 1;
+    }
+    try std.testing.expect(dropped_pkts >= 1);
+
+    // Try 2: client retransmits identical ClientHello; server must re-send cached ServerHello.
+    try wire.sendHandshakeChunkedCloaked(cli_sock.fd, ch_raw, 0x11223344, srv_dest, cloak_key);
+    for (0..10) |_| try mgr_srv.tick(5);
+
+    var reasm = wire.HandshakeReassembler.init(allocator);
+    defer reasm.deinit();
+    var uncloak_buf: [2128]u8 = undefined;
+    var got_sh = false;
+    while (wire.pollFdReadable(cli_sock.fd, 20)) {
+        const pkt = wire.recvfromStorage(cli_sock.fd, &drain_buf, true) catch break;
+        const pt = wire.uncloakPacket(cloak_key, drain_buf[0..pkt.len], &uncloak_buf) orelse continue;
+        if (pt.len > 0 and pt[0] == wire.PACKET_HANDSHAKE_FRAG) {
+            if (try reasm.feed(pt, pkt.src)) |full| {
+                defer allocator.free(full);
+                if (full.len > 0 and full[0] == wire.PACKET_SERVER_HELLO) {
+                    var sh = try qs.ServerHello.decodeAndVerify(allocator, full, ch_raw);
+                    defer sh.deinit(allocator);
+                    try std.testing.expectEqual(qs.HandshakeStatus.ok, sh.status);
+                    got_sh = true;
+                }
+            }
+        }
+    }
+    try std.testing.expect(got_sh);
+}
