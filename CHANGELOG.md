@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.7] - 2026-12-28
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Use passwd login shell and full PATH
+
+## [0.7.6] - 2026-12-28
+
 ## [0.7.6] - 2026-12-28
 
 ### <!-- 1 -->🐛 Bug Fixes
