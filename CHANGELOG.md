@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.6] - 2026-12-28
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Cache ServerHello on join retransmit
+
+## [0.7.5] - 2026-12-28
+
 ## [0.7.5] - 2026-12-28
 
 ### <!-- 1 -->🐛 Bug Fixes

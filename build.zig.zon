@@ -1,6 +1,6 @@
 .{
     .name = .knot,
-    .version = "0.7.5",
+    .version = "0.7.6",
     .minimum_zig_version = "0.17.1",
     .paths = .{
         "build.zig",
