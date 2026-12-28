@@ -795,10 +795,14 @@ fn emitCpJsonSummary(allocator: std.mem.Allocator, bytes: u64, files: usize, ela
     compat.printStdout(allocator, "{{\"ok\":true,\"bytes\":{d},\"files\":{d},\"elapsed_ms\":{d}}}\n", .{ bytes, files, elapsed_ms });
 }
 
-fn remoteIsDir(allocator: std.mem.Allocator, sock: []const u8, peer: []const u8, path: []const u8) bool {
-    var ds = client.openDaemonStreamWithCap(allocator, sock, peer, .shell, "cp") catch return false;
+fn remoteStat(allocator: std.mem.Allocator, sock: []const u8, peer: []const u8, path: []const u8) ?link.CpStatResult {
+    var ds = client.openDaemonStreamWithCap(allocator, sock, peer, .shell, "cp") catch return null;
     defer ds.deinit(allocator);
-    const rst = link.clientCpStatOverFd(allocator, ds.fd, path) catch return false;
+    return link.clientCpStatOverFd(allocator, ds.fd, path) catch null;
+}
+
+fn remoteIsDir(allocator: std.mem.Allocator, sock: []const u8, peer: []const u8, path: []const u8) bool {
+    const rst = remoteStat(allocator, sock, peer, path) orelse return false;
     return rst.exists and rst.kind == .dir;
 }
 
@@ -1148,7 +1152,11 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const peer_q = sr.peer;
         const remote_path = sr.path;
         const start = compat.nowMs();
-        if (recursive and remoteIsDir(allocator, sock, peer_q, remote_path)) {
+        const src_stat: ?link.CpStatResult = if (recursive or json_out or (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null)
+            remoteStat(allocator, sock, peer_q, remote_path)
+        else
+            null;
+        if (recursive and src_stat != null and src_stat.?.exists and src_stat.?.kind == .dir) {
             const clean_dst = std.mem.trimEnd(u8, dst, "/");
             if (clean_dst.len == 0) return error.InvalidPath;
             if (compat.lstatPath(clean_dst)) |dst_st| {
@@ -1231,10 +1239,12 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
+            const size_hint: u64 = if (src_stat) |ss| (if (ss.exists and ss.kind == .file) ss.size else 0) else 0;
             const bytes = try link.clientCpPullOverFdExt(allocator, ds.fd, remote_path, dst, .{
                 .label = "pull",
                 .json_progress = json_out,
                 .file_label = remote_path,
+                .total_hint = size_hint,
                 .timeout_ms = timeout_ms,
             });
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));

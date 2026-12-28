@@ -1952,8 +1952,8 @@ pub const ShareClient = struct {
         try self.session.transport.sendOnStream(sid, &[_]u8{OP_SHELL});
         const req = try attached.encodeExecReq(self.allocator, cd, cmd);
         defer self.allocator.free(req);
-        try attached.sendFrame(&self.session.transport, sid, .req_exec, req);
-        try attached.sendFrame(&self.session.transport, sid, .eof, "");
+        try link.sendStreamFrame(&self.session.transport, sid, .req_exec, req);
+        try link.sendStreamFrame(&self.session.transport, sid, .eof, "");
         try self.session.transport.flush();
         if (self.cloak) |cl| cl.pump();
 
@@ -2013,7 +2013,7 @@ pub const ShareClient = struct {
         const term = compat.getenv("TERM") orelse "xterm-256color";
         const req = try attached.encodePtyReq(self.allocator, rows, cols, term, cd, cmd);
         defer self.allocator.free(req);
-        try attached.sendFrame(&self.session.transport, sid, .req_pty, req);
+        try link.sendStreamFrame(&self.session.transport, sid, .req_pty, req);
         try self.session.transport.flush();
 
         var rx_buf: std.ArrayList(u8) = .empty;
@@ -2035,9 +2035,9 @@ pub const ShareClient = struct {
                 if (linux.errno(rc) == .SUCCESS) {
                     if (rc == 0) {
                         stdin_eof = true;
-                        try attached.sendFrame(&self.session.transport, sid, .eof, "");
+                        try link.sendStreamFrame(&self.session.transport, sid, .eof, "");
                     } else {
-                        try attached.sendFrame(&self.session.transport, sid, .data, in_tmp[0..rc]);
+                        try link.sendStreamFrame(&self.session.transport, sid, .data, in_tmp[0..rc]);
                     }
                 }
             }
