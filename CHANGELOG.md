@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.10] - 2026-12-28
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Recover packet loss and report pull size
+
+## [0.7.9] - 2026-12-28
+
 ## [0.7.9] - 2026-12-28
 
 ### <!-- 0 -->⛰️  Features
