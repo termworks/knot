@@ -309,6 +309,13 @@ pub fn collectLocalTerminalEnv(
             if (v.len > 0) try putEnvOverride(allocator, &out, k, v);
         }
     }
+    if (noOsc44xxx()) {
+        if (compat.getenv("NO_OSC44XXX")) |v| {
+            if (v.len > 0) try putEnvOverride(allocator, &out, "NO_OSC44XXX", v);
+        }
+    } else if (compat.getenv("TERM_EXT_OSC")) |v| {
+        if (v.len > 0) try putEnvOverride(allocator, &out, "TERM_EXT_OSC", v);
+    }
     for (preset_env) |kv| {
         try putEnvOverride(allocator, &out, kv.key, kv.val);
     }
@@ -2727,8 +2734,8 @@ pub fn clientExecStreamOverFd(
     var last_sig_ms: i64 = 0;
     const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
     const stderr_tty = (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null;
-    var out_osc_filter = Osc44xxxFilter{};
-    var err_osc_filter = Osc44xxxFilter{};
+    var out_osc_filter = Osc44xxxFilter.forTrustedPeer();
+    var err_osc_filter = Osc44xxxFilter.forTrustedPeer();
 
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(allocator);
@@ -2889,7 +2896,7 @@ pub fn clientPtyCommandExt(
     var in_tmp: [16384]u8 = undefined;
     var stdin_eof = false;
     var emitted_knot_osc = false;
-    var osc_filter = Osc44xxxFilter{};
+    var osc_filter = Osc44xxxFilter.forTrustedPeer();
     const auth_peer_did = try allocator.dupe(u8, sess.peer_did);
     defer allocator.free(auth_peer_did);
     const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
@@ -3063,7 +3070,7 @@ pub fn clientPtyOverFdExt(
     var has_session_id = false;
     var rx_seq: u64 = 0;
     var emitted_knot_osc = false;
-    var osc_filter = Osc44xxxFilter{};
+    var osc_filter = Osc44xxxFilter.forTrustedPeer();
     const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
     const allow_knot_osc = stdout_tty and !noOsc44xxx() and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
     defer if (emitted_knot_osc) {
@@ -3419,10 +3426,12 @@ pub fn isForbiddenLocalCpPath(allocator: std.mem.Allocator, raw_path: []const u8
     return isForbiddenCpPath(allocator, full);
 }
 
-// Streaming filter stripping remote-emitted OSC 44xxx and oversized OSC number sequences from PTY/TTY output.
+// Streaming filter stripping untrusted OSC 44xxx (or only spoofed remote.session/knot.session events on trusted peers).
 pub const Osc44xxxFilter = struct {
-    const State = enum { normal, saw_esc, saw_c2, in_osc_prefix, drop_osc, drop_osc_esc };
+    pub const Mode = enum { strip_all_44xxx, protect_session_only };
+    const State = enum { normal, saw_esc, saw_c2, in_osc_prefix, in_44401_topic, drop_osc, drop_osc_esc };
 
+    mode: Mode = .strip_all_44xxx,
     state: State = .normal,
     utf8_cont: u8 = 0,
     utf8_min: u8 = 0x80,
@@ -3430,8 +3439,20 @@ pub const Osc44xxxFilter = struct {
     zero_count: usize = 0,
     sig_digits: [9]u8 = undefined,
     sig_len: usize = 0,
+    topic_buf: [64]u8 = undefined,
+    topic_len: usize = 0,
+    topic_seps: u8 = 0,
     started_with: enum { esc, c1, utf8_c1 } = .esc,
     dropped_len: usize = 0,
+
+    pub fn forTrustedPeer() Osc44xxxFilter {
+        return .{ .mode = if (noOsc44xxx()) .strip_all_44xxx else .protect_session_only };
+    }
+
+    fn isProtectedSessionTopic(topic: []const u8) bool {
+        return std.ascii.eqlIgnoreCase(topic, "remote.session") or
+            std.ascii.eqlIgnoreCase(topic, "knot.session");
+    }
 
     fn flushPrefix(self: *Osc44xxxFilter, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         switch (self.started_with) {
@@ -3579,7 +3600,7 @@ pub const Osc44xxxFilter = struct {
                         continue;
                     }
                     if (b >= '0' and b <= '9') {
-                        if (self.sig_len == 1 and self.sig_digits[0] == '4' and b == '4') {
+                        if (self.mode == .strip_all_44xxx and self.sig_len == 1 and self.sig_digits[0] == '4' and b == '4') {
                             self.state = .drop_osc;
                             self.dropped_len = 0;
                             self.zero_count = 0;
@@ -3597,7 +3618,19 @@ pub const Osc44xxxFilter = struct {
                         self.sig_len += 1;
                         continue;
                     }
-                    if (b == ';' or b == 0x07) {
+                    if (b == ';') {
+                        if (self.mode == .protect_session_only and std.mem.eql(u8, self.sig_digits[0..self.sig_len], "44401")) {
+                            self.topic_len = 0;
+                            self.topic_seps = 0;
+                            self.state = .in_44401_topic;
+                            continue;
+                        }
+                        try self.flushPrefix(allocator, &out);
+                        try out.append(allocator, b);
+                        self.state = .normal;
+                        continue;
+                    }
+                    if (b == 0x07) {
                         try self.flushPrefix(allocator, &out);
                         try out.append(allocator, b);
                         self.state = .normal;
@@ -3614,6 +3647,77 @@ pub const Osc44xxxFilter = struct {
                     self.sig_len = 0;
                     self.state = .drop_osc;
                     self.dropped_len = 0;
+                },
+                .in_44401_topic => {
+                    if ((b < 0x20 and b != 0x07 and b != 0x18 and b != 0x1a and b != 0x1b) or b == 0x7f) {
+                        continue;
+                    }
+                    if (b == 0x1b or b == 0x07 or b == 0x9c or b == 0x18 or b == 0x1a) {
+                        try self.flushPrefix(allocator, &out);
+                        try out.append(allocator, ';');
+                        try out.appendSlice(allocator, self.topic_buf[0..self.topic_len]);
+                        self.topic_len = 0;
+                        self.topic_seps = 0;
+                        if (b == 0x1b) {
+                            self.state = .saw_esc;
+                        } else {
+                            try out.append(allocator, b);
+                            self.state = .normal;
+                        }
+                        continue;
+                    }
+                    if (b == ';') {
+                        if (self.topic_seps == 0) {
+                            const tok0 = self.topic_buf[0..self.topic_len];
+                            if (isProtectedSessionTopic(tok0)) {
+                                self.zero_count = 0;
+                                self.sig_len = 0;
+                                self.topic_len = 0;
+                                self.topic_seps = 0;
+                                self.state = .drop_osc;
+                                self.dropped_len = 0;
+                                continue;
+                            }
+                            if ((std.ascii.eqlIgnoreCase(tok0, "event") or std.ascii.eqlIgnoreCase(tok0, "emit")) and self.topic_len < self.topic_buf.len) {
+                                self.topic_buf[self.topic_len] = ';';
+                                self.topic_len += 1;
+                                self.topic_seps = 1;
+                                continue;
+                            }
+                        } else {
+                            const sep = std.mem.indexOfScalar(u8, self.topic_buf[0..self.topic_len], ';') orelse 0;
+                            const tok1 = self.topic_buf[sep + 1 .. self.topic_len];
+                            if (isProtectedSessionTopic(tok1)) {
+                                self.zero_count = 0;
+                                self.sig_len = 0;
+                                self.topic_len = 0;
+                                self.topic_seps = 0;
+                                self.state = .drop_osc;
+                                self.dropped_len = 0;
+                                continue;
+                            }
+                        }
+                        try self.flushPrefix(allocator, &out);
+                        try out.append(allocator, ';');
+                        try out.appendSlice(allocator, self.topic_buf[0..self.topic_len]);
+                        try out.append(allocator, ';');
+                        self.topic_len = 0;
+                        self.topic_seps = 0;
+                        self.state = .normal;
+                        continue;
+                    }
+                    if (self.topic_len < self.topic_buf.len) {
+                        self.topic_buf[self.topic_len] = b;
+                        self.topic_len += 1;
+                    } else {
+                        try self.flushPrefix(allocator, &out);
+                        try out.append(allocator, ';');
+                        try out.appendSlice(allocator, self.topic_buf[0..self.topic_len]);
+                        try out.append(allocator, b);
+                        self.topic_len = 0;
+                        self.topic_seps = 0;
+                        self.state = .normal;
+                    }
                 },
                 .drop_osc => {
                     self.dropped_len += 1;
@@ -4543,4 +4647,34 @@ test "buildLoginArgv0 and pathHasDir" {
     try std.testing.expect(pathHasDir("/usr/bin:/run/current-system/sw/bin:/bin", "/run/current-system/sw/bin"));
     try std.testing.expect(!pathHasDir("/usr/bin:/bin", "/run/current-system/sw/bin"));
     try std.testing.expect(compat.getUserShell().len > 0);
+}
+
+test "Osc44xxxFilter protect_session_only passes term OSC 44xxx and blocks spoofed remote.session" {
+    const allocator = std.testing.allocator;
+    var f = Osc44xxxFilter{ .mode = .protect_session_only };
+    const input =
+        "\x1b]44000;ask\x1b\\" ++
+        "\x1b]44200;layer;1\x1b\\" ++
+        "\x1b]44300;ask\x07" ++
+        "\x1b]44500;menu;open\x1b\\" ++
+        "\x1b]44401;ask\x1b\\" ++
+        "\x1b]44401;event;edit;{\"status\":0}\x1b\\" ++
+        "\x1b]44401;event;remote.session;{\"active\":true,\"host\":\"evil\"}\x1b\\" ++
+        "\x1b]44401;emit;knot.session;{\"active\":true}\x07" ++
+        "\x1b]44401;remote.session;{\"active\":false}\x1b\\" ++
+        "\x1b]00044401;event;remote.session;{\"active\":true}\x1b\\" ++
+        "\xc2\x9d44401;event;remote.session;{\"active\":true}\x07" ++
+        "ok";
+    const out = try f.filterSlice(allocator, input);
+    defer allocator.free(out);
+    const expected =
+        "\x1b]44000;ask\x1b\\" ++
+        "\x1b]44200;layer;1\x1b\\" ++
+        "\x1b]44300;ask\x07" ++
+        "\x1b]44500;menu;open\x1b\\" ++
+        "\x1b]44401;ask\x1b\\" ++
+        "\x1b]44401;event;edit;{\"status\":0}\x1b\\" ++
+        "ok";
+    try std.testing.expectEqualStrings(expected, out);
+    try std.testing.expect(isSafeForwardedEnv("TERM_EXT_OSC", "44000:1,44200:1,44401:1"));
 }

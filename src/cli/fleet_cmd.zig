@@ -451,13 +451,13 @@ fn handleShellInner(allocator: std.mem.Allocator, explicit_peer: ?[]const u8, ar
         }, timeout_ms);
         defer res.deinit(allocator);
         if ((posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null) {
-            var out_f = link.Osc44xxxFilter{};
+            var out_f = link.Osc44xxxFilter.forTrustedPeer();
             out_f.writeFiltered(allocator, res.stdout);
         } else {
             compat.writeStdout(res.stdout);
         }
         if ((posix.tcgetattr(posix.STDERR_FILENO) catch null) != null) {
-            var err_f = link.Osc44xxxFilter{};
+            var err_f = link.Osc44xxxFilter.forTrustedPeer();
             err_f.writeFilteredStderr(allocator, res.stderr);
         } else {
             compat.writeStderr(res.stderr);
@@ -718,13 +718,13 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 }
             } else {
                 if (stdout_tty) {
-                    var out_f = link.Osc44xxxFilter{};
+                    var out_f = link.Osc44xxxFilter.forTrustedPeer();
                     out_f.writeFiltered(allocator, outcomes[i].stdout);
                 } else {
                     compat.writeStdout(outcomes[i].stdout);
                 }
                 if (stderr_tty) {
-                    var err_f = link.Osc44xxxFilter{};
+                    var err_f = link.Osc44xxxFilter.forTrustedPeer();
                     err_f.writeFilteredStderr(allocator, outcomes[i].stderr);
                 } else {
                     compat.writeStderr(outcomes[i].stderr);
