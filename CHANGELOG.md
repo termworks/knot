@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.8] - 2026-12-28
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Forward TERM_EXT_OSC and pass OSC 44xxx
+
+## [0.7.7] - 2026-12-28
+
 ## [0.7.7] - 2026-12-28
 
 ### <!-- 1 -->🐛 Bug Fixes
