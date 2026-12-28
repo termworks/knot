@@ -119,6 +119,11 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         }
         if (client.daemonReplyError(allocator, resp)) |err_msg| {
             defer allocator.free(err_msg);
+            if (std.mem.eql(u8, err_msg, "NoMeshConfigured")) {
+                ui.printErr(allocator, "no mesh exists yet — create one first before inviting", .{});
+                ui.printHintStderr(allocator, "run `knot m net create <name>` first, then `knot m invite`", .{});
+                std.process.exit(1);
+            }
             ui.printErr(allocator, "invite mint failed: {s}", .{err_msg});
             std.process.exit(1);
         }
@@ -155,7 +160,7 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
 
-        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
         defer ms.deinit();
         const target_mesh = if (net_filter.len > 0)
             (ms.findMeshMut(net_filter) orelse {
@@ -163,7 +168,21 @@ pub fn handleInvite(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 std.process.exit(1);
             })
         else
-            ms.defaultMesh();
+            (ms.defaultMesh() orelse {
+                ui.printErr(allocator, "no mesh exists yet — create one first before inviting", .{});
+                ui.printHintStderr(allocator, "run `knot m net create <name>` first, then `knot m invite`", .{});
+                std.process.exit(1);
+            });
+        if (rt.config.node_role == .relay) {
+            if (target_mesh.roster.hasAnyAdmin()) {
+                ui.printErr(allocator, "relay mesh already has an admin — mint invites from an admin node", .{});
+                std.process.exit(1);
+            }
+            if (role != .admin) {
+                ui.printErr(allocator, "a relay can only bootstrap its first `--role admin` invite", .{});
+                std.process.exit(1);
+            }
+        }
 
         const addr_res: []u8 = if (parsed.getValue("addr")) |av|
             try allocator.dupe(u8, av)
@@ -507,17 +526,30 @@ pub fn handleJoin(allocator: std.mem.Allocator, args: []const []const u8) !void 
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
 
-    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
     defer ms.deinit();
+    var fallback_roster = try roster_mod.Roster.init(allocator, id.did);
+    defer fallback_roster.deinit();
+    var fallback_invites = invite_mod.InviteStore.init(allocator);
+    defer fallback_invites.deinit();
     const def_m = ms.defaultMesh();
 
     const cloak_path = try p.cloakKeyFile();
     defer allocator.free(cloak_path);
 
-    var mgr = try peer_mgr.PeerManager.init(allocator, &id, &rt.config, &def_m.roster, &def_m.invites, "0.0.0.0:0");
+    var mgr = try peer_mgr.PeerManager.init(
+        allocator,
+        &id,
+        &rt.config,
+        if (def_m) |dm| &dm.roster else &fallback_roster,
+        if (def_m) |dm| &dm.invites else &fallback_invites,
+        "0.0.0.0:0",
+    );
     defer mgr.deinit();
+    mgr.fallback_roster = &fallback_roster;
+    mgr.fallback_invites = &fallback_invites;
     mgr.mesh_store = &ms;
-    mgr.roster_path = def_m.roster_path;
+    mgr.roster_path = if (def_m) |dm| dm.roster_path else null;
     mgr.cloak_key_path = cloak_path;
 
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 6000;
@@ -620,7 +652,7 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
                     );
                     compat.writeStdout("\n");
                     if (visible_count == 0) {
-                        ui.printHint(allocator, "no peers yet — run `knot m invite` or `knot m join <uri>`", .{});
+                        ui.printHint(allocator, "no peers yet — run `knot m net create <name>` or `knot m join <uri>`", .{});
                         return;
                     }
 
@@ -732,14 +764,18 @@ pub fn handlePeers(allocator: std.mem.Allocator, args: []const []const u8) !void
     defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
-    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
     defer ms.deinit();
 
     if (parsed.hasFlag("json")) {
         const target_m = if (net_filter.len > 0) (ms.findMesh(net_filter) orelse ms.defaultMesh()) else ms.defaultMesh();
-        const json = try target_m.roster.toJson(allocator);
-        defer allocator.free(json);
-        compat.printStdout(allocator, "{s}\n", .{json});
+        if (target_m) |tm| {
+            const json = try tm.roster.toJson(allocator);
+            defer allocator.free(json);
+            compat.printStdout(allocator, "{s}\n", .{json});
+        } else {
+            compat.writeStdout("{\"attestations\":[]}\n");
+        }
         return;
     }
 
@@ -882,7 +918,7 @@ pub fn handleNet(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer rt.deinit();
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
-        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
         defer ms.deinit();
 
         var cbuf: [24]u8 = undefined;
@@ -946,7 +982,7 @@ pub fn handleNet(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer rt.deinit();
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
-        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
         defer ms.deinit();
         const m = try ms.createOwnedMesh(name, &id, rt.config.node_name, rt.config.node_role, rt.config.tags.items);
         ui.printOk(allocator, "created owned mesh `{s}` ({s})", .{ m.alias, m.id });
@@ -981,7 +1017,7 @@ pub fn handleNet(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer rt.deinit();
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
-        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
         defer ms.deinit();
         try ms.renameMesh(old_q, new_a);
         ui.printOk(allocator, "renamed mesh `{s}` -> `{s}`", .{ old_q, new_a });
@@ -1013,7 +1049,7 @@ pub fn handleNet(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer rt.deinit();
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
-        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
         defer ms.deinit();
         try ms.setDefaultMesh(mq);
         ui.printOk(allocator, "default mesh set to `{s}`", .{mq});
@@ -1058,7 +1094,7 @@ pub fn handleNet(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer rt.deinit();
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
-        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
         defer ms.deinit();
         const rem_id = try ms.leaveMesh(mq);
         defer allocator.free(rem_id);
@@ -1126,7 +1162,7 @@ pub fn handleCap(allocator: std.mem.Allocator, args: []const []const u8) !void {
     defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
-    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
     defer ms.deinit();
     try ms.setHostCap(mq, caps.items);
     ui.printOk(allocator, "updated local host_cap for `{s}`: {s}", .{ mq, cap_raw });
@@ -1226,7 +1262,7 @@ pub fn handleBridge(allocator: std.mem.Allocator, args: []const []const u8) !voi
         defer rt.deinit();
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
-        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
         defer ms.deinit();
         var count: usize = 0;
         for (ms.meshes.items) |m| count += m.bridges.items.len;
@@ -1326,7 +1362,7 @@ pub fn handleBridge(allocator: std.mem.Allocator, args: []const []const u8) !voi
         defer rt.deinit();
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
-        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
         defer ms.deinit();
         const up_m = ms.findMesh(up.mesh) orelse {
             ui.printErr(allocator, "upstream mesh not found: {s}", .{up.mesh});
@@ -1376,7 +1412,7 @@ pub fn handleBridge(allocator: std.mem.Allocator, args: []const []const u8) !voi
         defer rt.deinit();
         var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
         defer id.deinit();
-        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
         defer ms.deinit();
         if (!try ms.removeBridge(bid)) {
             ui.printErr(allocator, "bridge not found: {s}", .{bid});
@@ -1446,12 +1482,15 @@ pub fn handleRevoke(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
-    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "");
     defer ms.deinit();
     const m = if (net_filter.len > 0) (ms.findMeshMut(net_filter) orelse {
         ui.printErr(allocator, "mesh not found: {s}", .{net_filter});
         std.process.exit(1);
-    }) else ms.defaultMesh();
+    }) else (ms.defaultMesh() orelse {
+        ui.printErr(allocator, "no mesh exists yet", .{});
+        std.process.exit(1);
+    });
 
     const found = m.roster.findPeer(target) orelse {
         ui.printErr(allocator, "peer not found: {s}", .{target});
