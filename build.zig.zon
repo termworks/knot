@@ -19,8 +19,8 @@
             .hash = "libsafe-0.0.10-ucZASCc5BACJ4_9vTCvhpPMRXY67rLN9TRtocpvAjRS0",
         },
         .libfast = .{
-            .url = "git+https://github.com/libzig/libfast?ref=0.0.18#a21fe1e1266f24fae7de199021e0e1815918ebcc",
-            .hash = "libfast-0.0.18-BoxUpT1SDQD508KoTiUgCW_SxweZuB0bLixkODFsWLqo",
+            .url = "git+https://github.com/libzig/libfast?ref=0.0.19#36bc1454f603f328b2e403ba53fc69bdd93d0cb8",
+            .hash = "libfast-0.0.19-BoxUpWl4DQDL6tE0tuoPGiu_NPsGvzcCo5G_QAC0Rao_",
         },
         .libself = .{
             .url = "git+https://github.com/libzig/libself?ref=0.0.3#7df0a71ea5de3182a3d90caf4f372d6722b02cd6",

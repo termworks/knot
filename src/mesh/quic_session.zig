@@ -775,6 +775,7 @@ pub const PeerSession = struct {
         const prev_addr = self.effectivePeerAddress();
         // Pass prev_transport_addr to libfast so MAX_STREAM_DATA window updates stay on the validated/cloaked target.
         try self.transport.feedPacket(data, prev_transport_addr orelse src);
+        if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
         if (prev_transport_addr) |pta| {
             self.transport.peer_address = pta;
         }
@@ -993,8 +994,7 @@ pub const PeerSession = struct {
                     const end_off = std.math.add(u64, stream_off, @intCast(data_len)) catch return error.StreamWindowExceeded;
                     if (self.transport.connection.getStream(sid_v.value)) |stream| {
                         if (end_off > stream.recv_max) return error.StreamWindowExceeded;
-                        if (stream_off > stream.recv_offset) {
-                            if (stream.recv_chunks.contains(stream_off)) return error.DuplicateStreamChunk;
+                        if (stream_off > stream.recv_offset and !stream.recv_chunks.contains(stream_off)) {
                             var pkt_ooo_for_sid: usize = 0;
                             for (0..ooo_len) |oi| {
                                 if (ooo_sids[oi] == sid_v.value) {

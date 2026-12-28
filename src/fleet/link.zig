@@ -101,7 +101,7 @@ pub fn tryPopStreamFrame(allocator: std.mem.Allocator, rx_buf: *std.ArrayList(u8
 }
 
 fn writeAllStreamFd(fd: posix.socket_t, data: []const u8) !void {
-    const deadline = compat.monoMs() + 5_000;
+    const deadline = compat.monoMs() + 30_000;
     var off: usize = 0;
     while (off < data.len) {
         const rc = linux.write(fd, data[off..].ptr, data.len - off);
@@ -1597,17 +1597,14 @@ pub const ActiveShellStream = struct {
         var rounds: usize = 0;
         while (rounds < 32) : (rounds += 1) {
             if (self.mode == .exec_running and self.pending_in.items.len > 0) break;
-            const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
+            if (self.rx_buf.items.len >= MAX_SHELL_RX_BUF) break;
+            const cap = @min(tmp.len, MAX_SHELL_RX_BUF - self.rx_buf.items.len);
+            const n = self.session.transport.receiveFromStream(self.stream_id, tmp[0..cap]) catch |err| {
                 if (err == error.StreamClosed) stream_eof = true;
                 break;
             };
             if (n == 0) break;
             self.last_active_ms = now;
-            if (self.rx_buf.items.len + n > MAX_SHELL_RX_BUF) {
-                self.session.transport.closeStream(self.stream_id) catch {};
-                self.mode = .done;
-                return false;
-            }
             self.rx_buf.appendSlice(self.allocator, tmp[0..n]) catch break;
         }
 
@@ -1616,6 +1613,7 @@ pub const ActiveShellStream = struct {
             if (self.mode == .exec_running and self.pending_in.items.len > 0) break;
             const maybe_frame = tryPopStreamFrame(self.allocator, &self.rx_buf) catch {
                 self.session.transport.closeStream(self.stream_id) catch {};
+                if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                 self.mode = .done;
                 return false;
             };
@@ -1625,6 +1623,7 @@ pub const ActiveShellStream = struct {
             self.handleFrame(mgr, frame) catch |err| {
                 sendStreamFrameNonblock(self.session, self.stream_id, .err, @errorName(err)) catch {};
                 self.session.transport.closeStream(self.stream_id) catch {};
+                if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                 self.mode = .done;
                 return false;
             };
@@ -1822,6 +1821,7 @@ pub const ActiveShellStream = struct {
                     };
                     sendStreamFrameNonblock(self.session, self.stream_id, .cp_stat_resp, msg) catch {};
                     self.session.transport.closeStream(self.stream_id) catch {};
+                    if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                     self.mode = .done;
                 },
                 else => return error.UnexpectedFrame,
@@ -1942,6 +1942,7 @@ pub const ActiveShellStream = struct {
                     const exit_b = [_]u8{0};
                     sendStreamFrameNonblock(self.session, self.stream_id, .exit, &exit_b) catch {};
                     self.session.transport.closeStream(self.stream_id) catch {};
+                    if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                     self.mode = .done;
                 },
                 else => {},
@@ -2092,6 +2093,7 @@ pub const ActiveShellStream = struct {
                 };
                 if (sent_fin or drain_expired) {
                     self.session.transport.closeStream(self.stream_id) catch {};
+                    if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                     self.mode = .done;
                 }
             }
@@ -2202,6 +2204,7 @@ pub const ActiveShellStream = struct {
             };
             if (sent_fin or (compat.monoMs() - self.last_active_ms) > 10_000) {
                 self.session.transport.closeStream(self.stream_id) catch {};
+                if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                 self.mode = .done;
             }
             return;
@@ -2218,6 +2221,7 @@ pub const ActiveShellStream = struct {
             if (e != .SUCCESS) {
                 sendStreamFrameNonblock(self.session, self.stream_id, .err, "ReadFailed") catch {};
                 self.session.transport.closeStream(self.stream_id) catch {};
+                if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                 compat.closeFd(self.cp_fd);
                 self.cp_fd = -1;
                 self.mode = .done;
@@ -2237,6 +2241,7 @@ pub const ActiveShellStream = struct {
                 };
                 if (sent_fin) {
                     self.session.transport.closeStream(self.stream_id) catch {};
+                    if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                     self.mode = .done;
                 }
                 return;
@@ -2246,6 +2251,7 @@ pub const ActiveShellStream = struct {
                 self.cp_fd = -1;
                 sendStreamFrameNonblock(self.session, self.stream_id, .err, "FileTooLarge") catch {};
                 self.session.transport.closeStream(self.stream_id) catch {};
+                if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                 self.mode = .done;
                 return;
             }
@@ -4001,6 +4007,13 @@ fn renderProgressBar(allocator: std.mem.Allocator, label: []const u8, done: u64,
     }
 }
 
+fn logRemoteCpErr(allocator: std.mem.Allocator, payload: []const u8) void {
+    if (payload.len == 0) return;
+    const safe = compat.sanitizeTerminalSlice(allocator, payload, 160) catch return;
+    defer allocator.free(safe);
+    if (safe.len > 0) compat.printStderr(allocator, "knot: remote cp error: {s}\n", .{safe});
+}
+
 fn emitJsonProgress(allocator: std.mem.Allocator, done: u64, total: u64, file_label: []const u8) void {
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(allocator);
@@ -4134,7 +4147,10 @@ pub fn clientCpPushOverFdExt(
         while (try tryPopStreamFrame(allocator, &rx_buf)) |fv| {
             var frame = fv;
             defer frame.deinit(allocator);
-            if (frame.msg_type == .err) return error.RemoteCpFailed;
+            if (frame.msg_type == .err) {
+                logRemoteCpErr(allocator, frame.payload);
+                return error.RemoteCpFailed;
+            }
             if (frame.msg_type == .exit) return sent;
         }
     }
@@ -4213,6 +4229,7 @@ pub fn clientCpPullOverFdExt(
                 },
                 .err => {
                     if (show_prog) compat.writeStderr("\r\x1b[2K");
+                    logRemoteCpErr(allocator, frame.payload);
                     return error.RemoteCpFailed;
                 },
                 .exit => {
@@ -4286,6 +4303,7 @@ pub fn clientCpRelayOverFd(
                 },
                 .err => {
                     if (show_prog) compat.writeStderr("\r\x1b[2K");
+                    logRemoteCpErr(allocator, frame.payload);
                     return error.RemoteCpFailed;
                 },
                 .exit => {
