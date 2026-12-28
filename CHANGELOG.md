@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.5] - 2026-12-28
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Seed relay founder role and bootstrap
+
+## [0.7.4] - 2026-12-27
+
 ## [0.7.4] - 2026-12-27
 
 ### <!-- 0 -->⛰️  Features
