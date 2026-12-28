@@ -758,8 +758,9 @@ pub const PeerManager = struct {
             }
         }
 
+        const has_distinct_relay = tok.relay_addr.len > 0 and !std.mem.eql(u8, tok.relay_addr, tok.inviter_addr);
         if (tok.inviter_addr.len > 0) {
-            const direct_ms: u32 = if (tok.relay_addr.len > 0) @min(timeout_ms, 1500) else timeout_ms;
+            const direct_ms: u32 = if (has_distinct_relay) @min(timeout_ms, 1500) else timeout_ms;
             if (self.dialExpected(tok.inviter_addr, tok.inviter_did, tok, direct_ms)) |sess| {
                 if (!sess.roster_synced) {
                     self.disconnectDid(sess.peer_did);
@@ -776,11 +777,11 @@ pub const PeerManager = struct {
             } else |err| switch (err) {
                 error.PeerRevoked, error.PeerUntrusted, error.InviteRejected, error.HandshakeRejected => return err,
                 else => {
-                    if (tok.relay_addr.len == 0) return err;
+                    if (!has_distinct_relay) return err;
                 },
             }
         }
-        if (tok.relay_addr.len > 0) {
+        if (has_distinct_relay) {
             const res = try self.dialViaRelayRendezvous(tok, timeout_ms);
             if (existing_joined_mesh) {
                 if (self.mesh_store) |ms| ms.setHostCap(tok.mesh_id, host_cap) catch {};
@@ -2069,7 +2070,20 @@ pub const PeerManager = struct {
             defer if (ep_str) |s| self.allocator.free(s);
             const eps: []const []const u8 = if (ep_str) |s| &.{s} else &.{};
 
-            if (target_roster.findPeerByDid(self.identity.did) == null) {
+            if (target_roster.findPeerByDid(self.identity.did)) |existing_self| {
+                if (self.config.node_role == .relay and existing_self.endpoints.items.len == 0 and inv.inviter_addr.len > 0) {
+                    if (target_roster.issue(self.identity, .{
+                        .action = .update,
+                        .subject_did = self.identity.did,
+                        .subject_name = existing_self.name,
+                        .role = existing_self.role,
+                        .endpoints = &.{inv.inviter_addr},
+                    })) |a| {
+                        var ma = a;
+                        ma.deinit(self.allocator);
+                    } else |_| {}
+                }
+            } else {
                 const self_ep: []const []const u8 = if (inv.inviter_addr.len > 0) &.{inv.inviter_addr} else &.{};
                 if (target_roster.issue(self.identity, .{
                     .action = .trust,

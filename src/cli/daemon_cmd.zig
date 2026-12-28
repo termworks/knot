@@ -864,10 +864,11 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer id.deinit();
     id.applyCidr(rt.config.vpn.cidrStr());
 
+    const founder_role: config_mod.NodeRole = if (rt.config.node_role == .relay) .relay else .admin;
     var ms = if (ephemeral)
-        try mesh_store_mod.MeshStore.initInMemory(allocator, &id, "self")
+        try mesh_store_mod.MeshStore.initInMemoryWithRole(allocator, &id, "self", rt.config.node_name, founder_role)
     else
-        try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+        try mesh_store_mod.MeshStore.loadOrInitWithRole(allocator, &p, &id, "self", rt.config.node_name, founder_role);
     defer ms.deinit();
     defer if (!ephemeral) {
         ms.save() catch {};
@@ -1938,6 +1939,10 @@ pub fn dispatchIpcRequest(
             break :blk ms.defaultMesh();
         } else null;
         const target_roster: *const roster_mod.Roster = if (target_mesh) |tm| &tm.roster else mgr.roster;
+        if (rt.config.node_role == .relay) {
+            if (target_roster.hasAnyAdmin()) return error.AdminRequired;
+            if (req_role != .admin) return error.InvalidArg;
+        }
         const target_invites: *invite_mod.InviteStore = if (target_mesh) |tm| &tm.invites else mgr.invites;
         const target_invites_path: ?[]const u8 = if (target_mesh) |tm| tm.invites_path else mgr.invites_path;
         const mesh_id_s: []const u8 = if (target_mesh) |tm| tm.id else "";
@@ -1956,6 +1961,7 @@ pub fn dispatchIpcRequest(
         var auto_relay: ?[]u8 = null;
         defer if (auto_relay) |r| allocator.free(r);
         const resolved_relay: []const u8 = if (req_relay.len > 0) req_relay else blk: {
+            if (rt.config.node_role == .relay and resolved_addr.len > 0) break :blk resolved_addr;
             if (mgr.findRelaySession()) |rs| {
                 if (rs.effectivePeerAddress()) |pa| {
                     auto_relay = wire.formatStorage(allocator, pa) catch null;
@@ -2653,7 +2659,8 @@ pub fn handleStatus(allocator: std.mem.Allocator, args: []const []const u8) !voi
     defer rt.deinit();
     var id = try identity_mod.NodeIdentity.loadOrCreate(allocator, &p);
     defer id.deinit();
-    var ms = try mesh_store_mod.MeshStore.loadOrInit(allocator, &p, &id, "self");
+    const status_role: config_mod.NodeRole = if (rt.config.node_role == .relay) .relay else .admin;
+    var ms = try mesh_store_mod.MeshStore.loadOrInitWithRole(allocator, &p, &id, "self", rt.config.node_name, status_role);
     defer ms.deinit();
     var total_peers: usize = 0;
     for (ms.meshes.items) |m| total_peers += m.roster.peers.items.len;
