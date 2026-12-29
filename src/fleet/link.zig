@@ -1623,7 +1623,7 @@ pub const ActiveShellStream = struct {
             if (self.rx_buf.items.len >= MAX_SHELL_RX_BUF) break;
             const cap = @min(tmp.len, MAX_SHELL_RX_BUF - self.rx_buf.items.len);
             const n = self.session.transport.receiveFromStream(self.stream_id, tmp[0..cap]) catch |err| {
-                if (err == error.StreamClosed) stream_eof = true;
+                if (err == error.StreamClosed or err == error.StreamNotFound) stream_eof = true;
                 break;
             };
             if (n == 0) break;
@@ -2917,7 +2917,7 @@ pub fn clientExecOnStreamWithPump(
         var stream_closed = false;
         while (true) {
             const n = live.transport.receiveFromStream(sid, &tmp) catch |err| {
-                if (err == error.StreamClosed) stream_closed = true;
+                if (err == error.StreamClosed or err == error.StreamNotFound) stream_closed = true;
                 break;
             };
             if (n == 0) break;
@@ -2957,15 +2957,15 @@ var g_winch_pending = std.atomic.Value(bool).init(false);
 var g_exec_pending_sig = std.atomic.Value(u8).init(0);
 var g_pty_term_sig = std.atomic.Value(u8).init(0);
 
-fn handleWinchSignal(_: linux.SIG) callconv(.c) void {
+fn handleWinchSignal(_: posix.SIG) callconv(.c) void {
     g_winch_pending.store(true, .release);
 }
 
-fn handlePtyTermSignal(sig: linux.SIG) callconv(.c) void {
+fn handlePtyTermSignal(sig: posix.SIG) callconv(.c) void {
     g_pty_term_sig.store(if (sig == .HUP) 1 else 15, .release);
 }
 
-fn handleExecForwardSignal(sig: linux.SIG) callconv(.c) void {
+fn handleExecForwardSignal(sig: posix.SIG) callconv(.c) void {
     const code: u8 = switch (sig) {
         .INT => 2,
         .TERM => 15,
@@ -2984,18 +2984,18 @@ pub fn clientExecStreamOverFd(
     ext: ExecExt,
 ) !u8 {
     g_exec_pending_sig.store(0, .release);
-    var prev_int: linux.Sigaction = undefined;
-    var prev_term: linux.Sigaction = undefined;
-    var sa: linux.Sigaction = .{
+    var prev_int: posix.Sigaction = undefined;
+    var prev_term: posix.Sigaction = undefined;
+    const sa = posix.Sigaction{
         .handler = .{ .handler = handleExecForwardSignal },
-        .mask = linux.sigemptyset(),
+        .mask = posix.sigemptyset(),
         .flags = 0,
     };
-    _ = linux.sigaction(linux.SIG.INT, &sa, &prev_int);
-    _ = linux.sigaction(linux.SIG.TERM, &sa, &prev_term);
+    posix.sigaction(posix.SIG.INT, &sa, &prev_int);
+    posix.sigaction(posix.SIG.TERM, &sa, &prev_term);
     defer {
-        _ = linux.sigaction(linux.SIG.INT, &prev_int, null);
-        _ = linux.sigaction(linux.SIG.TERM, &prev_term, null);
+        posix.sigaction(posix.SIG.INT, &prev_int, null);
+        posix.sigaction(posix.SIG.TERM, &prev_term, null);
     }
 
     const req = try encodeExecReqExt(allocator, cd, cmd, ext);
@@ -3133,17 +3133,17 @@ pub fn clientPtyCommandExt(
     timeout_ms: u32,
 ) !ExecOutput {
     g_winch_pending.store(false, .release);
-    var prev_sa: linux.Sigaction = undefined;
+    var prev_sa: posix.Sigaction = undefined;
     if (interactive_stdio) {
-        var sa: linux.Sigaction = .{
+        const sa = posix.Sigaction{
             .handler = .{ .handler = handleWinchSignal },
-            .mask = linux.sigemptyset(),
+            .mask = posix.sigemptyset(),
             .flags = 0,
         };
-        _ = linux.sigaction(linux.SIG.WINCH, &sa, &prev_sa);
+        posix.sigaction(posix.SIG.WINCH, &sa, &prev_sa);
     }
     defer if (interactive_stdio) {
-        _ = linux.sigaction(linux.SIG.WINCH, &prev_sa, null);
+        posix.sigaction(posix.SIG.WINCH, &prev_sa, null);
     };
 
     var cur_sz = if (interactive_stdio) queryTerminalSize() else initial_sz;
@@ -3219,7 +3219,7 @@ pub fn clientPtyCommandExt(
         var stream_closed = false;
         while (true) {
             const n = live.transport.receiveFromStream(sid, &tmp) catch |err| {
-                if (err == error.StreamClosed) stream_closed = true;
+                if (err == error.StreamClosed or err == error.StreamNotFound) stream_closed = true;
                 break;
             };
             if (n == 0) break;
@@ -3296,26 +3296,26 @@ pub fn clientPtyOverFdExt(
 ) !u8 {
     g_winch_pending.store(false, .release);
     g_pty_term_sig.store(0, .release);
-    var prev_sa: linux.Sigaction = undefined;
-    var prev_term: linux.Sigaction = undefined;
-    var prev_hup: linux.Sigaction = undefined;
-    var sa: linux.Sigaction = .{
+    var prev_sa: posix.Sigaction = undefined;
+    var prev_term: posix.Sigaction = undefined;
+    var prev_hup: posix.Sigaction = undefined;
+    const sa = posix.Sigaction{
         .handler = .{ .handler = handleWinchSignal },
-        .mask = linux.sigemptyset(),
+        .mask = posix.sigemptyset(),
         .flags = 0,
     };
-    var term_sa: linux.Sigaction = .{
+    const term_sa = posix.Sigaction{
         .handler = .{ .handler = handlePtyTermSignal },
-        .mask = linux.sigemptyset(),
+        .mask = posix.sigemptyset(),
         .flags = 0,
     };
-    _ = linux.sigaction(linux.SIG.WINCH, &sa, &prev_sa);
-    _ = linux.sigaction(linux.SIG.TERM, &term_sa, &prev_term);
-    _ = linux.sigaction(linux.SIG.HUP, &term_sa, &prev_hup);
+    posix.sigaction(posix.SIG.WINCH, &sa, &prev_sa);
+    posix.sigaction(posix.SIG.TERM, &term_sa, &prev_term);
+    posix.sigaction(posix.SIG.HUP, &term_sa, &prev_hup);
     defer {
-        _ = linux.sigaction(linux.SIG.WINCH, &prev_sa, null);
-        _ = linux.sigaction(linux.SIG.TERM, &prev_term, null);
-        _ = linux.sigaction(linux.SIG.HUP, &prev_hup, null);
+        posix.sigaction(posix.SIG.WINCH, &prev_sa, null);
+        posix.sigaction(posix.SIG.TERM, &prev_term, null);
+        posix.sigaction(posix.SIG.HUP, &prev_hup, null);
     }
 
     const orig_in_fl = linux.fcntl(posix.STDIN_FILENO, posix.F.GETFL, @as(usize, 0));

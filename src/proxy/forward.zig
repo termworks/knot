@@ -607,7 +607,7 @@ pub const ActiveProxyStream = struct {
             while (rounds < 16) : (rounds += 1) {
                 if (self.state == .streaming and self.pending_out.items.len > 0) break;
                 const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
-                    if (err == error.StreamClosed) self.quic_eof = true;
+                    if (err == error.StreamClosed or err == error.StreamNotFound) self.quic_eof = true;
                     break;
                 };
                 if (n == 0) break;
@@ -1470,7 +1470,7 @@ pub const QuicBridge = struct {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
                 const n = sess.transport.receiveFromStream(self.sid, &tmp) catch |err| {
-                    if (err == error.StreamClosed) {
+                    if (err == error.StreamClosed or err == error.StreamNotFound) {
                         self.quic_eof = true;
                         if (self.half_closed_ms == 0) self.half_closed_ms = now;
                         _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
@@ -1707,7 +1707,7 @@ fn readExactQuicFrame(
         try mgr.tick(5);
         const cur = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
         const n = cur.transport.receiveFromStream(sid, hdr[hdr_got..]) catch |err| {
-            if (err == error.StreamClosed) return error.SessionClosed;
+            if (err == error.StreamClosed or err == error.StreamNotFound) return error.SessionClosed;
             continue;
         };
         hdr_got += n;
@@ -1722,7 +1722,7 @@ fn readExactQuicFrame(
         try mgr.tick(5);
         const cur = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
         const n = cur.transport.receiveFromStream(sid, payload[got..]) catch |err| {
-            if (err == error.StreamClosed) return error.SessionClosed;
+            if (err == error.StreamClosed or err == error.StreamNotFound) return error.SessionClosed;
             continue;
         };
         got += n;
@@ -2028,7 +2028,7 @@ test "Unix domain socket proxy stream forwards bytes and half-closes cleanly ove
     while (compat.nowMs() < dl) {
         try mgr_cli.tick(5);
         const n = sess.transport.receiveFromStream(sid, &rbuf) catch |err| {
-            if (err == error.StreamClosed) break;
+            if (err == error.StreamClosed or err == error.StreamNotFound) break;
             continue;
         };
         if (n > 0) try out.appendSlice(allocator, rbuf[0..n]);

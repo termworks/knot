@@ -428,7 +428,7 @@ pub const RelayService = struct {
             var rb_drained: usize = 0;
             while (rb_drained < MAX_TICK_BYTES) {
                 const n = rb.inviter_sess.transport.receiveFromStream(rb.inviter_sid, &rb_tmp) catch |err| {
-                    if (err == error.StreamClosed) eof = true;
+                    if (err == error.StreamClosed or err == error.StreamNotFound) eof = true;
                     break;
                 };
                 if (n == 0) break;
@@ -506,7 +506,7 @@ pub const RelayService = struct {
                     }
                 }
                 const n = s.session.transport.receiveFromStream(s.stream_id, tmp[0..read_cap]) catch |err| {
-                    if (err == error.StreamClosed) eof = true;
+                    if (err == error.StreamClosed or err == error.StreamNotFound) eof = true;
                     break;
                 };
                 if (n == 0) break;
@@ -1169,7 +1169,7 @@ pub const RelayClient = struct {
             var drained: usize = 0;
             while (drained < 64 * 1024) {
                 const n = t.relay_sess.transport.receiveFromStream(t.stream_id, &tmp) catch |err| {
-                    if (err == error.StreamClosed) stream_eof = true;
+                    if (err == error.StreamClosed or err == error.StreamNotFound) stream_eof = true;
                     break;
                 };
                 if (n == 0) break;
@@ -1600,7 +1600,7 @@ pub const RelayClient = struct {
         var drained: usize = 0;
         while (drained < 64 * 1024) {
             const n = relay_sess.transport.receiveFromStream(sid, &tmp) catch |err| {
-                if (err == error.StreamClosed) self.resetStream(relay_sess, true);
+                if (err == error.StreamClosed or err == error.StreamNotFound) self.resetStream(relay_sess, true);
                 return;
             };
             if (n == 0) break;

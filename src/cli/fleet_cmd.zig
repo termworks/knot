@@ -1515,7 +1515,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const peer_q = sr.peer;
         const remote_path = sr.path;
         const start = compat.nowMs();
-        const src_stat: ?link.CpStatResult = if (recursive or json_out or (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null)
+        const src_stat: ?link.CpStatResult = if (recursive or json_out or resume_transfer or concurrency > 1 or (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null)
             remoteStat(allocator, sock, peer_q, remote_path)
         else
             null;

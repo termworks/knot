@@ -481,7 +481,7 @@ const SharePipeStream = struct {
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
                 const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
-                    if (err == error.StreamClosed) {
+                    if (err == error.StreamClosed or err == error.StreamNotFound) {
                         self.quic_eof = true;
                         _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
                     }
@@ -555,7 +555,7 @@ const ShareNcStream = struct {
             var rounds: usize = 0;
             while (rounds < 8) : (rounds += 1) {
                 const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
-                    if (err == error.StreamClosed) {
+                    if (err == error.StreamClosed or err == error.StreamNotFound) {
                         self.quic_eof = true;
                         if (self.in_is_tty and !self.local_eof) {
                             self.local_eof = true;
@@ -712,7 +712,7 @@ const ShareShellStream = struct {
         var iters: usize = 0;
         while (iters < 32) : (iters += 1) {
             const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
-                if (err == error.StreamClosed) stream_eof = true;
+                if (err == error.StreamClosed or err == error.StreamNotFound) stream_eof = true;
                 break;
             };
             if (n == 0) break;
@@ -1920,7 +1920,7 @@ pub const ShareClient = struct {
                 var rounds: usize = 0;
                 while (rounds < 8) : (rounds += 1) {
                     const n = self.session.transport.receiveFromStream(sid, &tmp) catch |err| {
-                        if (err == error.StreamClosed) {
+                        if (err == error.StreamClosed or err == error.StreamNotFound) {
                             quic_eof = true;
                             if (in_is_tty and !local_eof) {
                                 local_eof = true;
@@ -1971,7 +1971,7 @@ pub const ShareClient = struct {
             var stream_closed = false;
             while (true) {
                 const n = self.session.transport.receiveFromStream(sid, &tmp) catch |err| {
-                    if (err == error.StreamClosed) stream_closed = true;
+                    if (err == error.StreamClosed or err == error.StreamNotFound) stream_closed = true;
                     break;
                 };
                 if (n == 0) break;
@@ -2045,7 +2045,7 @@ pub const ShareClient = struct {
             var stream_closed = false;
             while (true) {
                 const n = self.session.transport.receiveFromStream(sid, &tmp) catch |err| {
-                    if (err == error.StreamClosed) stream_closed = true;
+                    if (err == error.StreamClosed or err == error.StreamNotFound) stream_closed = true;
                     break;
                 };
                 if (n == 0) break;
@@ -2242,7 +2242,7 @@ test "zero-roster PQ ShareServer and ShareClient end-to-end for nc, unix, once, 
     while (compat.nowMs() < dl) {
         if (!try u_cli.tick(5)) break;
         const n = u_cli.session.transport.receiveFromStream(sid, &rbuf) catch |err| {
-            if (err == error.StreamClosed) break;
+            if (err == error.StreamClosed or err == error.StreamNotFound) break;
             continue;
         };
         if (n > 0) try u_out.appendSlice(allocator, rbuf[0..n]);
@@ -2351,7 +2351,7 @@ test "ShareServer forwards TCP, rejects tampered secret and non-share handshakes
     while (compat.nowMs() < dl) {
         if (!try cli.tick(5)) break;
         const n = cli.session.transport.receiveFromStream(sid, &rbuf) catch |err| {
-            if (err == error.StreamClosed) break;
+            if (err == error.StreamClosed or err == error.StreamNotFound) break;
             continue;
         };
         if (n > 0) try got.appendSlice(allocator, rbuf[0..n]);
@@ -2462,7 +2462,7 @@ test "hardening: cloaked ShareToken signing, tamper rejection, live cloaked Shar
     while (compat.monoMs() < dl) {
         if (!try cli.tick(5)) break;
         const n = cli.session.transport.receiveFromStream(sid, &rbuf) catch |err| {
-            if (err == error.StreamClosed) break;
+            if (err == error.StreamClosed or err == error.StreamNotFound) break;
             continue;
         };
         if (n > 0) try got.appendSlice(allocator, rbuf[0..n]);

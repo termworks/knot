@@ -140,7 +140,7 @@ pub fn handlePipe(allocator: std.mem.Allocator, args: []const []const u8) !void 
             }
             while (true) {
                 const n = sess.transport.receiveFromStream(sid, &buf) catch |err| {
-                    if (err == error.StreamClosed) return;
+                    if (err == error.StreamClosed or err == error.StreamNotFound) return;
                     return err;
                 };
                 if (n == 0) break;

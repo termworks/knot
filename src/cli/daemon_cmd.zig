@@ -278,7 +278,7 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
             var rounds: usize = 0;
             while (rounds < 8) : (rounds += 1) {
                 const n = sess.transport.receiveFromStream(b.sid, &buf) catch |err| {
-                    if (err == error.StreamClosed) {
+                    if (err == error.StreamClosed or err == error.StreamNotFound) {
                         b.quic_eof = true;
                         if (b.half_closed_ms == 0) b.half_closed_ms = now;
                     }
@@ -328,7 +328,7 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
             }
         }
 
-        if (b.quic_eof and b.pending_to_cfd.items.len == 0) {
+        if ((b.quic_eof and b.pending_to_cfd.items.len == 0) or (b.cfd_eof and b.pending_to_quic.items.len == 0 and b.pending_to_cfd.items.len == 0)) {
             if (!b.cfd_eof) sess.transport.closeStream(b.sid) catch {};
             b.deinit(allocator);
             _ = list.orderedRemove(i);
@@ -393,7 +393,7 @@ fn ensurePeerSession(
     return error.PeerOffline;
 }
 
-const MAX_BRIDGED_STREAMS: usize = 64;
+const MAX_BRIDGED_STREAMS: usize = 128;
 
 const StreamOpenOutcome = enum {
     not_stream_open,
@@ -692,26 +692,26 @@ fn tryHandleStreamOpenInner(
     });
 }
 
-fn handleSignal(_: linux.SIG) callconv(.c) void {
+fn handleSignal(_: posix.SIG) callconv(.c) void {
     g_stop_requested.store(true, .release);
 }
 
 fn installSignalHandlers() void {
-    var sa: linux.Sigaction = .{
+    const sa = posix.Sigaction{
         .handler = .{ .handler = handleSignal },
-        .mask = linux.sigemptyset(),
+        .mask = posix.sigemptyset(),
         .flags = 0,
     };
-    _ = linux.sigaction(linux.SIG.INT, &sa, null);
-    _ = linux.sigaction(linux.SIG.TERM, &sa, null);
+    posix.sigaction(posix.SIG.INT, &sa, null);
+    posix.sigaction(posix.SIG.TERM, &sa, null);
 
     // Ignore SIGPIPE so disconnected CLI Unix sockets never kill the daemon.
-    var ign: linux.Sigaction = .{
-        .handler = .{ .handler = linux.SIG.IGN },
-        .mask = linux.sigemptyset(),
+    const ign = posix.Sigaction{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
         .flags = 0,
     };
-    _ = linux.sigaction(linux.SIG.PIPE, &ign, null);
+    posix.sigaction(posix.SIG.PIPE, &ign, null);
 }
 
 fn dialConfiguredRelays(mgr: *peer_mgr.PeerManager, rt: *const lua_runtime.LuaRuntime) void {
@@ -1387,6 +1387,7 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         }
     }
 
+    mgr.closeAllSessions();
     ui.printOk(allocator, "{s}", .{if (ephemeral) "ephemeral knot session closed (zero trace left on disk)" else "knot daemon stopped cleanly"});
 }
 
