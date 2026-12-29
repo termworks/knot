@@ -159,7 +159,7 @@ pub const ActivePipeStream = struct {
         while (rounds < 16 and !self.quic_eof) : (rounds += 1) {
             if (self.state == .streaming and self.pending_in.items.len > 0) break;
             const n = self.session.transport.receiveFromStream(self.stream_id, &tmp) catch |err| {
-                if (err == error.StreamClosed) self.quic_eof = true;
+                if (err == error.StreamClosed or err == error.StreamNotFound) self.quic_eof = true;
                 break;
             };
             if (n == 0) break;
@@ -415,7 +415,7 @@ pub fn clientPipeExchange(
 
         while (true) {
             const n = live.transport.receiveFromStream(sid, &tmp) catch |err| {
-                if (err == error.StreamClosed) return out.toOwnedSlice(allocator);
+                if (err == error.StreamClosed or err == error.StreamNotFound) return out.toOwnedSlice(allocator);
                 return err;
             };
             if (n == 0) break;
@@ -502,7 +502,7 @@ pub fn clientPipeLocalCmd(
         if (!remote_eof) {
             while (true) {
                 const n = cur.transport.receiveFromStream(sid, &tmp) catch |err| {
-                    if (err == error.StreamClosed) {
+                    if (err == error.StreamClosed or err == error.StreamNotFound) {
                         remote_eof = true;
                         if (transport == .fd) {
                             if (child.pipe_fd >= 0) _ = linux.shutdown(child.pipe_fd, posix.SHUT.WR);

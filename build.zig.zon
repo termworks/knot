@@ -1,6 +1,6 @@
 .{
     .name = .knot,
-    .version = "0.8.0",
+    .version = "0.8.1",
     .minimum_zig_version = "0.17.1",
     .paths = .{
         "build.zig",
@@ -19,8 +19,8 @@
             .hash = "libsafe-0.0.10-ucZASCc5BACJ4_9vTCvhpPMRXY67rLN9TRtocpvAjRS0",
         },
         .libfast = .{
-            .url = "git+https://github.com/libzig/libfast?ref=0.0.23#efdeb6d04bb0f75192102b81ac3cafc96382142c",
-            .hash = "libfast-0.0.23-BoxUpX7NDgAFH8jPuJRndGjqNNoY2mDvw2c6trZtxLa8",
+            .url = "git+https://github.com/libzig/libfast?ref=0.0.24#c9934daad48743780f705af250724ac3358614e5",
+            .hash = "libfast-0.0.24-BoxUpZHYDgAXFNNCjYxNe4mXkBR0pQr0Gat7JT2KsJma",
         },
         .libself = .{
             .url = "git+https://github.com/libzig/libself?ref=0.0.3#7df0a71ea5de3182a3d90caf4f372d6722b02cd6",

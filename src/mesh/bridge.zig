@@ -624,7 +624,7 @@ pub const BridgeDispatcher = struct {
         var drained: usize = 0;
         while (drained < MAX_TICK_BYTES) {
             const n = s.up_sess.transport.receiveFromStream(s.up_sid, tmp) catch |err| {
-                if (err == error.StreamClosed) eof = true;
+                if (err == error.StreamClosed or err == error.StreamNotFound) eof = true;
                 break;
             };
             if (n == 0) break;
@@ -817,7 +817,7 @@ pub const BridgeDispatcher = struct {
         var drained: usize = 0;
         while (drained < MAX_TICK_BYTES) {
             const n = ds.transport.receiveFromStream(s.down_sid, tmp) catch |err| {
-                if (err == error.StreamClosed) eof = true;
+                if (err == error.StreamClosed or err == error.StreamNotFound) eof = true;
                 break;
             };
             if (n == 0) break;
@@ -878,7 +878,7 @@ pub const BridgeDispatcher = struct {
         var drained: usize = 0;
         while (drained < MAX_TICK_BYTES) {
             const n = s.up_sess.transport.receiveFromStream(s.up_sid, tmp) catch |err| {
-                if (err == error.StreamClosed) eof = true;
+                if (err == error.StreamClosed or err == error.StreamNotFound) eof = true;
                 break;
             };
             if (n == 0) break;
@@ -962,7 +962,7 @@ pub const BridgeDispatcher = struct {
                 if (avail == 0) break;
                 const cap = @min(tmp.len, avail);
                 const n = s.up_sess.transport.receiveFromStream(s.up_sid, tmp[0..cap]) catch |err| {
-                    if (err == error.StreamClosed) {
+                    if (err == error.StreamClosed or err == error.StreamNotFound) {
                         s.up_eof = true;
                         if (s.half_closed_ms == 0) s.half_closed_ms = now;
                         if (!s.down_fin_sent) {
@@ -1008,7 +1008,7 @@ pub const BridgeDispatcher = struct {
                 if (avail == 0) break;
                 const cap = @min(tmp.len, avail);
                 const n = ds.transport.receiveFromStream(s.down_sid, tmp[0..cap]) catch |err| {
-                    if (err == error.StreamClosed) {
+                    if (err == error.StreamClosed or err == error.StreamNotFound) {
                         s.down_eof = true;
                         if (s.half_closed_ms == 0) s.half_closed_ms = now;
                         if (!s.up_fin_sent) {
@@ -1070,7 +1070,7 @@ pub fn openBastionHopStream(
         try mgr.tick(10);
         const live = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
         const n = live.transport.receiveFromStream(sid, &tmp) catch |err| {
-            if (err == error.StreamClosed) return error.AccessDenied;
+            if (err == error.StreamClosed or err == error.StreamNotFound) return error.AccessDenied;
             return err;
         };
         if (n > 0) {
@@ -1140,7 +1140,7 @@ pub fn openE2eIntroStream(
         try mgr.tick(10);
         const live = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
         const n = live.transport.receiveFromStream(sid, &tmp) catch |err| {
-            if (err == error.StreamClosed) return error.AccessDenied;
+            if (err == error.StreamClosed or err == error.StreamNotFound) return error.AccessDenied;
             return err;
         };
         if (n > 0) {

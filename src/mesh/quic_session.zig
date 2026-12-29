@@ -678,8 +678,9 @@ pub const PeerSession = struct {
             if (stream_id == 0) return true;
             if (self.transport.connection.getStream(stream_id)) |s| {
                 if (s.priority.urgency <= 1) return true;
+                return s.sendPendingLen() < 2 * 1024 * 1024 and self.transport.connection.connSendCredit() > 0;
             }
-            return self.transport.availableCwnd() > 0 and self.transport.connection.connSendCredit() > 0;
+            return self.transport.connection.connSendCredit() > 0;
         }
         return self.transport.unacked_frames.items.len < MAX_UNACKED_FRAMES;
     }
@@ -759,14 +760,16 @@ pub const PeerSession = struct {
     pub fn streamWritableBytes(self: *PeerSession, stream_id: u64) usize {
         if (!self.canQueueForStream(stream_id)) return 0;
         const stream = self.transport.connection.getStream(stream_id) orelse return 0;
-        const total_produced = stream.send_offset + stream.sendPendingLen();
+        const pending = stream.sendPendingLen();
+        const total_produced = stream.send_offset + pending;
         if (stream.send_max <= total_produced) return 0;
         var avail: usize = @intCast(stream.send_max - total_produced);
         if (self.quic_v2_active and stream.priority.urgency >= 2) {
-            const cw = self.transport.availableCwnd();
+            const max_buf: usize = 512 * 1024;
+            if (pending >= max_buf) return 0;
+            const ring_room = max_buf - pending;
             const cc = self.transport.connection.connSendCredit();
-            const lim: usize = @intCast(@min(@as(u64, avail), @min(cw, cc)));
-            avail = lim;
+            avail = @intCast(@min(@as(u64, @min(avail, ring_room)), cc));
         }
         return avail;
     }
@@ -1107,6 +1110,10 @@ pub const PeerSession = struct {
                             ooo_len += 1;
                         }
                     } else {
+                        if (self.transport.connection.isStreamReaped(sf.stream_id)) {
+                            offset += dec.consumed;
+                            continue;
+                        }
                         if (end_off > INITIAL_STREAM_RECV_MAX) return error.StreamWindowExceeded;
                         var seen_new = false;
                         for (new_sids[0..new_sids_len]) |ns| {
@@ -1116,7 +1123,7 @@ pub const PeerSession = struct {
                             }
                         }
                         if (!seen_new) {
-                            if (self.transport.connection.streams.count() + new_sids_len >= MAX_CONN_STREAMS) return error.TooManyStreams;
+                            if (self.transport.connection.activeStreamCount() + new_sids_len >= MAX_CONN_STREAMS) return error.TooManyStreams;
                             new_sids[new_sids_len] = sf.stream_id;
                             new_sids_len += 1;
                         }
@@ -1218,6 +1225,10 @@ pub const PeerSession = struct {
                             ooo_len += 1;
                         }
                     } else {
+                        if (self.transport.connection.isStreamReaped(sid_v.value)) {
+                            offset = idx + data_len;
+                            continue;
+                        }
                         if (end_off > INITIAL_STREAM_RECV_MAX) return error.StreamWindowExceeded;
                         var seen_new = false;
                         for (new_sids[0..new_sids_len]) |ns| {
@@ -1227,7 +1238,7 @@ pub const PeerSession = struct {
                             }
                         }
                         if (!seen_new) {
-                            if (self.transport.connection.streams.count() + new_sids_len >= MAX_CONN_STREAMS) return error.TooManyStreams;
+                            if (self.transport.connection.activeStreamCount() + new_sids_len >= MAX_CONN_STREAMS) return error.TooManyStreams;
                             new_sids[new_sids_len] = sid_v.value;
                             new_sids_len += 1;
                         }

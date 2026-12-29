@@ -300,7 +300,7 @@ pub const Socks5Server = struct {
                 .awaiting_proxy_ack => {
                     if (c.ack_len < c.ack_buf.len) {
                         const n = live.transport.receiveFromStream(c.sid, c.ack_buf[c.ack_len..]) catch |err| {
-                            if (err == error.StreamClosed) {
+                            if (err == error.StreamClosed or err == error.StreamNotFound) {
                                 sendReply(c.local_fd, 0x05) catch {};
                                 self.closeConn(live, i);
                                 continue;

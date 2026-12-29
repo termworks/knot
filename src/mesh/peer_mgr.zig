@@ -674,6 +674,15 @@ pub const PeerManager = struct {
         }
     }
 
+    pub fn closeAllSessions(self: *PeerManager) void {
+        var it = self.sessions.valueIterator();
+        while (it.next()) |s| {
+            s.*.transport.sendClose() catch {};
+            s.*.transport.flush() catch {};
+        }
+        self.pumpCloakTx();
+    }
+
     pub fn disconnectDid(self: *PeerManager, did: []const u8) void {
         var to_remove: std.ArrayList(u64) = .empty;
         defer to_remove.deinit(self.allocator);

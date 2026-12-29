@@ -202,7 +202,7 @@ pub fn handleTunnel(allocator: std.mem.Allocator, args: []const []const u8) !voi
                 var r_rounds: usize = 0;
                 while (r_rounds < 16) : (r_rounds += 1) {
                     const n = cur.transport.receiveFromStream(rev.sid, &rtmp) catch |err| {
-                        if (err == error.StreamClosed) ctrl_closed = true;
+                        if (err == error.StreamClosed or err == error.StreamNotFound) ctrl_closed = true;
                         break;
                     };
                     if (n == 0) break;

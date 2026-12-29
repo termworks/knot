@@ -1,5 +1,6 @@
 const std = @import("std");
 const posix = std.posix;
+const linux = std.os.linux;
 const compat = @import("../core/compat.zig");
 
 pub const FLAG_ICANON: u8 = 0x01;
@@ -21,7 +22,9 @@ pub const PredictMode = enum {
 /// Query live PTY termios flags (ICANON, ECHO, ISIG) to gate speculative local echo safely.
 pub fn pollTtyFlags(master_fd: posix.fd_t) u8 {
     if (master_fd < 0) return 0;
-    const t = posix.tcgetattr(master_fd) catch return 0;
+    var t: linux.termios = std.mem.zeroes(linux.termios);
+    const rc = linux.ioctl(master_fd, linux.T.CGETS, @intFromPtr(&t));
+    if (linux.errno(rc) != .SUCCESS) return 0;
     var flags: u8 = 0;
     if (t.lflag.ICANON) flags |= FLAG_ICANON;
     if (t.lflag.ECHO) flags |= FLAG_ECHO;

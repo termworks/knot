@@ -267,7 +267,7 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
             var rounds: usize = 0;
             while (rounds < 8) : (rounds += 1) {
                 const n = cur.transport.receiveFromStream(sid, &tmp) catch |err| {
-                    if (err == error.StreamClosed) {
+                    if (err == error.StreamClosed or err == error.StreamNotFound) {
                         quic_eof = true;
                         if (in_is_tty and !local_eof) {
                             local_eof = true;
