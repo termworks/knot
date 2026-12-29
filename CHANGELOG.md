@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.1] - 2026-12-29
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Reap streams, signals, and cp resume
+
+## [0.8.0] - 2026-12-29
+
 ## [0.8.0] - 2026-12-29
 
 ### <!-- 0 -->⛰️  Features
