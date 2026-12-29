@@ -353,7 +353,7 @@ pub fn checkFirstFramePin(allocator: std.mem.Allocator, kind: wire.StreamKind, c
             const req_cap: []const u8 = switch (msg_byte) {
                 0x01 => "exec",
                 0x02 => "shell",
-                0x03, 0x04, 0x19 => "cp",
+                0x03, 0x04, 0x19, 0x1B, 0x1C => "cp",
                 else => return .deny,
             };
             if (!config_mod.capMatches(cap, req_cap)) return .deny;

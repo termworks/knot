@@ -13,6 +13,7 @@ pub const libvine = @import("libvine");
 pub const zlua = @import("zlua");
 
 pub const compat = @import("core/compat.zig");
+pub const epoll = @import("core/epoll.zig");
 pub const paths = @import("core/paths.zig");
 pub const ui = @import("core/ui.zig");
 pub const qr = @import("core/qr.zig");
@@ -27,10 +28,13 @@ pub const mesh_store = @import("mesh/mesh_store.zig");
 pub const bridge = @import("mesh/bridge.zig");
 pub const quic_session = @import("mesh/quic_session.zig");
 pub const peer_mgr = @import("mesh/peer_mgr.zig");
+pub const quic_v2_tests = @import("mesh/quic_v2_tests.zig");
 pub const client = @import("cli/client.zig");
 pub const daemon_cmd = @import("cli/daemon_cmd.zig");
 pub const mesh_cmd = @import("cli/mesh_cmd.zig");
 pub const privilege = @import("fleet/privilege.zig");
+pub const predict = @import("fleet/predict.zig");
+pub const ssp = @import("fleet/ssp.zig");
 pub const link = @import("fleet/link.zig");
 pub const dispatcher = @import("fleet/dispatcher.zig");
 pub const sandbox = @import("broker/sandbox.zig");
@@ -840,6 +844,7 @@ fn handleConfig(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
 test {
     _ = compat;
+    _ = epoll;
     _ = paths;
     _ = ui;
     _ = cli;
@@ -851,10 +856,13 @@ test {
     _ = invite;
     _ = quic_session;
     _ = peer_mgr;
+    _ = quic_v2_tests;
     _ = client;
     _ = daemon_cmd;
     _ = mesh_cmd;
     _ = privilege;
+    _ = predict;
+    _ = ssp;
     _ = link;
     _ = dispatcher;
     _ = sandbox;

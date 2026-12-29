@@ -9,6 +9,35 @@ const mesh_store_mod = @import("mesh_store.zig");
 const wire = @import("wire.zig");
 const qs = @import("quic_session.zig");
 
+pub const CachedZeroRttTicket = struct {
+    peer_did: []u8,
+    peer_name: []u8,
+    peer_pq_pub: [qs.PQ_PUB_LEN]u8 = @splat(0),
+    has_pq_pub: bool = false,
+    ticket: []u8,
+    psk: [32]u8,
+    expires_at: i64,
+
+    pub fn deinit(self: *CachedZeroRttTicket, allocator: std.mem.Allocator) void {
+        std.crypto.secureZero(u8, &self.psk);
+        allocator.free(self.peer_did);
+        allocator.free(self.peer_name);
+        allocator.free(self.ticket);
+    }
+};
+
+pub const PendingZeroRttDial = struct {
+    client_cid: [wire.CONN_ID_LEN]u8,
+    client_nonce: [16]u8,
+    psk: [32]u8,
+    peer_did: []u8,
+    peer_name: []u8,
+    peer_pq_pub: [qs.PQ_PUB_LEN]u8 = @splat(0),
+    has_pq_pub: bool = false,
+    peer_addr: posix.sockaddr.storage,
+    completed: bool = false,
+};
+
 pub const PendingDial = struct {
     client_cid: [wire.CONN_ID_LEN]u8,
     kem_sk: qs.HybridKem.SecretKey,
@@ -72,6 +101,7 @@ pub const PeerManager = struct {
     udp_fd: posix.socket_t,
     bound_port: u16,
     listen_addr: []u8,
+    rx_batch: *wire.RecvBatch,
     cloak_key: ?[wire.CLOAK_KEY_LEN]u8 = null,
     cloak_sink_fd: posix.socket_t = -1,
     cloak_sink_addr: ?posix.sockaddr.storage = null,
@@ -93,6 +123,9 @@ pub const PeerManager = struct {
     global_reject_rl: wire.GlobalRateLimiter = wire.GlobalRateLimiter.init(8, 200),
     replay_cache: wire.ReplayCache = .{},
     intro_replay_cache: wire.ReplayCache = .{ .ttl_ms = 360_000 },
+    zero_rtt_mgr: qs.ZeroRttTicketManager,
+    resumption_tickets: std.ArrayList(CachedZeroRttTicket) = .empty,
+    pending_zero_rtt: ?PendingZeroRttDial = null,
     last_keepalive_ms: i64 = 0,
 
     // Extension hooks for streams, datagrams, STUN/relay, and lifecycle events.
@@ -137,22 +170,14 @@ pub const PeerManager = struct {
             try relay_keys.append(allocator, wire.SrcKey.fromStorage(wire.sockaddrToStorage(rsin)));
         }
 
-        var cloak_sink_fd: posix.socket_t = -1;
-        var cloak_sink_addr: ?posix.sockaddr.storage = null;
-        var cloak_tx_fd: posix.socket_t = -1;
-        var cloak_tx_port: u16 = 0;
-        if (cfg.cloak_key != null) {
-            const sink = try wire.bindExclusiveLoopbackUdp();
-            cloak_sink_fd = sink.fd;
-            cloak_sink_addr = sink.addr;
-            const tx = try wire.bindExclusiveLoopbackUdp();
-            cloak_tx_fd = tx.fd;
-            cloak_tx_port = tx.bound_port;
-        }
-        errdefer {
-            if (cloak_sink_fd >= 0) compat.closeFd(cloak_sink_fd);
-            if (cloak_tx_fd >= 0) compat.closeFd(cloak_tx_fd);
-        }
+        const cloak_sink_fd: posix.socket_t = -1;
+        const cloak_sink_addr: ?posix.sockaddr.storage = null;
+        const cloak_tx_fd: posix.socket_t = -1;
+        const cloak_tx_port: u16 = 0;
+
+        const rx_batch = try allocator.create(wire.RecvBatch);
+        rx_batch.* = .{};
+        errdefer allocator.destroy(rx_batch);
 
         return .{
             .allocator = allocator,
@@ -165,6 +190,7 @@ pub const PeerManager = struct {
             .udp_fd = bound.fd,
             .bound_port = bound.bound_port,
             .listen_addr = listen_str,
+            .rx_batch = rx_batch,
             .cloak_key = cfg.cloak_key,
             .cloak_sink_fd = cloak_sink_fd,
             .cloak_sink_addr = cloak_sink_addr,
@@ -175,21 +201,12 @@ pub const PeerManager = struct {
             .configured_relay_keys = relay_keys,
             .reassembler = wire.HandshakeReassembler.init(allocator),
             .trusted_reassembler = wire.HandshakeReassembler.init(allocator),
+            .zero_rtt_mgr = qs.ZeroRttTicketManager.init(),
             .last_keepalive_ms = compat.monoMs(),
         };
     }
 
     pub fn enableCloak(self: *PeerManager, key: [wire.CLOAK_KEY_LEN]u8) !void {
-        if (self.cloak_sink_fd < 0) {
-            const sink = try wire.bindExclusiveLoopbackUdp();
-            self.cloak_sink_fd = sink.fd;
-            self.cloak_sink_addr = sink.addr;
-        }
-        if (self.cloak_tx_fd < 0) {
-            const tx = try wire.bindExclusiveLoopbackUdp();
-            self.cloak_tx_fd = tx.fd;
-            self.cloak_tx_port = tx.bound_port;
-        }
         self.cloak_key = key;
         if (self.on_cloak_changed) |cb| cb(self.hook_ctx, self.cloak_key);
     }
@@ -237,39 +254,59 @@ pub const PeerManager = struct {
         return self.cloak_key;
     }
 
+    fn sendPacketSinkCallback(ctx: ?*anyopaque, data: []const u8, dst: posix.sockaddr.storage) anyerror!void {
+        const self: *PeerManager = @ptrCast(@alignCast(ctx orelse return error.InvalidState));
+        if (self.cloakKeyForDest(dst)) |ck| {
+            _ = try wire.sendtoStorageCloaked(self.udp_fd, data, dst, ck);
+        } else {
+            _ = try wire.sendtoStorage(self.udp_fd, data, dst);
+        }
+    }
+
+    fn pathValidatedCallback(ctx: ?*anyopaque, path_idx: usize, addr: posix.sockaddr.storage) void {
+        const sess: *qs.PeerSession = @ptrCast(@alignCast(ctx orelse return));
+        sess.transport.promotePathToPrimary(path_idx);
+        sess.transport.peer_address = addr;
+        if (sess.wire_peer_addr != null) sess.wire_peer_addr = addr;
+        if (sess.path == .relay) {
+            sess.path = .direct;
+            sess.transport.setPmtudEnabled(true);
+        }
+        sess.migrated_addr_dirty = true;
+    }
+
+    pub fn nextTimeoutMs(self: *PeerManager) u32 {
+        if (self.sessions.count() == 0 and self.pending_dials.count() == 0) return 200;
+        var min_ms: u32 = if (self.pending_dials.count() > 0) 10 else 25;
+        var it = self.sessions.valueIterator();
+        while (it.next()) |sp| {
+            const t = sp.*.transport.nextTimeoutMs();
+            if (t < min_ms) min_ms = t;
+        }
+        return @max(@as(u32, 1), min_ms);
+    }
+
+    /// Trigger active CID rotation and path re-probing across live direct v2 sessions on interface/route change.
+    pub fn onNetworkInterfaceChange(self: *PeerManager) void {
+        var it = self.sessions.valueIterator();
+        while (it.next()) |sp| {
+            const sess = sp.*;
+            if (!sess.quic_v2_active or sess.path == .relay) continue;
+            if (sess.effectivePeerAddress()) |pa| {
+                const new_cid = sess.transport.rotateToUnusedPeerCid();
+                var tok: [8]u8 = undefined;
+                compat.randomBytes(&tok);
+                _ = sess.transport.addOrProbePath(pa, new_cid, tok, false) catch {};
+            }
+        }
+    }
+
     fn pumpCloakTxCallback(ctx: ?*anyopaque) void {
-        const self: *PeerManager = @ptrCast(@alignCast(ctx orelse return));
-        self.pumpCloakTx();
+        _ = ctx;
     }
 
     pub fn pumpCloakTx(self: *PeerManager) void {
-        const ck = self.cloak_key orelse return;
-        if (self.cloak_sink_fd < 0 or self.cloak_tx_port == 0) return;
-        var buf: [2048]u8 = undefined;
-        var rounds: usize = 0;
-        while (rounds < 4096) : (rounds += 1) {
-            const pkt = wire.recvfromStorage(self.cloak_sink_fd, &buf, true) catch break;
-            if (pkt.len < 1 + wire.CONN_ID_LEN + 1 + 16) continue;
-            if (pkt.src.family != posix.AF.INET) continue;
-            const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pkt.src));
-            if (std.mem.bigToNative(u32, sin.addr) != 0x7f000001) continue;
-            if (std.mem.bigToNative(u16, sin.port) != self.cloak_tx_port) continue;
-
-            const dcid = buf[1 .. 1 + wire.CONN_ID_LEN];
-            var target_dst: ?posix.sockaddr.storage = null;
-            var it = self.sessions.valueIterator();
-            while (it.next()) |sp| {
-                const s = sp.*;
-                const dst = s.wire_peer_addr orelse continue;
-                if (std.mem.eql(u8, &s.remote_cid, dcid)) {
-                    target_dst = dst;
-                    if (s.confirmed) break;
-                }
-            }
-            if (target_dst) |dst| {
-                _ = wire.sendtoStorageCloaked(self.udp_fd, buf[0..pkt.len], dst, ck) catch {};
-            }
-        }
+        _ = self;
     }
 
     pub fn deinit(self: *PeerManager) void {
@@ -290,11 +327,15 @@ pub const PeerManager = struct {
         self.configured_relay_keys.deinit(self.allocator);
         self.reassembler.deinit();
         self.trusted_reassembler.deinit();
+        self.zero_rtt_mgr.deinit();
+        for (self.resumption_tickets.items) |*t| t.deinit(self.allocator);
+        self.resumption_tickets.deinit(self.allocator);
 
         if (self.cloak_sink_fd >= 0) compat.closeFd(self.cloak_sink_fd);
         if (self.cloak_tx_fd >= 0) compat.closeFd(self.cloak_tx_fd);
         if (self.cloak_key) |*ck| std.crypto.secureZero(u8, ck);
         compat.closeFd(self.udp_fd);
+        self.allocator.destroy(self.rx_batch);
         self.allocator.free(self.listen_addr);
     }
 
@@ -1009,6 +1050,160 @@ pub const PeerManager = struct {
         return self.dialExpected(addr_spec, null, join_token, timeout_ms);
     }
 
+    pub fn hasResumptionTicket(self: *const PeerManager, peer_did: []const u8) bool {
+        const now = compat.nowSec();
+        for (self.resumption_tickets.items) |t| {
+            if (std.mem.eql(u8, t.peer_did, peer_did) and now < t.expires_at) return true;
+        }
+        return false;
+    }
+
+    fn takeResumptionTicket(self: *PeerManager, peer_did: []const u8) ?CachedZeroRttTicket {
+        const now = compat.nowSec();
+        var i: usize = 0;
+        while (i < self.resumption_tickets.items.len) {
+            if (now >= self.resumption_tickets.items[i].expires_at) {
+                var old = self.resumption_tickets.orderedRemove(i);
+                old.deinit(self.allocator);
+                continue;
+            }
+            if (std.mem.eql(u8, self.resumption_tickets.items[i].peer_did, peer_did)) {
+                return self.resumption_tickets.orderedRemove(i);
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    fn storeResumptionTicket(
+        self: *PeerManager,
+        sess: *const qs.PeerSession,
+        ticket: []const u8,
+        psk: [32]u8,
+        ttl_sec: i64,
+    ) void {
+        if (ticket.len == 0 or ticket.len > 512) return;
+        const now = compat.nowSec();
+        for (self.resumption_tickets.items, 0..) |*existing, idx| {
+            if (std.mem.eql(u8, existing.peer_did, sess.peer_did)) {
+                var old = self.resumption_tickets.orderedRemove(idx);
+                old.deinit(self.allocator);
+                break;
+            }
+        }
+        if (self.resumption_tickets.items.len >= 64) {
+            var old = self.resumption_tickets.orderedRemove(0);
+            old.deinit(self.allocator);
+        }
+        const t_dup = self.allocator.dupe(u8, ticket) catch return;
+        const d_dup = self.allocator.dupe(u8, sess.peer_did) catch {
+            self.allocator.free(t_dup);
+            return;
+        };
+        const n_dup = self.allocator.dupe(u8, sess.peer_name) catch {
+            self.allocator.free(t_dup);
+            self.allocator.free(d_dup);
+            return;
+        };
+        self.resumption_tickets.append(self.allocator, .{
+            .peer_did = d_dup,
+            .peer_name = n_dup,
+            .peer_pq_pub = sess.peer_pq_pub,
+            .has_pq_pub = sess.has_peer_pq_pub,
+            .ticket = t_dup,
+            .psk = psk,
+            .expires_at = now + @min(@max(ttl_sec, 60), 86400),
+        }) catch {
+            self.allocator.free(t_dup);
+            self.allocator.free(d_dup);
+            self.allocator.free(n_dup);
+        };
+    }
+
+    fn issueZeroRttTicket(self: *PeerManager, sess: *qs.PeerSession) void {
+        if (!self.config.quic.zero_rtt or sess.ticket_issued or sess.isIntroSession() or !sess.has_peer_pq_pub) return;
+        const pq_pin = identity_mod.computePqPinForDid(self.allocator, sess.peer_did, &sess.peer_pq_pub) catch return;
+        var psk: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &psk);
+        compat.randomBytes(&psk);
+        const ticket = self.zero_rtt_mgr.mintTicket(self.allocator, sess.peer_did, pq_pin, psk, 86400) catch return;
+        defer self.allocator.free(ticket);
+
+        const t_b64_len = std.base64.url_safe_no_pad.Encoder.calcSize(ticket.len);
+        const t_b64 = self.allocator.alloc(u8, t_b64_len) catch return;
+        defer self.allocator.free(t_b64);
+        _ = std.base64.url_safe_no_pad.Encoder.encode(t_b64, ticket);
+
+        var p_b64_buf: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &p_b64_buf);
+        const p_b64 = std.base64.url_safe_no_pad.Encoder.encode(&p_b64_buf, &psk);
+
+        var msg: std.ArrayList(u8) = .empty;
+        defer msg.deinit(self.allocator);
+        msg.appendSlice(self.allocator, "{\"type\":\"ticket\",\"ttl\":86400,\"ticket\":") catch return;
+        wire.jsonEscapeAppend(self.allocator, &msg, t_b64) catch return;
+        msg.appendSlice(self.allocator, ",\"psk\":") catch return;
+        wire.jsonEscapeAppend(self.allocator, &msg, p_b64) catch return;
+        msg.append(self.allocator, '}') catch return;
+        sess.sendCtrlJson(msg.items) catch return;
+        sess.ticket_issued = true;
+    }
+
+    /// 0-RTT 1-packet reconnect using a cached PQ resumption ticket.
+    pub fn dialZeroRtt(
+        self: *PeerManager,
+        addr_spec: []const u8,
+        expected_did: []const u8,
+        timeout_ms: u32,
+    ) !*qs.PeerSession {
+        var cached = self.takeResumptionTicket(expected_did) orelse return error.NoResumptionTicket;
+        defer cached.deinit(self.allocator);
+
+        const hp = try wire.parseHostPort(addr_spec, 7443);
+        const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
+        const target_storage = wire.sockaddrToStorage(sin);
+
+        const cid = qs.randomCid();
+        const cid_key = qs.cidToU64(cid);
+        var cnonce: [16]u8 = undefined;
+        compat.randomBytes(&cnonce);
+
+        const pkt = try qs.encodeZeroRttRequest(self.allocator, cid, cnonce, cached.ticket, cached.psk);
+        defer self.allocator.free(pkt);
+
+        self.pending_zero_rtt = .{
+            .client_cid = cid,
+            .client_nonce = cnonce,
+            .psk = cached.psk,
+            .peer_did = cached.peer_did,
+            .peer_name = cached.peer_name,
+            .peer_pq_pub = cached.peer_pq_pub,
+            .has_pq_pub = cached.has_pq_pub,
+            .peer_addr = target_storage,
+        };
+        defer {
+            if (self.pending_zero_rtt) |*pzr| std.crypto.secureZero(u8, &pzr.psk);
+            self.pending_zero_rtt = null;
+        }
+
+        const deadline = compat.monoMs() + @as(i64, @max(timeout_ms, 150));
+        var last_send: i64 = 0;
+        while (compat.monoMs() < deadline) {
+            const now = compat.monoMs();
+            if (now - last_send >= 80) {
+                _ = wire.sendtoStorageCloaked(self.udp_fd, pkt, target_storage, self.cloakKeyForDest(target_storage)) catch {};
+                last_send = now;
+            }
+            try self.tick(10);
+            if (self.pending_zero_rtt) |pzr| {
+                if (pzr.completed) {
+                    return self.sessions.get(cid_key) orelse return error.ConnectionClosed;
+                }
+            }
+        }
+        return error.DialTimeout;
+    }
+
     pub fn dialExpected(
         self: *PeerManager,
         addr_spec: []const u8,
@@ -1016,6 +1211,15 @@ pub const PeerManager = struct {
         join_token: ?*const invite_mod.InviteToken,
         timeout_ms: u32,
     ) !*qs.PeerSession {
+        if (join_token == null and self.config.quic.zero_rtt) {
+            if (expected_did) |ed| {
+                if (self.hasResumptionTicket(ed)) {
+                    if (self.dialZeroRtt(addr_spec, ed, @min(timeout_ms, 300))) |zsess| {
+                        return zsess;
+                    } else |_| {}
+                }
+            }
+        }
         const hp = try wire.parseHostPort(addr_spec, 7443);
         const sin = try wire.parseIpv4Sockaddr(hp.host, hp.port);
         const target_storage = wire.sockaddrToStorage(sin);
@@ -1215,28 +1419,60 @@ pub const PeerManager = struct {
     }
 
     /// Process incoming UDP packets, Stream 0 roster gossip, pings, and remote closures.
+    /// Probe additional roster endpoints as Multipath QUIC standby/active paths when multipath != single.
+    fn probeMultipathCandidates(self: *PeerManager, sess: *qs.PeerSession) void {
+        if (!sess.quic_v2_active or self.config.quic.multipath == .single or sess.path == .relay) return;
+        if (sess.transport.activePathCount() >= 2) return;
+        const peer = self.findPeerByDid(sess.peer_did) orelse return;
+        const primary = sess.effectivePeerAddress() orelse return;
+        const primary_key = wire.SrcKey.fromStorage(primary);
+        const standby = (self.config.quic.multipath == .failover);
+        for (peer.endpoints.items) |ep| {
+            const hp = wire.parseHostPort(ep, 7443) catch continue;
+            const ip4 = wire.parseIpv4Literal(hp.host) orelse continue;
+            const sin = posix.sockaddr.in{
+                .family = posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, hp.port),
+                .addr = @bitCast(ip4),
+            };
+            const cand = wire.sockaddrToStorage(sin);
+            if (wire.SrcKey.fromStorage(cand).eql(primary_key)) continue;
+            const new_cid = sess.transport.rotateToUnusedPeerCid();
+            var tok: [8]u8 = undefined;
+            compat.randomBytes(&tok);
+            _ = sess.transport.addOrProbePath(cand, new_cid, tok, standby) catch break;
+            break;
+        }
+    }
+
     pub fn tick(self: *PeerManager, poll_ms: i32) !void {
         if (self.on_pump_relays) |cb| cb(self.hook_ctx, self);
         if (self.rendezvous_pump) |cb| cb(self.rendezvous_ctx, self);
         self.pumpCloakTx();
-        const ready = wire.pollTwoFdsReadable(self.udp_fd, self.cloak_sink_fd, poll_ms);
-        if (ready.b) self.pumpCloakTx();
-        if (ready.a) {
-            var buf: [2128]u8 = undefined;
-            var uncloak_buf: [2128]u8 = undefined;
-            var count: usize = 0;
-            while (count < 128) : (count += 1) {
-                const pkt = wire.recvfromStorage(self.udp_fd, &buf, true) catch |err| {
-                    if (err == error.WouldBlock) break;
-                    break;
-                };
-                if (pkt.len == 0) continue;
-                const payload = if (self.cloak_key != null and !self.isRelayedStorage(pkt.src))
-                    (wire.uncloakPacket(self.cloak_key.?, buf[0..pkt.len], &uncloak_buf) orelse continue)
-                else
-                    buf[0..pkt.len];
-                if (payload.len == 0) continue;
-                self.handleUdpPacket(payload, pkt.src);
+        const ready_a: bool = if (poll_ms > 0) blk: {
+            const r = wire.pollTwoFdsReadable(self.udp_fd, self.cloak_sink_fd, poll_ms);
+            if (r.b) self.pumpCloakTx();
+            break :blk r.a;
+        } else true;
+        if (ready_a) {
+            var uncloak_buf: [wire.BATCH_PKT_BUF]u8 = undefined;
+            var rounds: usize = 0;
+            while (rounds < 8) : (rounds += 1) {
+                const n = self.rx_batch.recv(self.udp_fd);
+                if (n == 0) break;
+                for (0..n) |idx| {
+                    const pkt_len = self.rx_batch.lens[idx];
+                    if (pkt_len == 0) continue;
+                    const src = self.rx_batch.srcs[idx];
+                    const raw = self.rx_batch.bufs[idx][0..pkt_len];
+                    const payload = if (self.cloak_key != null and !self.isRelayedStorage(src))
+                        (wire.uncloakPacket(self.cloak_key.?, raw, &uncloak_buf) orelse continue)
+                    else
+                        raw;
+                    if (payload.len == 0) continue;
+                    self.handleUdpPacket(payload, src);
+                }
+                if (n < wire.BATCH_MAX) break;
             }
         }
 
@@ -1372,15 +1608,32 @@ pub const PeerManager = struct {
                 }
             }
 
-            // Dispatch received QUIC DATAGRAMs (0x01 VPN, 0x02 UDP proxy; 0x03/0x04 handled synchronously in feedPacketSafe).
+            // Dispatch received QUIC DATAGRAMs (0x01 VPN, 0x02 UDP proxy, 0x05 term_sync, 0x06 pipe_dgram, 0x07 probe).
             while (sess.transport.recvDatagram()) |dgram| {
                 defer self.allocator.free(dgram);
                 if (dgram.len > 1) {
                     if (wire.DatagramKind.fromByte(dgram[0])) |dk| {
                         if (dk == .path_challenge or dk == .path_response) continue;
+                        if (dk == .probe) {
+                            self.handleProbeDatagram(sess, dgram[1..]);
+                            continue;
+                        }
                         if (self.on_datagram) |cb| cb(self.hook_ctx, sess, dk, dgram[1..]);
                     }
                 }
+            }
+
+            // Send sub-ms unreliable DATAGRAM probes every 2s on v2 sessions for jitter/RTT telemetry.
+            if (sess.quic_v2_active and (now - sess.last_probe_sent_ms) >= 2000) {
+                sess.last_probe_sent_ms = now;
+                sess.probe_seq +%= 1;
+                var p_dgram: [26]u8 = undefined;
+                p_dgram[0] = @backingInt(wire.DatagramKind.probe);
+                p_dgram[1] = 0; // ping
+                std.mem.writeInt(u64, p_dgram[2..10], sess.probe_seq, .big);
+                std.mem.writeInt(u64, p_dgram[10..18], @intCast(@max(@as(i64, 0), compat.monoMs()) * 1000), .big);
+                std.mem.writeInt(u64, p_dgram[18..26], 0, .big);
+                sess.sendDatagram(&p_dgram) catch {};
             }
 
             if (do_ping) {
@@ -1388,6 +1641,7 @@ pub const PeerManager = struct {
                 var pbuf: [96]u8 = undefined;
                 const ping_msg = std.fmt.bufPrint(&pbuf, "{{\"type\":\"ping\",\"ts\":{d}}}", .{now}) catch "";
                 if (ping_msg.len > 0) sess.sendCtrlJson(ping_msg) catch {};
+                self.probeMultipathCandidates(sess);
             }
 
             sess.transport.flush() catch {};
@@ -1742,6 +1996,14 @@ pub const PeerManager = struct {
         }
         if (b0 == wire.PACKET_SERVER_HELLO) {
             self.handleServerHello(data, src);
+            return;
+        }
+        if (b0 == wire.PACKET_ZERO_RTT and data.len >= 4) {
+            if (std.mem.eql(u8, data[1..4], &qs.ZERO_RTT_REQ_MAGIC)) {
+                self.handleZeroRttRequest(data, src);
+            } else if (std.mem.eql(u8, data[1..4], &qs.ZERO_RTT_ACK_MAGIC)) {
+                self.handleZeroRttReply(data, src);
+            }
             return;
         }
         // ShortHeader QUIC 1-RTT packet: 01xxxxxx + 8-byte DCID
@@ -2187,23 +2449,21 @@ pub const PeerManager = struct {
 
         const resolved_name = if (self.findPeerByDid(ch.client_did)) |p| p.name else ch.client_name;
         const is_relayed = self.isRelayedStorage(src);
-        const use_cloak = !is_relayed and self.cloak_key != null and self.cloak_sink_addr != null and self.cloak_tx_fd >= 0;
+        const use_cloak = !is_relayed and self.cloak_key != null;
         const sess = qs.PeerSession.init(
             self.allocator,
-            if (use_cloak) self.cloak_tx_fd else self.udp_fd,
+            self.udp_fd,
             srv_cid,
             ch.client_cid,
             secrets,
             true,
-            if (use_cloak) self.cloak_sink_addr.? else src,
+            src,
             ch.client_did,
             resolved_name,
         ) catch return;
-        if (use_cloak) {
-            sess.wire_peer_addr = src;
-            sess.cloak_ctx = self;
-            sess.on_cloak_flush = pumpCloakTxCallback;
-        }
+        sess.transport.setPacketSink(self, sendPacketSinkCallback);
+        sess.transport.setPathValidatedCallback(sess, pathValidatedCallback);
+        if (use_cloak) sess.wire_peer_addr = src;
         sess.peer_pq_pub = ch.client_pq_pub;
         sess.has_peer_pq_pub = true;
         sess.cached_client_hello_hash = ch_hash;
@@ -2269,6 +2529,161 @@ pub const PeerManager = struct {
         }
     }
 
+    fn handleProbeDatagram(_: *PeerManager, sess: *qs.PeerSession, payload: []const u8) void {
+        if (payload.len < 25) return;
+        const now_us: u64 = blk: {
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+            const sec: i64 = @max(@as(i64, 0), ts.sec);
+            const nsec: i64 = @max(@as(i64, 0), ts.nsec);
+            break :blk @as(u64, @intCast(sec)) * 1_000_000 + @as(u64, @intCast(@divTrunc(nsec, 1_000)));
+        };
+        if (payload[0] == 0) {
+            var pong: [26]u8 = undefined;
+            pong[0] = @backingInt(wire.DatagramKind.probe);
+            pong[1] = 1;
+            @memcpy(pong[2..18], payload[1..17]);
+            std.mem.writeInt(u64, pong[18..26], now_us, .big);
+            sess.sendDatagram(&pong) catch {};
+            return;
+        }
+        if (payload[0] == 1) {
+            const tx_us = std.mem.readInt(u64, payload[9..17], .big);
+            const sample = if (now_us >= tx_us) now_us - tx_us else 0;
+            if (sample < 60_000_000) {
+                if (sess.rtt_us > 0) {
+                    const diff = if (sample >= sess.rtt_us) sample - sess.rtt_us else sess.rtt_us - sample;
+                    sess.jitter_us = (sess.jitter_us * 15 + diff) / 16;
+                }
+                sess.rtt_us = if (sess.rtt_us == 0) sample else (sess.rtt_us * 7 + sample) / 8;
+                sess.rtt_ms = @intCast(sess.rtt_us / 1000);
+                sess.last_pong_ms = compat.monoMs();
+            }
+        }
+    }
+
+    fn handleZeroRttRequest(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
+        if (!self.config.quic.zero_rtt) return;
+        if (data.len < 4 + 8 + 16 + 2 + 32 or data.len > 700) return;
+        const now_ms = compat.monoMs();
+        if (!self.handshake_rl.allow(src, now_ms) or !self.global_handshake_rl.allow(now_ms)) return;
+        if (self.sessions.count() >= MAX_SESSIONS) return;
+
+        const client_cid: [wire.CONN_ID_LEN]u8 = data[4..12].*;
+        const client_nonce: [16]u8 = data[12..28].*;
+        const tlen: usize = std.mem.readInt(u16, data[28..30], .big);
+        if (30 + tlen + 32 != data.len) return;
+        const ticket_raw = data[30 .. 30 + tlen];
+        const mac_got: [32]u8 = data[30 + tlen ..][0..32].*;
+
+        var opened = self.zero_rtt_mgr.openTicket(self.allocator, ticket_raw) catch return;
+        defer opened.deinit(self.allocator);
+
+        var mac = identity_mod.HmacSha3.init(&opened.psk);
+        mac.update("knot-0rtt-req/1\n");
+        mac.update(data[0 .. 30 + tlen]);
+        var mac_exp: [32]u8 = undefined;
+        mac.final(&mac_exp);
+        if (!std.crypto.timing_safe.eql([32]u8, mac_got, mac_exp)) return;
+
+        // Enforce single-use replay protection BEFORE mutating any session state.
+        if (!self.zero_rtt_mgr.consumeNonceOnce(opened.ticket_id, client_nonce)) return;
+
+        // Live trust, revocation, expiry, and PQ pin verification against current roster.
+        if (self.isRevokedDid(opened.peer_did) or self.isExpiredDid(opened.peer_did)) return;
+        if (!self.isTrustedDid(opened.peer_did) and !self.config.auto_trust) return;
+        const peer = self.findPeerByDid(opened.peer_did) orelse return;
+        if (peer.pq_pub_b64.len > 0) {
+            const pq_bytes = identity_mod.decodePqPubB64(peer.pq_pub_b64) catch return;
+            if (!identity_mod.verifyPqPin(self.allocator, opened.peer_did, &pq_bytes, opened.pq_pin)) return;
+        }
+
+        const srv_cid = qs.randomCid();
+        var srv_nonce: [16]u8 = undefined;
+        compat.randomBytes(&srv_nonce);
+        var secrets = qs.deriveZeroRttSecrets(opened.psk, client_nonce, srv_nonce);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
+
+        var reply_buf: [68]u8 = undefined;
+        const reply = qs.encodeZeroRttReply(srv_cid, client_cid, client_nonce, srv_nonce, opened.psk, &reply_buf);
+        _ = wire.sendtoStorageCloaked(self.udp_fd, reply, src, self.cloakKeyForDest(src)) catch return;
+
+        const is_relayed = self.isRelayedStorage(src);
+        const use_cloak = !is_relayed and self.cloak_key != null;
+        self.disconnectDid(opened.peer_did);
+        const sess = qs.PeerSession.init(
+            self.allocator,
+            self.udp_fd,
+            srv_cid,
+            client_cid,
+            secrets,
+            true,
+            src,
+            opened.peer_did,
+            peer.name,
+        ) catch return;
+        sess.transport.setPacketSink(self, sendPacketSinkCallback);
+        sess.transport.setPathValidatedCallback(sess, pathValidatedCallback);
+        if (use_cloak) sess.wire_peer_addr = src;
+        if (peer.pq_pub_b64.len > 0) {
+            if (identity_mod.decodePqPubB64(peer.pq_pub_b64)) |pqb| {
+                sess.peer_pq_pub = pqb;
+                sess.has_peer_pq_pub = true;
+            } else |_| {}
+        }
+        sess.confirmed = true;
+        sess.roster_synced = true;
+        if (is_relayed) sess.path = .relay;
+        sess.enableV2WithConfig(self.config.quic, false);
+        self.sessions.put(qs.cidToU64(srv_cid), sess) catch {
+            sess.deinit();
+            return;
+        };
+        if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
+        self.issueZeroRttTicket(sess);
+        self.sendRosterSync(sess) catch {};
+    }
+
+    fn handleZeroRttReply(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
+        var pzr = &(self.pending_zero_rtt orelse return);
+        if (pzr.completed) return;
+        if (!wire.SrcKey.fromStorage(src).eql(wire.SrcKey.fromStorage(pzr.peer_addr))) return;
+        const rep = qs.verifyZeroRttReply(data, pzr.client_cid, pzr.client_nonce, pzr.psk) orelse return;
+
+        var secrets = qs.deriveZeroRttSecrets(pzr.psk, pzr.client_nonce, rep.server_nonce);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&secrets));
+
+        const is_relayed = self.isRelayedStorage(src);
+        const use_cloak = !is_relayed and self.cloak_key != null;
+        self.disconnectDid(pzr.peer_did);
+        const sess = qs.PeerSession.init(
+            self.allocator,
+            self.udp_fd,
+            pzr.client_cid,
+            rep.server_cid,
+            secrets,
+            false,
+            src,
+            pzr.peer_did,
+            pzr.peer_name,
+        ) catch return;
+        sess.transport.setPacketSink(self, sendPacketSinkCallback);
+        sess.transport.setPathValidatedCallback(sess, pathValidatedCallback);
+        if (use_cloak) sess.wire_peer_addr = src;
+        sess.peer_pq_pub = pzr.peer_pq_pub;
+        sess.has_peer_pq_pub = pzr.has_pq_pub;
+        sess.confirmed = true;
+        sess.roster_synced = true;
+        if (is_relayed) sess.path = .relay;
+        sess.enableV2WithConfig(self.config.quic, false);
+        self.sessions.put(qs.cidToU64(pzr.client_cid), sess) catch {
+            sess.deinit();
+            return;
+        };
+        if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
+        pzr.completed = true;
+    }
+
     fn handleServerHello(self: *PeerManager, data: []const u8, src: posix.sockaddr.storage) void {
         if (data.len < 4 + 1 + 8 + 8) return;
         const client_cid: [wire.CONN_ID_LEN]u8 = data[13..21][0..wire.CONN_ID_LEN].*;
@@ -2324,36 +2739,25 @@ pub const PeerManager = struct {
         }
 
         const is_relayed = self.isRelayedStorage(src);
-        const use_cloak = !is_relayed and self.cloak_key != null and self.cloak_sink_addr != null and self.cloak_tx_fd >= 0;
-        if (use_cloak and self.hasRemoteCid(sh.server_cid)) {
-            if (pd.async_dial) {
-                if (self.pending_dials.fetchRemove(key)) |kv| {
-                    kv.value.deinit(self.allocator);
-                    self.allocator.destroy(kv.value);
-                }
-            }
-            return;
-        }
+        const use_cloak = !is_relayed and self.cloak_key != null;
 
         // Replace any existing session with this peer DID.
         self.disconnectDid(sh.server_did);
 
         const sess = qs.PeerSession.init(
             self.allocator,
-            if (use_cloak) self.cloak_tx_fd else self.udp_fd,
+            self.udp_fd,
             pd.client_cid,
             sh.server_cid,
             secrets,
             false,
-            if (use_cloak) self.cloak_sink_addr.? else src,
+            src,
             sh.server_did,
             sh.server_name,
         ) catch return;
-        if (use_cloak) {
-            sess.wire_peer_addr = src;
-            sess.cloak_ctx = self;
-            sess.on_cloak_flush = pumpCloakTxCallback;
-        }
+        sess.transport.setPacketSink(self, sendPacketSinkCallback);
+        sess.transport.setPathValidatedCallback(sess, pathValidatedCallback);
+        if (use_cloak) sess.wire_peer_addr = src;
         sess.peer_pq_pub = sh.server_pq_pub;
         sess.has_peer_pq_pub = true;
         sess.confirmed = true;
@@ -2371,6 +2775,14 @@ pub const PeerManager = struct {
             return;
         };
         if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
+        if (!sess.quic_caps_sent) {
+            sess.quic_caps_sent = true;
+            const caps_msg = if (self.config.quic.header_protection)
+                "{\"type\":\"caps\",\"quic_v\":2,\"hp\":true}"
+            else
+                "{\"type\":\"caps\",\"quic_v\":2}";
+            sess.sendCtrlJson(caps_msg) catch {};
+        }
         if (pd.async_dial) {
             self.sendRosterSync(sess) catch {};
             if (self.pending_dials.fetchRemove(key)) |kv| {
@@ -2429,6 +2841,78 @@ pub const PeerManager = struct {
         const t_val = parsed.value.object.get("type") orelse return false;
         if (t_val != .string) return false;
 
+        if (std.mem.eql(u8, t_val.string, "caps")) {
+            if (parsed.value.object.get("quic_v")) |qv| {
+                if (qv == .integer and qv.integer >= 2) {
+                    const peer_hp = if (parsed.value.object.get("hp")) |hpv| (hpv == .bool and hpv.bool) else false;
+                    const use_hp = peer_hp and self.config.quic.header_protection;
+                    const ack_msg = if (use_hp)
+                        "{\"type\":\"caps_ok\",\"quic_v\":2,\"hp\":true}"
+                    else
+                        "{\"type\":\"caps_ok\",\"quic_v\":2}";
+                    sess.sendCtrlJson(ack_msg) catch {};
+                    sess.enableV2WithConfig(self.config.quic, use_hp);
+                    // Provision 4 alternate CIDs for unlinkable active migration & multipath.
+                    for (0..4) |_| {
+                        sess.transport.issueNewConnectionId(qs.randomCid(), 0) catch break;
+                    }
+                    self.issueZeroRttTicket(sess);
+                }
+            }
+            return false;
+        }
+        if (std.mem.eql(u8, t_val.string, "ticket")) {
+            if (sess.isIntroSession()) return false;
+            const t_v = parsed.value.object.get("ticket") orelse return false;
+            const p_v = parsed.value.object.get("psk") orelse return false;
+            if (t_v != .string or p_v != .string) return false;
+            const ttl_sec: i64 = if (parsed.value.object.get("ttl")) |tv| (if (tv == .integer and tv.integer > 0) tv.integer else 86400) else 86400;
+            const t_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(t_v.string) catch return false;
+            if (t_len == 0 or t_len > 512) return false;
+            const p_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(p_v.string) catch return false;
+            if (p_len != 32) return false;
+            const t_bytes = self.allocator.alloc(u8, t_len) catch return false;
+            defer self.allocator.free(t_bytes);
+            std.base64.url_safe_no_pad.Decoder.decode(t_bytes, t_v.string) catch return false;
+            var psk: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &psk);
+            std.base64.url_safe_no_pad.Decoder.decode(&psk, p_v.string) catch return false;
+            self.storeResumptionTicket(sess, t_bytes, psk, ttl_sec);
+            return false;
+        }
+        if (std.mem.eql(u8, t_val.string, "caps_ok")) {
+            if (parsed.value.object.get("quic_v")) |qv| {
+                if (qv == .integer and qv.integer >= 2) {
+                    const peer_hp = if (parsed.value.object.get("hp")) |hpv| (hpv == .bool and hpv.bool) else false;
+                    const use_hp = peer_hp and self.config.quic.header_protection;
+                    sess.enableV2WithConfig(self.config.quic, use_hp);
+                    for (0..4) |_| {
+                        sess.transport.issueNewConnectionId(qs.randomCid(), 0) catch break;
+                    }
+                    self.issueZeroRttTicket(sess);
+                }
+            }
+            return false;
+        }
+        if (std.mem.eql(u8, t_val.string, "ticket")) {
+            if (sess.isIntroSession()) return false;
+            const t_v = parsed.value.object.get("ticket") orelse return false;
+            const p_v = parsed.value.object.get("psk") orelse return false;
+            if (t_v != .string or p_v != .string) return false;
+            const ttl_sec: i64 = if (parsed.value.object.get("ttl")) |tv| (if (tv == .integer and tv.integer > 0) tv.integer else 86400) else 86400;
+            const t_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(t_v.string) catch return false;
+            if (t_len == 0 or t_len > 512) return false;
+            const p_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(p_v.string) catch return false;
+            if (p_len != 32) return false;
+            const t_bytes = self.allocator.alloc(u8, t_len) catch return false;
+            defer self.allocator.free(t_bytes);
+            std.base64.url_safe_no_pad.Decoder.decode(t_bytes, t_v.string) catch return false;
+            var psk: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &psk);
+            std.base64.url_safe_no_pad.Decoder.decode(&psk, p_v.string) catch return false;
+            self.storeResumptionTicket(sess, t_bytes, psk, ttl_sec);
+            return false;
+        }
         if (std.mem.eql(u8, t_val.string, "ping")) {
             const now_ms = compat.monoMs();
             if (sess.last_ping_rx_ms == 0) {

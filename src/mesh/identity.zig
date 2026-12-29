@@ -194,6 +194,19 @@ pub fn computePqPin(ed_pub: [32]u8, pq_pub: *const [PQ_PUB_LEN]u8) [PQ_PIN_LEN]u
     return out;
 }
 
+pub fn computePqPinForDid(allocator: std.mem.Allocator, did_uri: []const u8, pq_pub: *const [PQ_PUB_LEN]u8) ![PQ_PIN_LEN]u8 {
+    const parsed = try libself.DidKey.parse(allocator, did_uri);
+    return computePqPin(parsed.public_key, pq_pub);
+}
+
+pub fn decodePqPubB64(b64: []const u8) ![PQ_PUB_LEN]u8 {
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidPqKey;
+    if (dec_len != PQ_PUB_LEN) return error.InvalidPqKey;
+    var out: [PQ_PUB_LEN]u8 = undefined;
+    std.base64.standard.Decoder.decode(&out, b64) catch return error.InvalidPqKey;
+    return out;
+}
+
 pub fn verifyPqPin(allocator: std.mem.Allocator, did_uri: []const u8, pq_pub: *const [PQ_PUB_LEN]u8, expected_pin: [PQ_PIN_LEN]u8) bool {
     const parsed = libself.DidKey.parse(allocator, did_uri) catch return false;
     const actual = computePqPin(parsed.public_key, pq_pub);

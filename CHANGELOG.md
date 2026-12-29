@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.0] - 2026-12-29
+
+### <!-- 0 -->⛰️  Features
+
+- Full QUIC v2 engine and terminal sync
+
+## [0.7.11] - 2026-12-29
+
 ## [0.7.11] - 2026-12-29
 
 ### <!-- 1 -->🐛 Bug Fixes

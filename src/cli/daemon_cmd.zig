@@ -2,6 +2,7 @@ const std = @import("std");
 const posix = std.posix;
 const linux = std.os.linux;
 const compat = @import("../core/compat.zig");
+const epoll_mod = @import("../core/epoll.zig");
 const paths_mod = @import("../core/paths.zig");
 const cli = @import("../core/cli.zig");
 const ui = @import("../core/ui.zig");
@@ -296,6 +297,8 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
             }
         }
         if (overflow) {
+            sess.stopSending(b.sid, 0x02);
+            sess.resetStream(b.sid, 0x02);
             sess.transport.closeStream(b.sid) catch {};
             b.deinit(allocator);
             _ = list.orderedRemove(i);
@@ -316,6 +319,8 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
                     b.pending_to_cfd.items.len = rem;
                 }
             } else if (e != .AGAIN and e != .INTR) {
+                sess.stopSending(b.sid, 0x01);
+                sess.resetStream(b.sid, 0x01);
                 sess.transport.closeStream(b.sid) catch {};
                 b.deinit(allocator);
                 _ = list.orderedRemove(i);
@@ -443,6 +448,24 @@ fn defaultCapForKind(kind: wire.StreamKind) []const u8 {
     };
 }
 
+fn applyClientStreamPriority(sess: *qs.PeerSession, sid: u64, kind: wire.StreamKind, cap: []const u8) void {
+    switch (kind) {
+        .shell => {
+            if (std.mem.eql(u8, cap, "cp")) {
+                sess.setStreamPriority(sid, 4, true);
+            } else if (std.mem.eql(u8, cap, "exec")) {
+                sess.setStreamPriority(sid, 2, true);
+            } else {
+                sess.setStreamPriority(sid, 1, true);
+            }
+        },
+        .pipe => sess.setStreamPriority(sid, 2, true),
+        .proxy => sess.setStreamPriority(sid, 4, true),
+        .relay, .bridge => sess.setStreamPriority(sid, 3, true),
+        .ctrl => sess.setStreamPriority(sid, 0, false),
+    }
+}
+
 fn openResolvedStream(
     allocator: std.mem.Allocator,
     mgr: *peer_mgr.PeerManager,
@@ -465,6 +488,7 @@ fn openResolvedStream(
                 const sess_key = findSessionKey(mgr, sess) orelse return error.SessionNotFound;
                 const sid = try sess.transport.openStream();
                 errdefer sess.transport.closeStream(sid) catch {};
+                applyClientStreamPriority(sess, sid, kind, eff_cap);
                 try sess.sendOnStreamNonblock(sid, &[_]u8{@backingInt(kind)});
                 const ep_str = if (sess.effectivePeerAddress()) |pa|
                     wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, sess.peer_name)
@@ -592,6 +616,7 @@ fn openResolvedStream(
     const sess_key = findSessionKey(mgr, sess) orelse return error.SessionNotFound;
     const sid = try sess.transport.openStream();
     errdefer sess.transport.closeStream(sid) catch {};
+    applyClientStreamPriority(sess, sid, kind, eff_cap);
     try sess.sendOnStreamNonblock(sid, &[_]u8{@backingInt(kind)});
     const ep_str = if (sess.effectivePeerAddress()) |pa|
         wire.formatStorage(allocator, pa) catch try allocator.dupe(u8, sess.peer_name)
@@ -1108,6 +1133,11 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         bridged_streams.deinit(allocator);
     }
 
+    var reactor = try epoll_mod.EpollReactor.init();
+    defer reactor.deinit();
+    var nl_watcher = epoll_mod.NetlinkWatcher.init();
+    defer nl_watcher.deinit();
+
     var last_loop_ms = compat.monoMs();
     var last_relay_retry_ms = last_loop_ms;
     var last_iface_refresh_ms = last_loop_ms;
@@ -1118,11 +1148,22 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
         if (now - last_loop_ms > 5_000) {
             disp.ice_mgr.refreshHostCandidates() catch {};
             disp.relay_client.forceRefresh();
+            mgr.onNetworkInterfaceChange();
             dialConfiguredRelays(&mgr, &rt);
             last_relay_retry_ms = now;
             last_iface_refresh_ms = now;
         }
         last_loop_ms = now;
+
+        // Instant interface/route roaming via Linux NETLINK_ROUTE.
+        if (nl_watcher.drainChanged()) {
+            last_iface_refresh_ms = now;
+            disp.ice_mgr.refreshHostCandidates() catch {};
+            mgr.onNetworkInterfaceChange();
+            if (rt.config.node_role != .relay and mgr.findRelaySession() == null) {
+                dialConfiguredRelays(&mgr, &rt);
+            }
+        }
 
         // Periodically refresh local interfaces for Wi-Fi / LAN roaming without restart.
         if (now - last_iface_refresh_ms >= 30_000) {
@@ -1136,10 +1177,30 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
             dialConfiguredRelays(&mgr, &rt);
         }
 
-        try mgr.tick(if (bridged_streams.items.len > 0) 4 else 20);
+        // Unified epoll wait across UDP, IPC, TUN, DNS, netlink, bridged CLI streams, and active PTY/pipe/proxy fds.
+        reactor.beginSync();
+        reactor.watch(mgr.udp_fd, false);
+        reactor.watch(ipc_fd, false);
+        if (nl_watcher.fd >= 0) reactor.watch(nl_watcher.fd, false);
+        if (vpn_engine) |*ve| {
+            if (ve.active and ve.tun.live and ve.tun.fd >= 0) reactor.watch(ve.tun.fd, false);
+        }
+        if (magic_dns) |*md| reactor.watch(md.udp_fd, false);
+        for (ipc_clients.items) |ic| reactor.watch(ic.fd, ic.tx_buf.items.len > 0);
+        for (bridged_streams.items) |b| reactor.watch(b.cfd, b.pending_to_cfd.items.len > 0);
+        disp.registerWatchFds(&reactor);
+        reactor.endSync();
+
+        const wait_ms: i32 = @intCast(mgr.nextTimeoutMs());
+        _ = reactor.wait(wait_ms);
+
+        try mgr.tick(0);
         disp.tick(&mgr);
         pumpBridgedStreams(allocator, &mgr, &bridged_streams);
-        if (vpn_engine) |*ve| ve.pumpTunOutbound(&mgr);
+        if (vpn_engine) |*ve| {
+            ve.syncMtuFromMgr(&mgr);
+            ve.pumpTunOutbound(&mgr);
+        }
         if (magic_dns) |*md| md.tickMeshStore(&ms);
 
         // Auto-exit cleanly when an ephemeral session's own trust lease expires.
@@ -1464,6 +1525,12 @@ pub fn dispatchIpcRequest(
         try out.appendSlice(allocator, if (rt.config.effectiveStealth() or mgr.cloak_key != null) "true" else "false");
         try out.appendSlice(allocator, ",\"public_stun\":");
         try out.appendSlice(allocator, if (rt.config.public_stun) "true" else "false");
+        try out.appendSlice(allocator, ",\"quic_cc\":");
+        try wire.jsonEscapeAppend(allocator, &out, rt.config.quic.cc.asStr());
+        try out.appendSlice(allocator, ",\"multipath\":");
+        try wire.jsonEscapeAppend(allocator, &out, rt.config.quic.multipath.asStr());
+        try out.appendSlice(allocator, ",\"zero_rtt\":");
+        try out.appendSlice(allocator, if (rt.config.quic.zero_rtt) "true" else "false");
         try out.appendSlice(allocator, "}]}");
         return out.toOwnedSlice(allocator);
     }
@@ -2594,6 +2661,20 @@ fn appendPeerJsonEx(
     try wire.jsonEscapeAppend(allocator, out, if (is_self) "self" else if (live) |s| s.path.asStr() else "offline");
     try out.appendSlice(allocator, ",\"rtt_ms\":");
     try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{if (live) |s| s.rtt_ms else 0}));
+    try out.appendSlice(allocator, ",\"rtt_us\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{if (live) |s| (if (s.rtt_us > 0) s.rtt_us else s.transport.srttUs()) else 0}));
+    try out.appendSlice(allocator, ",\"jitter_us\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{if (live) |s| s.jitter_us else 0}));
+    try out.appendSlice(allocator, ",\"quic_v\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{if (live) |s| s.transport.protocol_version else 0}));
+    try out.appendSlice(allocator, ",\"mtu\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{if (live) |s| s.transport.currentMtu() else 0}));
+    try out.appendSlice(allocator, ",\"bw_bps\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{if (live) |s| s.transport.bandwidthBps() else 0}));
+    try out.appendSlice(allocator, ",\"loss_ppm\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{if (live) |s| s.transport.lossRatePpm() else 0}));
+    try out.appendSlice(allocator, ",\"paths\":");
+    try out.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{if (live) |s| s.transport.activePathCount() else 0}));
     try out.append(allocator, '}');
 }
 

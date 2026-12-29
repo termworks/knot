@@ -11,6 +11,7 @@ const invite_mod = @import("../mesh/invite.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const wire = @import("../mesh/wire.zig");
 const link = @import("../fleet/link.zig");
+const predict = @import("../fleet/predict.zig");
 const forward = @import("../proxy/forward.zig");
 const proxy_cmd = @import("proxy_cmd.zig");
 const client = @import("client.zig");
@@ -256,7 +257,7 @@ pub fn handleShellForPeer(allocator: std.mem.Allocator, explicit_peer: []const u
 }
 
 fn handleShellInner(allocator: std.mem.Allocator, explicit_peer: ?[]const u8, args: []const []const u8) !u8 {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "cd", "timeout", "shell", "env", "grace", "forward", "expose" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "cd", "timeout", "shell", "env", "grace", "forward", "expose", "predict" });
     defer parsed.deinit();
 
     const peer_q = if (explicit_peer) |ep| ep else blk: {
@@ -298,6 +299,8 @@ fn handleShellInner(allocator: std.mem.Allocator, explicit_peer: ?[]const u8, ar
     const shell = parsed.getValue("shell") orelse (if (host_preset) |hp| (hp.shell orelse "") else "");
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 30_000;
     const grace_sec: u32 = if (parsed.getValue("grace")) |g| try parseGraceSec(g) else 0;
+    const predict_mode: predict.PredictMode = if (parsed.getValue("predict")) |pm| predict.PredictMode.parse(pm) else .adaptive;
+    const raw_mode = parsed.hasFlag("raw");
 
     var resumable = true;
     if (host_preset) |hp| {
@@ -413,6 +416,8 @@ fn handleShellInner(allocator: std.mem.Allocator, explicit_peer: ?[]const u8, ar
             .grace_sec = grace_sec,
             .peer_label = peer_q,
             .peer_did = ds.peer_did,
+            .predict_mode = predict_mode,
+            .raw_mode = raw_mode,
             .reconnect_ctx = &rctx,
             .reconnect_fn = if (eff_resumable) ReconnectCtx.reopen else null,
         });
@@ -806,8 +811,259 @@ fn remoteIsDir(allocator: std.mem.Allocator, sock: []const u8, peer: []const u8,
     return rst.exists and rst.kind == .dir;
 }
 
+const linux = std.os.linux;
+
+fn computeTransferIdHex(path: []const u8, size: u64) [16]u8 {
+    var h = std.crypto.hash.sha3.Sha3_256.init(.{});
+    h.update("knot-cp-tid/1\n");
+    h.update(path);
+    var sbuf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &sbuf, size, .big);
+    h.update(&sbuf);
+    var dig: [32]u8 = undefined;
+    h.final(&dig);
+    const hex = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    for (0..8) |i| {
+        out[i * 2] = hex[dig[i] >> 4];
+        out[i * 2 + 1] = hex[dig[i] & 0x0f];
+    }
+    return out;
+}
+
+const STRIPE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const STRIPE_CHUNK_BYTES: u64 = 1024 * 1024;
+
+fn stripedPushFile(
+    allocator: std.mem.Allocator,
+    sock: []const u8,
+    peer: []const u8,
+    local_path: []const u8,
+    remote_path: []const u8,
+    total_size: u64,
+    mode: u32,
+    concurrency: usize,
+    json_out: bool,
+    timeout_ms: u32,
+) !u64 {
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    if (local_path.len == 0 or local_path.len >= pbuf.len) return error.NameTooLong;
+    @memcpy(pbuf[0..local_path.len], local_path);
+    pbuf[local_path.len] = 0;
+    const orc = linux.open(pbuf[0..local_path.len :0], .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(orc) != .SUCCESS) return error.OpenFailed;
+    const lfd: posix.fd_t = @intCast(orc);
+    defer compat.closeFd(lfd);
+
+    const tid = computeTransferIdHex(remote_path, total_size);
+    const n_chunks: usize = @intCast((total_size + STRIPE_CHUNK_BYTES - 1) / STRIPE_CHUNK_BYTES);
+    const workers_n: usize = @min(concurrency, @max(@as(usize, 1), n_chunks));
+
+    var next_chunk = std.atomic.Value(usize).init(0);
+    var done_bytes = std.atomic.Value(u64).init(0);
+    var failed = std.atomic.Value(bool).init(false);
+
+    const WorkerCtx = struct {
+        sock: []const u8,
+        peer: []const u8,
+        lfd: posix.fd_t,
+        remote_path: []const u8,
+        tid: *const [16]u8,
+        total_size: u64,
+        mode: u32,
+        n_chunks: usize,
+        timeout_ms: u32,
+        next_chunk: *std.atomic.Value(usize),
+        done_bytes: *std.atomic.Value(u64),
+        failed: *std.atomic.Value(bool),
+
+        fn run(self: *@This()) void {
+            const alloc = std.heap.page_allocator;
+            while (!self.failed.load(.acquire)) {
+                const idx = self.next_chunk.fetchAdd(1, .acq_rel);
+                if (idx >= self.n_chunks) break;
+                const off: u64 = @as(u64, idx) * STRIPE_CHUNK_BYTES;
+                const len: u64 = @min(STRIPE_CHUNK_BYTES, self.total_size - off);
+                var ds = client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp") catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                defer ds.deinit(alloc);
+                _ = link.clientCpPushRangeOverFd(
+                    alloc,
+                    ds.fd,
+                    self.lfd,
+                    self.remote_path,
+                    self.tid,
+                    off,
+                    len,
+                    self.mode,
+                    false,
+                    self.timeout_ms,
+                    self.done_bytes,
+                ) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+
+    var wctx = WorkerCtx{
+        .sock = sock,
+        .peer = peer,
+        .lfd = lfd,
+        .remote_path = remote_path,
+        .tid = &tid,
+        .total_size = total_size,
+        .mode = mode,
+        .n_chunks = n_chunks,
+        .timeout_ms = timeout_ms,
+        .next_chunk = &next_chunk,
+        .done_bytes = &done_bytes,
+        .failed = &failed,
+    };
+
+    var threads: std.ArrayList(std.Thread) = .empty;
+    defer threads.deinit(allocator);
+    for (0..workers_n) |_| {
+        const th = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
+        try threads.append(allocator, th);
+    }
+    while (next_chunk.load(.acquire) < n_chunks and !failed.load(.acquire)) {
+        if (json_out) {
+            link.emitAggregateJsonProgress(allocator, done_bytes.load(.monotonic), total_size, 0, 1, local_path);
+        }
+        compat.sleepMs(100);
+    }
+    for (threads.items) |th| th.join();
+    if (failed.load(.acquire)) return error.RemoteCpFailed;
+
+    var commit_ds = try client.openDaemonStreamWithCap(allocator, sock, peer, .shell, "cp");
+    defer commit_ds.deinit(allocator);
+    _ = try link.clientCpPushRangeOverFd(allocator, commit_ds.fd, lfd, remote_path, &tid, 0, 0, mode, true, timeout_ms, null);
+    if (json_out) link.emitAggregateJsonProgress(allocator, total_size, total_size, 1, 1, local_path);
+    return total_size;
+}
+
+fn stripedPullFile(
+    allocator: std.mem.Allocator,
+    sock: []const u8,
+    peer: []const u8,
+    remote_path: []const u8,
+    local_path: []const u8,
+    total_size: u64,
+    concurrency: usize,
+    resume_transfer: bool,
+    json_out: bool,
+    timeout_ms: u32,
+) !u64 {
+    const exp = try compat.expandTilde(allocator, local_path);
+    defer allocator.free(exp);
+    if (std.fs.path.dirname(exp)) |parent| try compat.mkdirpNoFollow(parent);
+    var pinned = try compat.pinParentDirNoFollow(allocator, exp);
+    defer pinned.deinit(allocator);
+    const tid = computeTransferIdHex(remote_path, total_size);
+    const part_name = try std.fmt.allocPrint(allocator, ".knot-cp-part-{s}.tmp", .{tid});
+    defer allocator.free(part_name);
+
+    const fd = try compat.openAtNoFollow(pinned.dirfd, part_name, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+    errdefer compat.closeFd(fd);
+
+    const existing_len: u64 = if (resume_transfer) (if (compat.fstatFd(fd)) |fst| fst.size else 0) else 0;
+    const start_chunk: usize = if (resume_transfer and existing_len < total_size)
+        @intCast(existing_len / STRIPE_CHUNK_BYTES)
+    else
+        0;
+    const n_chunks: usize = @intCast((total_size + STRIPE_CHUNK_BYTES - 1) / STRIPE_CHUNK_BYTES);
+    const workers_n: usize = @min(concurrency, @max(@as(usize, 1), n_chunks -| start_chunk));
+
+    var next_chunk = std.atomic.Value(usize).init(start_chunk);
+    var done_bytes = std.atomic.Value(u64).init(@as(u64, start_chunk) * STRIPE_CHUNK_BYTES);
+    var failed = std.atomic.Value(bool).init(false);
+
+    const WorkerCtx = struct {
+        sock: []const u8,
+        peer: []const u8,
+        remote_path: []const u8,
+        dst_fd: posix.fd_t,
+        total_size: u64,
+        n_chunks: usize,
+        timeout_ms: u32,
+        next_chunk: *std.atomic.Value(usize),
+        done_bytes: *std.atomic.Value(u64),
+        failed: *std.atomic.Value(bool),
+
+        fn run(self: *@This()) void {
+            const alloc = std.heap.page_allocator;
+            while (!self.failed.load(.acquire)) {
+                const idx = self.next_chunk.fetchAdd(1, .acq_rel);
+                if (idx >= self.n_chunks) break;
+                const off: u64 = @as(u64, idx) * STRIPE_CHUNK_BYTES;
+                const len: u64 = @min(STRIPE_CHUNK_BYTES, self.total_size - off);
+                var ds = client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp") catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                defer ds.deinit(alloc);
+                _ = link.clientCpPullRangeOverFd(
+                    alloc,
+                    ds.fd,
+                    self.remote_path,
+                    self.dst_fd,
+                    off,
+                    len,
+                    self.timeout_ms,
+                    self.done_bytes,
+                ) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+
+    var wctx = WorkerCtx{
+        .sock = sock,
+        .peer = peer,
+        .remote_path = remote_path,
+        .dst_fd = fd,
+        .total_size = total_size,
+        .n_chunks = n_chunks,
+        .timeout_ms = timeout_ms,
+        .next_chunk = &next_chunk,
+        .done_bytes = &done_bytes,
+        .failed = &failed,
+    };
+
+    var threads: std.ArrayList(std.Thread) = .empty;
+    defer threads.deinit(allocator);
+    for (0..workers_n) |_| {
+        const th = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
+        try threads.append(allocator, th);
+    }
+    while (next_chunk.load(.acquire) < n_chunks and !failed.load(.acquire)) {
+        if (json_out) {
+            link.emitAggregateJsonProgress(allocator, done_bytes.load(.monotonic), total_size, 0, 1, remote_path);
+        }
+        compat.sleepMs(100);
+    }
+    for (threads.items) |th| th.join();
+    if (failed.load(.acquire)) {
+        compat.closeFd(fd);
+        if (!resume_transfer) compat.unlinkAt(pinned.dirfd, part_name);
+        return error.RemoteCpFailed;
+    }
+
+    _ = linux.fsync(fd);
+    compat.closeFd(fd);
+    try compat.renameAt(pinned.dirfd, part_name, pinned.dirfd, pinned.base);
+    if (json_out) link.emitAggregateJsonProgress(allocator, total_size, total_size, 1, 1, remote_path);
+    return total_size;
+}
+
 pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var parsed = try cli.parse(allocator, args, &.{ "config", "timeout" });
+    var parsed = try cli.parse(allocator, args, &.{ "config", "timeout", "concurrency", "j" });
     defer parsed.deinit();
 
     const stat_only = parsed.hasFlag("stat");
@@ -815,6 +1071,15 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const to_stdout = parsed.hasFlag("stdout");
     const recursive = parsed.hasFlag("r") or parsed.hasFlag("recursive");
     const update_only = parsed.hasFlag("update") or parsed.hasFlag("u");
+    const resume_transfer = parsed.hasFlag("resume");
+    const conc_raw = parsed.getValue("concurrency") orelse parsed.getValue("j");
+    const concurrency: usize = blk: {
+        if (conc_raw) |cs| {
+            const v = std.fmt.parseInt(usize, cs, 10) catch 4;
+            break :blk @max(@as(usize, 1), @min(v, 16));
+        }
+        break :blk 4;
+    };
     const timeout_ms: u32 = if (parsed.getValue("timeout")) |t| try std.fmt.parseInt(u32, t, 10) else 30_000;
 
     var p = try paths_mod.Paths.resolve(allocator, parsed.hasFlag("system"));
@@ -1024,40 +1289,114 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 rels.deinit(allocator);
             }
             try collectLocalFiles(allocator, src, "", &rels);
-            var total_bytes: u64 = 0;
-            var pushed_count: usize = 0;
-            var skipped_count: usize = 0;
-            for (rels.items, 0..) |rel, fi| {
+            var total_expected: u64 = 0;
+            for (rels.items) |rel| {
                 const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ src, rel });
                 defer allocator.free(lpath);
-                const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
-                defer allocator.free(rpath);
-                if (update_only) {
-                    if (compat.lstatPath(lpath)) |lst| {
-                        if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |sds_val| {
-                            var sds = sds_val;
-                            defer sds.deinit(allocator);
-                            if (link.clientCpStatOverFd(allocator, sds.fd, rpath)) |rst| {
-                                if (rst.exists and rst.size == lst.size and rst.mtime >= lst.mtime_sec) {
-                                    skipped_count += 1;
-                                    continue;
-                                }
-                            } else |_| {}
-                        } else |_| {}
+                if (compat.lstatPath(lpath)) |lst| total_expected += lst.size;
+            }
+            var next_idx = std.atomic.Value(usize).init(0);
+            var total_bytes_a = std.atomic.Value(u64).init(0);
+            var pushed_count_a = std.atomic.Value(usize).init(0);
+            var skipped_count_a = std.atomic.Value(usize).init(0);
+            var failed_a = std.atomic.Value(bool).init(false);
+
+            const PushWorker = struct {
+                sock: []const u8,
+                peer: []const u8,
+                src: []const u8,
+                remote_path: []const u8,
+                rels: []const []u8,
+                update_only: bool,
+                json_out: bool,
+                total_expected: u64,
+                timeout_ms: u32,
+                next_idx: *std.atomic.Value(usize),
+                total_bytes: *std.atomic.Value(u64),
+                pushed_count: *std.atomic.Value(usize),
+                skipped_count: *std.atomic.Value(usize),
+                failed: *std.atomic.Value(bool),
+
+                fn run(self: *@This()) void {
+                    const alloc = std.heap.page_allocator;
+                    while (!self.failed.load(.acquire)) {
+                        const fi = self.next_idx.fetchAdd(1, .acq_rel);
+                        if (fi >= self.rels.len) break;
+                        const rel = self.rels[fi];
+                        const lpath = std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.src, rel }) catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        defer alloc.free(lpath);
+                        const rpath = std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.remote_path, rel }) catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        defer alloc.free(rpath);
+                        if (self.update_only) {
+                            if (compat.lstatPath(lpath)) |lst| {
+                                if (client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp")) |sds_val| {
+                                    var sds = sds_val;
+                                    defer sds.deinit(alloc);
+                                    if (link.clientCpStatOverFd(alloc, sds.fd, rpath)) |rst| {
+                                        if (rst.exists and rst.size == lst.size and rst.mtime >= lst.mtime_sec) {
+                                            _ = self.skipped_count.fetchAdd(1, .acq_rel);
+                                            continue;
+                                        }
+                                    } else |_| {}
+                                } else |_| {}
+                            }
+                        }
+                        var ds = client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp") catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        defer ds.deinit(alloc);
+                        const b = link.clientCpPushOverFdExt(alloc, ds.fd, lpath, rpath, .{
+                            .label = "push",
+                            .json_progress = false,
+                            .file_label = rel,
+                            .timeout_ms = self.timeout_ms,
+                        }) catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        const done_now = self.total_bytes.fetchAdd(b, .acq_rel) + b;
+                        const files_now = self.pushed_count.fetchAdd(1, .acq_rel) + 1;
+                        if (self.json_out) {
+                            link.emitAggregateJsonProgress(alloc, done_now, self.total_expected, files_now, self.rels.len, rel);
+                        }
                     }
                 }
-                var lbuf: [64]u8 = undefined;
-                const lbl = std.fmt.bufPrint(&lbuf, "[{d}/{d}]", .{ fi + 1, rels.items.len }) catch "push";
-                var ds = try client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp");
-                defer ds.deinit(allocator);
-                total_bytes += try link.clientCpPushOverFdExt(allocator, ds.fd, lpath, rpath, .{
-                    .label = lbl,
-                    .json_progress = json_out,
-                    .file_label = rel,
-                    .timeout_ms = timeout_ms,
-                });
-                pushed_count += 1;
+            };
+
+            var pw = PushWorker{
+                .sock = sock,
+                .peer = peer_q,
+                .src = src,
+                .remote_path = remote_path,
+                .rels = rels.items,
+                .update_only = update_only,
+                .json_out = json_out,
+                .total_expected = total_expected,
+                .timeout_ms = timeout_ms,
+                .next_idx = &next_idx,
+                .total_bytes = &total_bytes_a,
+                .pushed_count = &pushed_count_a,
+                .skipped_count = &skipped_count_a,
+                .failed = &failed_a,
+            };
+            const workers_n = @min(concurrency, @max(@as(usize, 1), rels.items.len));
+            var threads: std.ArrayList(std.Thread) = .empty;
+            defer threads.deinit(allocator);
+            for (0..workers_n) |_| {
+                try threads.append(allocator, try std.Thread.spawn(.{}, PushWorker.run, .{&pw}));
             }
+            for (threads.items) |th| th.join();
+            if (failed_a.load(.acquire)) return error.RemoteCpFailed;
+            const total_bytes = total_bytes_a.load(.acquire);
+            const pushed_count = pushed_count_a.load(.acquire);
+            const skipped_count = skipped_count_a.load(.acquire);
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
             if (json_out) {
                 emitCpJsonSummary(allocator, total_bytes, pushed_count, elapsed);
@@ -1093,6 +1432,30 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                         }
                     } else |_| {}
                 } else |_| {}
+            }
+        }
+        if (!std.mem.eql(u8, src, "-") and (concurrency > 1 or resume_transfer)) {
+            if (compat.lstatPath(src)) |lst| {
+                if (lst.isReg() and lst.size >= STRIPE_THRESHOLD_BYTES) {
+                    const mode: u32 = if ((lst.perm() & 0o777) != 0) lst.perm() & 0o777 else 0o644;
+                    if (stripedPushFile(allocator, sock, peer_q, src, remote_path, lst.size, mode, concurrency, json_out, timeout_ms)) |bytes| {
+                        const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+                        if (json_out) {
+                            emitCpJsonSummary(allocator, bytes, 1, elapsed);
+                        } else {
+                            ui.printOk(allocator, "pushed {s}{s}{s} ({d}x striped) {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                                st.ok(),     ui.formatBytes(&sz_buf, bytes), st.reset(),
+                                concurrency, st.info(),                      st.reset(),
+                                st.bold(),   peer_q,                         st.reset(),
+                                remote_path, st.mute(),                      elapsed,
+                                st.reset(),
+                            });
+                        }
+                        return;
+                    } else |err| {
+                        if (err != error.DaemonNotRunning) return err;
+                    }
+                }
             }
         }
         if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |ds_val| {
@@ -1166,9 +1529,11 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             defer list_res.deinit(allocator);
             if (list_res.exit_code != 0) return error.RemoteCpFailed;
             if (list_res.stdout.len > 512 * 1024) return error.TooManyFiles;
-            var total_bytes: u64 = 0;
-            var file_count: usize = 0;
-            var skipped_count: usize = 0;
+            var rels: std.ArrayList([]u8) = .empty;
+            defer {
+                for (rels.items) |r| allocator.free(r);
+                rels.deinit(allocator);
+            }
             var entries_seen: usize = 0;
             var it = std.mem.splitScalar(u8, list_res.stdout, 0);
             while (it.next()) |raw_rel| {
@@ -1177,39 +1542,119 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 const rel = if (std.mem.startsWith(u8, raw_rel, "./")) raw_rel[2..] else raw_rel;
                 if (!isSafeRelativePath(rel)) continue;
                 if (hasSymlinkSegment(allocator, clean_dst, rel)) continue;
-                const rpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ remote_path, rel });
-                defer allocator.free(rpath);
-                const lpath = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dst, rel });
-                defer allocator.free(lpath);
-                // Block malicious remote peers from overwriting local knot/ssh/shell secrets on recursive pull.
-                if (link.isForbiddenLocalCpPath(allocator, lpath)) continue;
-                if (total_bytes >= link.ActiveShellStream.MAX_CP_BYTES) return error.FileTooLarge;
-                const remaining_budget = link.ActiveShellStream.MAX_CP_BYTES - total_bytes;
-                if (update_only) {
-                    if (compat.lstatPath(lpath)) |lst| {
-                        if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |sds_val| {
-                            var sds = sds_val;
-                            defer sds.deinit(allocator);
-                            if (link.clientCpStatOverFd(allocator, sds.fd, rpath)) |rst| {
-                                if (rst.exists and rst.size == lst.size and lst.mtime_sec >= rst.mtime) {
-                                    skipped_count += 1;
-                                    continue;
-                                }
-                            } else |_| {}
-                        } else |_| {}
+                const lpath_chk = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_dst, rel });
+                defer allocator.free(lpath_chk);
+                if (link.isForbiddenLocalCpPath(allocator, lpath_chk)) continue;
+                try rels.append(allocator, try allocator.dupe(u8, rel));
+            }
+
+            var next_idx = std.atomic.Value(usize).init(0);
+            var total_bytes_a = std.atomic.Value(u64).init(0);
+            var file_count_a = std.atomic.Value(usize).init(0);
+            var skipped_count_a = std.atomic.Value(usize).init(0);
+            var failed_a = std.atomic.Value(bool).init(false);
+
+            const PullWorker = struct {
+                sock: []const u8,
+                peer: []const u8,
+                remote_path: []const u8,
+                clean_dst: []const u8,
+                rels: []const []u8,
+                update_only: bool,
+                json_out: bool,
+                timeout_ms: u32,
+                next_idx: *std.atomic.Value(usize),
+                total_bytes: *std.atomic.Value(u64),
+                file_count: *std.atomic.Value(usize),
+                skipped_count: *std.atomic.Value(usize),
+                failed: *std.atomic.Value(bool),
+
+                fn run(self: *@This()) void {
+                    const alloc = std.heap.page_allocator;
+                    while (!self.failed.load(.acquire)) {
+                        const fi = self.next_idx.fetchAdd(1, .acq_rel);
+                        if (fi >= self.rels.len) break;
+                        const rel = self.rels[fi];
+                        const rpath = std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.remote_path, rel }) catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        defer alloc.free(rpath);
+                        const lpath = std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.clean_dst, rel }) catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        defer alloc.free(lpath);
+                        const cur_total = self.total_bytes.load(.acquire);
+                        if (cur_total >= link.ActiveShellStream.MAX_CP_BYTES) {
+                            self.failed.store(true, .release);
+                            return;
+                        }
+                        const rem_budget = link.ActiveShellStream.MAX_CP_BYTES - cur_total;
+                        if (self.update_only) {
+                            if (compat.lstatPath(lpath)) |lst| {
+                                if (client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp")) |sds_val| {
+                                    var sds = sds_val;
+                                    defer sds.deinit(alloc);
+                                    if (link.clientCpStatOverFd(alloc, sds.fd, rpath)) |rst| {
+                                        if (rst.exists and rst.size == lst.size and lst.mtime_sec >= rst.mtime) {
+                                            _ = self.skipped_count.fetchAdd(1, .acq_rel);
+                                            continue;
+                                        }
+                                    } else |_| {}
+                                } else |_| {}
+                            }
+                        }
+                        var ds = client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp") catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        defer ds.deinit(alloc);
+                        const b = link.clientCpPullOverFdExt(alloc, ds.fd, rpath, lpath, .{
+                            .label = "pull",
+                            .json_progress = false,
+                            .file_label = rel,
+                            .timeout_ms = self.timeout_ms,
+                            .max_bytes = rem_budget,
+                        }) catch {
+                            self.failed.store(true, .release);
+                            return;
+                        };
+                        const done_now = self.total_bytes.fetchAdd(b, .acq_rel) + b;
+                        const files_now = self.file_count.fetchAdd(1, .acq_rel) + 1;
+                        if (self.json_out) {
+                            link.emitAggregateJsonProgress(alloc, done_now, 0, files_now, self.rels.len, rel);
+                        }
                     }
                 }
-                var ds = try client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp");
-                defer ds.deinit(allocator);
-                total_bytes += try link.clientCpPullOverFdExt(allocator, ds.fd, rpath, lpath, .{
-                    .label = "pull",
-                    .json_progress = json_out,
-                    .file_label = rel,
-                    .timeout_ms = timeout_ms,
-                    .max_bytes = remaining_budget,
-                });
-                file_count += 1;
+            };
+
+            var plw = PullWorker{
+                .sock = sock,
+                .peer = peer_q,
+                .remote_path = remote_path,
+                .clean_dst = clean_dst,
+                .rels = rels.items,
+                .update_only = update_only,
+                .json_out = json_out,
+                .timeout_ms = timeout_ms,
+                .next_idx = &next_idx,
+                .total_bytes = &total_bytes_a,
+                .file_count = &file_count_a,
+                .skipped_count = &skipped_count_a,
+                .failed = &failed_a,
+            };
+            const workers_n = @min(concurrency, @max(@as(usize, 1), rels.items.len));
+            var threads: std.ArrayList(std.Thread) = .empty;
+            defer threads.deinit(allocator);
+            for (0..workers_n) |_| {
+                try threads.append(allocator, try std.Thread.spawn(.{}, PullWorker.run, .{&plw}));
             }
+            for (threads.items) |th| th.join();
+            if (failed_a.load(.acquire)) return error.RemoteCpFailed;
+            const total_bytes = total_bytes_a.load(.acquire);
+            const file_count = file_count_a.load(.acquire);
+            const skipped_count = skipped_count_a.load(.acquire);
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
             if (json_out) {
                 emitCpJsonSummary(allocator, total_bytes, file_count, elapsed);
@@ -1235,6 +1680,28 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 if (dst_st.isLink()) return error.AccessDenied;
             }
             if (link.isForbiddenLocalCpPath(allocator, clean_dst)) return error.AccessDenied;
+        }
+        if (!std.mem.eql(u8, dst, "-") and (concurrency > 1 or resume_transfer)) {
+            const size_hint_s: u64 = if (src_stat) |ss| (if (ss.exists and ss.kind == .file) ss.size else 0) else 0;
+            if (size_hint_s >= STRIPE_THRESHOLD_BYTES) {
+                if (stripedPullFile(allocator, sock, peer_q, remote_path, dst, size_hint_s, concurrency, resume_transfer, json_out, timeout_ms)) |bytes| {
+                    const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
+                    if (json_out) {
+                        emitCpJsonSummary(allocator, bytes, 1, elapsed);
+                    } else {
+                        ui.printOk(allocator, "pulled {s}{s}{s} ({d}x striped) {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
+                            st.ok(),     ui.formatBytes(&sz_buf, bytes), st.reset(),
+                            concurrency, st.ok(),                        st.reset(),
+                            st.bold(),   peer_q,                         st.reset(),
+                            remote_path, st.mute(),                      elapsed,
+                            st.reset(),
+                        });
+                    }
+                    return;
+                } else |err| {
+                    if (err != error.DaemonNotRunning) return err;
+                }
+            }
         }
         if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |ds_val| {
             var ds = ds_val;
