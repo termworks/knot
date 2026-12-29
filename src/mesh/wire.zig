@@ -24,6 +24,9 @@ pub const DatagramKind = enum(u8) {
     udp_proxy = 0x02,
     path_challenge = 0x03,
     path_response = 0x04,
+    term_sync = 0x05,
+    pipe_dgram = 0x06,
+    probe = 0x07,
 
     pub fn fromByte(b: u8) ?DatagramKind {
         return std.enums.fromInt(DatagramKind, b);
@@ -33,11 +36,12 @@ pub const DatagramKind = enum(u8) {
 // First-byte packet dispatch ranges on the unified UDP port:
 // 0x00..0x3F -> STUN / ICE (libdice, RFC 5389)
 // 0x40..0x7F -> QUIC 1-RTT Short Header (libfast)
-// 0xC1 / 0xC2 / 0xC3 -> knot PQ 1-RTT mutual auth handshake (+ MTU-safe chunking)
+// 0xC1 / 0xC2 / 0xC3 / 0xC4 -> knot PQ handshake (+ chunking + 0-RTT resumption)
 // 0xD1..0xDF -> libmesh discovery / signaling / relay control
 pub const PACKET_CLIENT_HELLO: u8 = 0xC1;
 pub const PACKET_SERVER_HELLO: u8 = 0xC2;
 pub const PACKET_HANDSHAKE_FRAG: u8 = 0xC3;
+pub const PACKET_ZERO_RTT: u8 = 0xC4;
 pub const PACKET_MESH_SIGNAL: u8 = 0xD1;
 pub const PACKET_RENDEZVOUS: u8 = 0xD2;
 pub const RENDEZVOUS_REQ: u8 = 0x01;
@@ -342,6 +346,70 @@ pub fn recvfromStorage(fd: posix.socket_t, buf: []u8, nonblocking: bool) !struct
     }
 }
 
+pub const BATCH_MAX: usize = 32;
+pub const BATCH_PKT_BUF: usize = 9216;
+
+const MmsgHdr = extern struct {
+    msg_hdr: linux.msghdr,
+    msg_len: u32 = 0,
+};
+
+pub const RecvBatch = struct {
+    bufs: [BATCH_MAX][BATCH_PKT_BUF]u8 = undefined,
+    srcs: [BATCH_MAX]posix.sockaddr.storage = undefined,
+    iovs: [BATCH_MAX]posix.iovec = undefined,
+    msgs: [BATCH_MAX]MmsgHdr = undefined,
+    lens: [BATCH_MAX]usize = @splat(0),
+    count: usize = 0,
+
+    pub fn recv(self: *RecvBatch, fd: posix.socket_t) usize {
+        for (0..BATCH_MAX) |i| {
+            self.srcs[i] = std.mem.zeroes(posix.sockaddr.storage);
+            self.iovs[i] = .{ .base = &self.bufs[i], .len = BATCH_PKT_BUF };
+            self.msgs[i] = .{
+                .msg_hdr = .{
+                    .name = @ptrCast(&self.srcs[i]),
+                    .namelen = @sizeOf(posix.sockaddr.storage),
+                    .iov = @ptrCast(&self.iovs[i]),
+                    .iovlen = 1,
+                    .control = null,
+                    .controllen = 0,
+                    .flags = 0,
+                },
+                .msg_len = 0,
+            };
+        }
+        const rc = linux.syscall5(
+            .recvmmsg,
+            @as(usize, @bitCast(@as(isize, fd))),
+            @intFromPtr(&self.msgs),
+            BATCH_MAX,
+            posix.MSG.DONTWAIT,
+            0,
+        );
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) {
+            const n: usize = @min(rc, BATCH_MAX);
+            for (0..n) |i| self.lens[i] = self.msgs[i].msg_len;
+            self.count = n;
+            return n;
+        }
+        if (e == .AGAIN or e == .INTR) {
+            self.count = 0;
+            return 0;
+        }
+        // Fallback to single recvfrom if recvmmsg is unavailable.
+        var n: usize = 0;
+        while (n < BATCH_MAX) : (n += 1) {
+            const pkt = recvfromStorage(fd, &self.bufs[n], true) catch break;
+            self.srcs[n] = pkt.src;
+            self.lens[n] = pkt.len;
+        }
+        self.count = n;
+        return n;
+    }
+};
+
 pub fn sendtoStorageCloaked(
     fd: posix.socket_t,
     data: []const u8,
@@ -349,7 +417,7 @@ pub fn sendtoStorageCloaked(
     cloak_key: ?[CLOAK_KEY_LEN]u8,
 ) !usize {
     const key = cloak_key orelse return sendtoStorage(fd, data, dest);
-    var wrapped: [2128]u8 = undefined;
+    var wrapped: [9216]u8 = undefined;
     const wire_pkt = try cloakPacket(key, data, &wrapped);
     return sendtoStorage(fd, wire_pkt, dest);
 }

@@ -30,6 +30,7 @@ pub const ActivePipeStream = struct {
     rx_buf: std.ArrayList(u8) = .empty,
     pending_in: std.ArrayList(u8) = .empty,
     child: ?sandbox_mod.ChildProcess = null,
+    dgram_fd: posix.fd_t = -1,
     quic_eof: bool = false,
     remote_eof_sent: bool = false,
     child_exited: bool = false,
@@ -52,8 +53,31 @@ pub const ActivePipeStream = struct {
         if (self.auth_cap) |c| self.allocator.free(c);
         self.rx_buf.deinit(self.allocator);
         self.pending_in.deinit(self.allocator);
+        if (self.dgram_fd >= 0) compat.closeFd(self.dgram_fd);
         if (self.child) |*c| c.terminateAndClose();
         self.allocator.destroy(self);
+    }
+
+    /// Deliver an inbound RFC 9221 pipe datagram (0x06) to the tool's SEQPACKET fd if present.
+    pub fn handleInboundDatagram(self: *ActivePipeStream, payload: []const u8) void {
+        if (self.state != .streaming or self.dgram_fd < 0 or payload.len == 0) return;
+        _ = linux.sendto(self.dgram_fd, payload.ptr, payload.len, posix.MSG.DONTWAIT, null, 0);
+        self.last_active_ms = compat.monoMs();
+    }
+
+    fn pumpOutboundDatagrams(self: *ActivePipeStream) void {
+        if (self.dgram_fd < 0) return;
+        var out: [1400]u8 = undefined;
+        out[0] = @backingInt(wire.DatagramKind.pipe_dgram);
+        std.mem.writeInt(u32, out[1..5], @truncate(self.stream_id), .big);
+        var rounds: usize = 0;
+        while (rounds < 16) : (rounds += 1) {
+            const rc = linux.recvfrom(self.dgram_fd, out[5..].ptr, out.len - 5, posix.MSG.DONTWAIT, null, null);
+            const e = linux.errno(rc);
+            if (e == .AGAIN or e == .INTR) break;
+            if (e != .SUCCESS or rc == 0) break;
+            self.session.sendDatagram(out[0 .. 5 + rc]) catch break;
+        }
     }
 
     fn flushPendingIn(self: *ActivePipeStream, wr_fd: posix.fd_t) bool {
@@ -110,6 +134,8 @@ pub const ActivePipeStream = struct {
         if (self.state == .streaming) {
             if (self.auth_cap) |cap| {
                 if (!mgr.allowsInbound(self.session.peer_did, cap)) {
+                    self.session.stopSending(self.stream_id, 0x01);
+                    self.session.resetStream(self.stream_id, 0x01);
                     self.session.transport.closeStream(self.stream_id) catch {};
                     self.state = .done;
                     return false;
@@ -197,6 +223,7 @@ pub const ActivePipeStream = struct {
         }
 
         if (self.state == .streaming) {
+            self.pumpOutboundDatagrams();
             if (self.quic_eof and self.pending_in.items.len == 0 and !self.remote_eof_sent) {
                 self.remote_eof_sent = true;
                 if (self.child) |*c| {

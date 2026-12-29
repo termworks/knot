@@ -1,5 +1,6 @@
 const std = @import("std");
 const compat = @import("../core/compat.zig");
+const epoll_mod = @import("../core/epoll.zig");
 const config_mod = @import("../core/lua/config.zig");
 const identity_mod = @import("../mesh/identity.zig");
 const roster_mod = @import("../mesh/roster.zig");
@@ -26,6 +27,7 @@ pub const StreamDispatcher = struct {
     pipe_streams: std.ArrayList(*pipe.ActivePipeStream) = .empty,
     proxy_streams: std.ArrayList(*forward.ActiveProxyStream) = .empty,
     reverse_pool: forward.ReverseListenerPool,
+    udp_nat: forward.UdpProxyNat,
     relay_service: relay.RelayService,
     relay_client: relay.RelayClient,
     bridge_disp: bridge_mod.BridgeDispatcher,
@@ -44,6 +46,7 @@ pub const StreamDispatcher = struct {
             .allocator = allocator,
             .pty_pool = link.PtySessionPool.init(allocator),
             .reverse_pool = forward.ReverseListenerPool.init(allocator),
+            .udp_nat = forward.UdpProxyNat.init(allocator),
             .relay_service = relay.RelayService.init(allocator),
             .relay_client = relay.RelayClient.init(allocator),
             .bridge_disp = bridge_mod.BridgeDispatcher.init(allocator),
@@ -80,6 +83,7 @@ pub const StreamDispatcher = struct {
         for (self.proxy_streams.items) |px| px.deinit();
         self.proxy_streams.deinit(self.allocator);
         self.reverse_pool.deinit();
+        self.udp_nat.deinit();
         self.relay_service.deinit();
         self.relay_client.deinit();
         self.bridge_disp.deinit();
@@ -158,6 +162,7 @@ pub const StreamDispatcher = struct {
         self.relay_service.dropSession(dead);
         self.relay_client.dropSession(dead);
         self.bridge_disp.dropSession(dead);
+        self.udp_nat.dropSession(dead);
         var i: usize = 0;
         while (i < self.shell_streams.items.len) {
             if (self.shell_streams.items[i].session == dead) {
@@ -191,11 +196,36 @@ pub const StreamDispatcher = struct {
 
     fn onDatagramCallback(ctx: ?*anyopaque, session: *qs.PeerSession, kind: wire.DatagramKind, payload: []const u8) void {
         const self: *StreamDispatcher = @ptrCast(@alignCast(ctx orelse return));
-        if (kind == .vpn) {
-            if (self.mgr_ref) |m| {
+        const m = self.mgr_ref orelse return;
+        switch (kind) {
+            .vpn => {
                 if (m.config.node_role == .relay) return;
                 if (self.vpn_engine) |ve| ve.handleInboundPacket(m, session, payload);
-            }
+            },
+            .udp_proxy => {
+                self.udp_nat.handleInboundDatagram(m, session, payload);
+            },
+            .pipe_dgram => {
+                if (payload.len <= 4) return;
+                const sid_low: u32 = std.mem.readInt(u32, payload[0..4], .big);
+                for (self.pipe_streams.items) |p| {
+                    if (p.session == session and @as(u32, @truncate(p.stream_id)) == sid_low) {
+                        p.handleInboundDatagram(payload[4..]);
+                        return;
+                    }
+                }
+            },
+            .term_sync => {
+                if (payload.len < 5) return;
+                const sid_low: u32 = std.mem.readInt(u32, payload[0..4], .big);
+                for (self.shell_streams.items) |s| {
+                    if (s.session == session and @as(u32, @truncate(s.stream_id)) == sid_low) {
+                        s.handleOutOfBandDatagram(payload[4..]);
+                        return;
+                    }
+                }
+            },
+            else => {},
         }
     }
 
@@ -260,6 +290,7 @@ pub const StreamDispatcher = struct {
         }
         switch (kind) {
             .shell => {
+                session.setStreamPriority(stream_id, 2, true);
                 var per_peer: usize = 0;
                 for (self.shell_streams.items) |it| if (it.session == session) {
                     per_peer += 1;
@@ -278,6 +309,7 @@ pub const StreamDispatcher = struct {
                 };
             },
             .pipe => {
+                session.setStreamPriority(stream_id, 2, true);
                 var per_peer: usize = 0;
                 for (self.pipe_streams.items) |it| if (it.session == session) {
                     per_peer += 1;
@@ -296,6 +328,7 @@ pub const StreamDispatcher = struct {
                 };
             },
             .proxy => {
+                session.setStreamPriority(stream_id, 4, true);
                 var per_peer: usize = 0;
                 for (self.proxy_streams.items) |it| if (it.session == session) {
                     per_peer += 1;
@@ -314,6 +347,7 @@ pub const StreamDispatcher = struct {
                 };
             },
             .relay => {
+                session.setStreamPriority(stream_id, 3, true);
                 const is_relay_node = if (self.mgr_ref) |m| m.config.node_role == .relay else true;
                 if (is_relay_node) {
                     self.relay_service.acceptStream(session, stream_id);
@@ -330,6 +364,7 @@ pub const StreamDispatcher = struct {
                 }
             },
             .bridge => {
+                session.setStreamPriority(stream_id, 3, true);
                 if (self.mgr_ref) |m| {
                     self.bridge_disp.acceptStream(m, session, stream_id);
                 } else {
@@ -343,6 +378,39 @@ pub const StreamDispatcher = struct {
                     session.transport.closeStream(stream_id) catch {};
                 }
             },
+        }
+    }
+
+    pub fn registerWatchFds(self: *const StreamDispatcher, reactor: *epoll_mod.EpollReactor) void {
+        for (self.shell_streams.items) |s| {
+            if (s.stdout_fd >= 0) reactor.watch(s.stdout_fd, false);
+            if (s.stderr_fd >= 0) reactor.watch(s.stderr_fd, false);
+            if (s.stdin_fd >= 0 and s.pending_in.items.len > 0) reactor.watch(s.stdin_fd, true);
+            if (s.pty_session) |ps| {
+                if (ps.pty.master_fd >= 0) reactor.watch(ps.pty.master_fd, false);
+            } else if (s.pty) |p| {
+                if (p.master_fd >= 0) reactor.watch(p.master_fd, false);
+            }
+        }
+        for (self.pipe_streams.items) |p| {
+            if (p.child) |c| {
+                if (c.pipe_fd >= 0) reactor.watch(c.pipe_fd, p.pending_in.items.len > 0);
+                if (c.stdout_fd >= 0) reactor.watch(c.stdout_fd, false);
+                if (c.stderr_fd >= 0) reactor.watch(c.stderr_fd, false);
+                if (c.stdin_fd >= 0 and p.pending_in.items.len > 0) reactor.watch(c.stdin_fd, true);
+            }
+        }
+        for (self.proxy_streams.items) |px| {
+            if (px.local_fd >= 0) reactor.watch(px.local_fd, px.pending_out.items.len > 0 or px.state == .connecting);
+            if (px.reverse_listener) |rl| {
+                if (rl.listen_fd >= 0) reactor.watch(rl.listen_fd, false);
+            }
+        }
+        for (self.udp_nat.flows.items) |uf| {
+            if (uf.sock_fd >= 0) reactor.watch(uf.sock_fd, false);
+        }
+        for (self.relay_client.tunnels.items) |t| {
+            if (t.local_fd >= 0) reactor.watch(t.local_fd, false);
         }
     }
 
@@ -378,6 +446,7 @@ pub const StreamDispatcher = struct {
                 k += 1;
             }
         }
+        self.udp_nat.tick(mgr);
         self.relay_service.tick(mgr);
         self.relay_client.tick(mgr, &self.ice_mgr);
         self.relay_client.pumpTunnels(mgr);
@@ -415,6 +484,21 @@ pub const StreamDispatcher = struct {
         self.ice_mgr.tick(mgr.udp_fd, &ready_punches);
         for (ready_punches.items) |p| {
             const existing = mgr.findSessionByDid(p.target_did);
+            if (existing) |es| {
+                if (es.path == .relay and es.quic_v2_active) {
+                    // Live in-place .relay -> .direct QUIC path migration via PATH_CHALLENGE (zero dropped shells/copies).
+                    if (wire.parseHostPort(p.endpoint, 7443)) |hp| {
+                        if (wire.parseIpv4Sockaddr(hp.host, hp.port)) |sin| {
+                            const direct_addr = wire.sockaddrToStorage(sin);
+                            const rot_cid = es.transport.rotateToUnusedPeerCid();
+                            var tok: [8]u8 = undefined;
+                            compat.randomBytes(&tok);
+                            _ = es.transport.addOrProbePath(direct_addr, rot_cid, tok, false) catch {};
+                            continue;
+                        } else |_| {}
+                    } else |_| {}
+                }
+            }
             const want_direct = existing == null or existing.?.path == .relay;
             if (p.controlling and want_direct) {
                 mgr.startDialExpectedAsync(p.endpoint, p.target_did, 2000, .direct, p.rtt_ms) catch {};

@@ -172,6 +172,62 @@ pub const HostPreset = struct {
     }
 };
 
+pub const QuicCcAlgo = enum {
+    bbr,
+    cubic,
+    new_reno,
+
+    pub fn parse(s: []const u8) QuicCcAlgo {
+        if (std.ascii.eqlIgnoreCase(s, "cubic")) return .cubic;
+        if (std.ascii.eqlIgnoreCase(s, "new_reno") or std.ascii.eqlIgnoreCase(s, "reno")) return .new_reno;
+        return .bbr;
+    }
+
+    pub fn asStr(self: QuicCcAlgo) []const u8 {
+        return switch (self) {
+            .bbr => "bbr",
+            .cubic => "cubic",
+            .new_reno => "new_reno",
+        };
+    }
+};
+
+pub const QuicMultipathMode = enum {
+    single,
+    failover,
+    min_rtt,
+    redundant,
+    bond,
+
+    pub fn parse(s: []const u8) QuicMultipathMode {
+        if (std.ascii.eqlIgnoreCase(s, "single")) return .single;
+        if (std.ascii.eqlIgnoreCase(s, "min_rtt") or std.ascii.eqlIgnoreCase(s, "min-rtt")) return .min_rtt;
+        if (std.ascii.eqlIgnoreCase(s, "redundant")) return .redundant;
+        if (std.ascii.eqlIgnoreCase(s, "bond")) return .bond;
+        return .failover;
+    }
+
+    pub fn asStr(self: QuicMultipathMode) []const u8 {
+        return switch (self) {
+            .single => "single",
+            .failover => "failover",
+            .min_rtt => "min_rtt",
+            .redundant => "redundant",
+            .bond => "bond",
+        };
+    }
+};
+
+pub const QuicConfig = struct {
+    cc: QuicCcAlgo = .bbr,
+    pmtud: bool = true,
+    pacing: bool = true,
+    header_protection: bool = false,
+    padding: bool = false,
+    multipath: QuicMultipathMode = .failover,
+    zero_rtt: bool = true,
+};
+
 pub const VpnConfig = struct {
     enable: bool = false,
     interface: []u8,
@@ -211,6 +267,7 @@ pub const Config = struct {
     cloak_file: ?[]u8 = null,
     timeout_ms: u32 = 30_000,
     shell_detach_ttl_sec: u32 = 1800,
+    quic: QuicConfig = .{},
     vpn: VpnConfig,
     acls: std.ArrayList(AclRule) = .empty,
     tools: std.ArrayList(ToolSpec) = .empty,

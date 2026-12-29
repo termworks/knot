@@ -13,11 +13,13 @@ const peer_mgr = @import("../mesh/peer_mgr.zig");
 const routes_mod = @import("routes.zig");
 
 const TUNSETIFF: u32 = 0x400454ca;
+const SIOCSIFMTU: u32 = 0x8922;
 const IFF_TUN: u16 = 0x0001;
 const IFF_NO_PI: u16 = 0x1000;
 
 const TunIfreqData = extern union {
     flags: u16,
+    mtu: i32,
     padding: [24]u8,
 };
 
@@ -31,6 +33,7 @@ pub const VpnEngine = struct {
     tun: libvine.linux.tun.TunDevice,
     routes: routes_mod.RouteTable,
     local_ipv4: ?[4]u8 = null,
+    current_mtu: u16 = 1280,
     active: bool = false,
     // Captured packets in stub mode for rootless unit/integration tests.
     stub_delivered: std.ArrayList([]u8) = .empty,
@@ -127,6 +130,34 @@ pub const VpnEngine = struct {
         }
     }
 
+    /// Raise or lower TUN interface MTU dynamically based on DPLPMTUD across live peer sessions.
+    pub fn syncMtuFromMgr(self: *VpnEngine, mgr: *const peer_mgr.PeerManager) void {
+        if (!self.active) return;
+        var min_pmtu: usize = 0;
+        var it = mgr.sessions.valueIterator();
+        while (it.next()) |sp| {
+            const s = sp.*;
+            if (!s.quic_v2_active or s.path == .relay) continue;
+            const m = s.transport.currentMtu();
+            if (min_pmtu == 0 or m < min_pmtu) min_pmtu = m;
+        }
+        if (min_pmtu <= 1400) return;
+        const target: u16 = @intCast(@min(@as(usize, 8800), @max(@as(usize, 1280), min_pmtu - 120)));
+        if (target == self.current_mtu) return;
+        self.current_mtu = target;
+        if (self.tun.live) {
+            const sock_rc = linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
+            if (linux.errno(sock_rc) == .SUCCESS) {
+                const sfd: posix.fd_t = @intCast(sock_rc);
+                defer compat.closeFd(sfd);
+                var ifr: TunIfreq = std.mem.zeroes(TunIfreq);
+                ifr.name = self.tun.ifname;
+                ifr.data = .{ .mtu = @intCast(target) };
+                _ = linux.ioctl(sfd, SIOCSIFMTU, @intFromPtr(&ifr));
+            }
+        }
+    }
+
     /// Encapsulate an IPv4 packet into QUIC DATAGRAM 0x01 and send to the matching peer.
     pub fn routeOutboundPacket(self: *VpnEngine, mgr: *peer_mgr.PeerManager, ip_packet: []const u8) !bool {
         if (!self.active) return false;
@@ -149,7 +180,7 @@ pub const VpnEngine = struct {
             if (!mgr.allowsOutbound(route.peer_did, "vpn")) return false;
         }
 
-        var dgram_buf: [1420]u8 = undefined;
+        var dgram_buf: [9000]u8 = undefined;
         if (1 + valid.len > dgram_buf.len) return error.PacketTooLarge;
         dgram_buf[0] = @backingInt(wire.DatagramKind.vpn);
         @memcpy(dgram_buf[1 .. 1 + valid.len], valid);
@@ -160,7 +191,7 @@ pub const VpnEngine = struct {
     /// Pump ready packets from the live TUN device into QUIC DATAGRAM 0x01 frames.
     pub fn pumpTunOutbound(self: *VpnEngine, mgr: *peer_mgr.PeerManager) void {
         if (!self.active or !self.tun.live or self.tun.fd < 0) return;
-        var buf: [1500]u8 = undefined;
+        var buf: [9000]u8 = undefined;
         var count: usize = 0;
         while (count < 64) : (count += 1) {
             const rc = linux.read(self.tun.fd, &buf, buf.len);

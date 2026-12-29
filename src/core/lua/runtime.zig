@@ -27,6 +27,15 @@ pub const KnotPrelude: [:0]const u8 =
     \\knot.fallback = {
     \\  http3 = true,
     \\}
+    \\knot.quic = {
+    \\  cc = "bbr",
+    \\  pmtud = true,
+    \\  pacing = true,
+    \\  header_protection = false,
+    \\  padding = false,
+    \\  multipath = "failover",
+    \\  zero_rtt = true,
+    \\}
     \\knot.vpn = {
     \\  enable = false,
     \\  interface = "knot0",
@@ -993,6 +1002,24 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
     }
     lua.pop(1);
 
+    var quic_cfg = cfg.QuicConfig{};
+    rawGetField(lua, root_idx, "quic");
+    if (lua.typeOf(-1) == .table) {
+        const qidx = lua.getTop();
+        const cc_s = try getStrField(allocator, lua, qidx, "cc", "bbr");
+        defer allocator.free(cc_s);
+        quic_cfg.cc = cfg.QuicCcAlgo.parse(cc_s);
+        quic_cfg.pmtud = getBoolField(lua, qidx, "pmtud", true);
+        quic_cfg.pacing = getBoolField(lua, qidx, "pacing", true);
+        quic_cfg.header_protection = getBoolField(lua, qidx, "header_protection", false);
+        quic_cfg.padding = getBoolField(lua, qidx, "padding", false);
+        const mp_s = try getStrField(allocator, lua, qidx, "multipath", "failover");
+        defer allocator.free(mp_s);
+        quic_cfg.multipath = cfg.QuicMultipathMode.parse(mp_s);
+        quic_cfg.zero_rtt = getBoolField(lua, qidx, "zero_rtt", true);
+    }
+    lua.pop(1);
+
     var shell_detach_ttl_sec: u32 = 1800;
     rawGetField(lua, root_idx, "shell");
     if (lua.typeOf(-1) == .table) {
@@ -1353,6 +1380,7 @@ fn extractConfig(allocator: std.mem.Allocator, lua: *Lua) !cfg.Config {
         .cloak_file = cloak_file,
         .timeout_ms = timeout_ms,
         .shell_detach_ttl_sec = shell_detach_ttl_sec,
+        .quic = quic_cfg,
         .vpn = vpn,
         .acls = acls,
         .tools = tools,

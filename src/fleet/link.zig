@@ -10,6 +10,8 @@ const qs = @import("../mesh/quic_session.zig");
 const peer_mgr = @import("../mesh/peer_mgr.zig");
 const forward = @import("../proxy/forward.zig");
 const privilege = @import("privilege.zig");
+const predict = @import("predict.zig");
+const ssp = @import("ssp.zig");
 
 const attached = liblink.attached;
 
@@ -34,6 +36,9 @@ pub const StreamMsgType = enum(u8) {
     session_info = 0x18,
     cp_stat_req = 0x19,
     cp_stat_resp = 0x1A,
+    req_cp_put_range = 0x1B,
+    req_cp_get_range = 0x1C,
+    tty_state = 0x1D,
 
     pub fn fromByte(b: u8) ?StreamMsgType {
         return switch (b) {
@@ -52,6 +57,9 @@ pub const StreamMsgType = enum(u8) {
             0x18 => .session_info,
             0x19 => .cp_stat_req,
             0x1A => .cp_stat_resp,
+            0x1B => .req_cp_put_range,
+            0x1C => .req_cp_get_range,
+            0x1D => .tty_state,
             else => null,
         };
     }
@@ -421,6 +429,7 @@ pub const PtyExt = struct {
     resumable: bool = true,
     grace_sec: u32 = 0,
     peer_label: []const u8 = "",
+    raw_mode: bool = false,
 };
 
 pub const DecodedPtyExt = struct {
@@ -480,6 +489,11 @@ pub fn encodePtyReqExt(
     try j.appendSlice(allocator, try std.fmt.bufPrint(&nbuf, "{d}", .{ext.ypixel}));
     try j.appendSlice(allocator, ",\"resumable\":");
     try j.appendSlice(allocator, if (ext.resumable) "true" else "false");
+    if (ext.raw_mode) {
+        try j.appendSlice(allocator, ",\"sync\":[\"raw\"]");
+    } else {
+        try j.appendSlice(allocator, ",\"sync\":[\"ssp/1\",\"raw\"]");
+    }
     if (ext.resume_latest) try j.appendSlice(allocator, ",\"resume_latest\":true");
     if (ext.resume_id.len > 0) {
         try j.appendSlice(allocator, ",\"resume_id\":");
@@ -1030,9 +1044,9 @@ pub fn sendAccessDenied(sess: *qs.PeerSession, stream_id: u64) void {
     sendStreamFrameNonblock(sess, stream_id, .err, "RelayNoShellAccess") catch {};
 }
 
-// 256 KiB circular byte-exact replay ring for lossless roaming PTY resume.
+// 1 MiB circular byte-exact replay ring for lossless roaming PTY resume.
 pub const PtyRingBuffer = struct {
-    pub const CAPACITY: usize = 256 * 1024;
+    pub const CAPACITY: usize = 1024 * 1024;
 
     data: []u8,
     head_seq: u64 = 0,
@@ -1449,6 +1463,8 @@ pub const ActiveShellStream = struct {
     sent_seq: u64 = 0,
     resumable: bool = false,
     modern_client: bool = false,
+    last_tty_flags: u8 = 0xFF,
+    last_tty_poll_ms: i64 = 0,
 
     cp_path: ?[]u8 = null,
     cp_tmp_path: ?[]u8 = null,
@@ -1458,6 +1474,11 @@ pub const ActiveShellStream = struct {
     cp_fd: posix.fd_t = -1,
     cp_mode: u32 = 0o644,
     cp_bytes: u64 = 0,
+    cp_range_mode: bool = false,
+    cp_offset: u64 = 0,
+    cp_range_len: u64 = 0,
+    cp_commit: bool = true,
+    cp_keep_tmp: bool = false,
     child_exited: bool = false,
     child_exit_code: u8 = 0,
     child_exited_ms: i64 = 0,
@@ -1514,11 +1535,13 @@ pub const ActiveShellStream = struct {
             self.cp_fd = -1;
         }
         if (self.cp_dirfd >= 0) {
-            if (self.cp_tmp_name) |tn| {
-                if (privilege.FsUidGuard.enter()) |g| {
-                    defer g.leave();
-                    compat.unlinkAt(self.cp_dirfd, tn);
-                } else |_| {}
+            if (!self.cp_keep_tmp) {
+                if (self.cp_tmp_name) |tn| {
+                    if (privilege.FsUidGuard.enter()) |g| {
+                        defer g.leave();
+                        compat.unlinkAt(self.cp_dirfd, tn);
+                    } else |_| {}
+                }
             }
             compat.closeFd(self.cp_dirfd);
             self.cp_dirfd = -1;
@@ -1622,6 +1645,8 @@ pub const ActiveShellStream = struct {
             defer frame.deinit(self.allocator);
             self.handleFrame(mgr, frame) catch |err| {
                 sendStreamFrameNonblock(self.session, self.stream_id, .err, @errorName(err)) catch {};
+                self.session.stopSending(self.stream_id, 0x01);
+                self.session.resetStream(self.stream_id, 0x01);
                 self.session.transport.closeStream(self.stream_id) catch {};
                 if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
                 self.mode = .done;
@@ -1654,6 +1679,63 @@ pub const ActiveShellStream = struct {
         return self.mode != .done;
     }
 
+    /// Handle out-of-band RFC 9221 term_sync (0x05) datagrams (Ctrl-C, winch, keepalive) without stream HoL.
+    pub fn handleOutOfBandDatagram(self: *ActiveShellStream, payload: []const u8) void {
+        if (self.mode != .pty_running or payload.len < 1) return;
+        self.last_active_ms = compat.monoMs();
+        const sub = payload[0];
+        switch (sub) {
+            ssp.OOB_SIGNAL => {
+                if (payload.len < 2) return;
+                const master_fd: posix.fd_t = if (self.pty_session) |ps| ps.pty.master_fd else if (self.pty) |*p| p.master_fd else -1;
+                const target_pid = if (self.pty_session) |ps| ps.pid else self.child_pid;
+                sendAllowedPtySignal(master_fd, target_pid, payload[1]);
+                if (payload[1] == 2) self.shedPtyFloodIfNeeded();
+            },
+            ssp.OOB_WINCH => {
+                if (decodeWinch(payload[1..])) |sz| {
+                    if (self.pty_session) |ps| {
+                        setPtyWindowSize(ps.pty.master_fd, sz);
+                    } else if (self.pty) |*p| {
+                        setPtyWindowSize(p.master_fd, sz);
+                    }
+                }
+            },
+            ssp.OOB_KEEPALIVE => {
+                if (payload.len >= 9) {
+                    var pong: [14]u8 = undefined;
+                    pong[0] = @backingInt(wire.DatagramKind.term_sync);
+                    std.mem.writeInt(u32, pong[1..5], @truncate(self.stream_id), .big);
+                    pong[5] = ssp.OOB_KEEPALIVE;
+                    @memcpy(pong[6..14], payload[1..9]);
+                    self.session.sendDatagram(&pong) catch {};
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn shedPtyFloodIfNeeded(self: *ActiveShellStream) void {
+        const ps = self.pty_session orelse return;
+        if (ps.ring.head_seq > self.sent_seq and (ps.ring.head_seq - self.sent_seq) > 64 * 1024) {
+            self.sent_seq = ps.ring.head_seq;
+            sendStreamFrameNonblock(self.session, self.stream_id, .data, "\x1b[0m\x1b\\") catch {};
+        }
+    }
+
+    fn maybeSendTtyState(self: *ActiveShellStream, master_fd: posix.fd_t, force: bool) void {
+        if (!self.modern_client or master_fd < 0) return;
+        const now = compat.monoMs();
+        if (!force and (now - self.last_tty_poll_ms) < 80) return;
+        self.last_tty_poll_ms = now;
+        const flags = predict.pollTtyFlags(master_fd);
+        if (flags != self.last_tty_flags) {
+            self.last_tty_flags = flags;
+            const fb = [_]u8{flags};
+            sendStreamFrameNonblock(self.session, self.stream_id, .tty_state, &fb) catch {};
+        }
+    }
+
     fn sendSessionInfo(self: *ActiveShellStream, mgr: *peer_mgr.PeerManager, id_hex: []const u8, seq: u64, resumed: bool) !void {
         var msg: std.ArrayList(u8) = .empty;
         defer msg.deinit(self.allocator);
@@ -1680,6 +1762,7 @@ pub const ActiveShellStream = struct {
             .awaiting_req => switch (frame.msg_type) {
                 .req_exec => {
                     if (!mgr.allowsInbound(peer_did, "exec")) return error.AccessDenied;
+                    self.session.setStreamPriority(self.stream_id, 2, true);
                     var dec = try decodeExecReqExt(self.allocator, frame.payload);
                     defer dec.ext.deinit(self.allocator);
                     const spawned = try spawnExecSafeExt(dec.base.cd, dec.base.cmd, dec.ext.shell, dec.ext.env.items);
@@ -1692,6 +1775,7 @@ pub const ActiveShellStream = struct {
                 },
                 .req_pty => {
                     if (!mgr.allowsInbound(peer_did, "shell")) return error.AccessDenied;
+                    self.session.setStreamPriority(self.stream_id, 1, true);
                     self.auth_cap = "shell";
                     var dec = try decodePtyReqExt(self.allocator, frame.payload);
                     defer dec.ext.deinit(self.allocator);
@@ -1722,10 +1806,29 @@ pub const ActiveShellStream = struct {
                             ps.detached_at_ms = 0;
                             self.pty_session = ps;
                             self.resumable = true;
-                            const start_seq = @min(@max(dec.ext.last_rx_seq, ps.ring.baseSeq()), ps.ring.head_seq);
+                            const ring_base = ps.ring.baseSeq();
+                            const wrapped = dec.ext.last_rx_seq > 0 and dec.ext.last_rx_seq < ring_base;
+                            var start_seq = @min(@max(dec.ext.last_rx_seq, ring_base), ps.ring.head_seq);
+                            if (wrapped and start_seq < ps.ring.head_seq) {
+                                // Align truncated replay to a clean line boundary so mid-CSI/UTF-8 bytes never corrupt client parser.
+                                var probe: [4096]u8 = undefined;
+                                const ch = ps.ring.copyRange(start_seq, &probe);
+                                if (std.mem.indexOfScalar(u8, probe[0..ch.copied], '\n')) |nl| {
+                                    start_seq += nl + 1;
+                                }
+                            }
                             self.sent_seq = start_seq;
+                            if (wrapped and sz.cols > 2) {
+                                var bounce_sz = sz;
+                                bounce_sz.cols = sz.cols - 1;
+                                setPtyWindowSize(ps.pty.master_fd, bounce_sz);
+                            }
                             setPtyWindowSize(ps.pty.master_fd, sz);
                             try self.sendSessionInfo(mgr, &ps.id_hex, start_seq, true);
+                            if (wrapped) {
+                                sendStreamFrameNonblock(self.session, self.stream_id, .data, "\x1b[0m\x1b\\") catch {};
+                            }
+                            self.maybeSendTtyState(ps.pty.master_fd, true);
                             self.mode = .pty_running;
                             return;
                         }
@@ -1734,6 +1837,7 @@ pub const ActiveShellStream = struct {
                 },
                 .req_cp_put => {
                     if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
+                    self.session.setStreamPriority(self.stream_id, 4, true);
                     const req = try attached.decodeCpPutReq(frame.payload);
                     const fsuid = try privilege.FsUidGuard.enter();
                     defer fsuid.leave();
@@ -1774,6 +1878,7 @@ pub const ActiveShellStream = struct {
                 },
                 .req_cp_get => {
                     if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
+                    self.session.setStreamPriority(self.stream_id, 4, true);
                     const fsuid = try privilege.FsUidGuard.enter();
                     defer fsuid.leave();
                     const canon = resolveSafeCpPathForConfig(self.allocator, frame.payload, mgr.config.loaded_files.items) catch return error.AccessDenied;
@@ -1799,8 +1904,113 @@ pub const ActiveShellStream = struct {
                     self.auth_cap = "cp";
                     self.mode = .cp_get;
                 },
+                .req_cp_put_range => {
+                    if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
+                    self.session.setStreamPriority(self.stream_id, 4, true);
+                    const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch return error.InvalidRequest;
+                    defer parsed.deinit();
+                    if (parsed.value != .object) return error.InvalidRequest;
+                    const o = parsed.value.object;
+                    const path_v = o.get("path") orelse return error.InvalidRequest;
+                    if (path_v != .string) return error.InvalidRequest;
+                    const tid_v = o.get("transfer_id") orelse return error.InvalidRequest;
+                    if (tid_v != .string or !wire.isStrictHex(tid_v.string, 16, 32)) return error.InvalidRequest;
+                    const off_i = if (o.get("offset")) |v| (if (v == .integer and v.integer >= 0) v.integer else return error.InvalidRequest) else 0;
+                    const len_i = if (o.get("length")) |v| (if (v == .integer and v.integer >= 0) v.integer else return error.InvalidRequest) else 0;
+                    const mode_i = if (o.get("mode")) |v| (if (v == .integer and v.integer >= 0) v.integer else 0o644) else 0o644;
+                    const commit_b = if (o.get("commit")) |v| (v == .bool and v.bool) else false;
+                    const req_off: u64 = @intCast(off_i);
+                    const req_len: u64 = @intCast(len_i);
+                    if (req_off > MAX_CP_BYTES or req_len > MAX_CP_BYTES or req_off + req_len > MAX_CP_BYTES) return error.FileTooLarge;
+
+                    const fsuid = try privilege.FsUidGuard.enter();
+                    defer fsuid.leave();
+                    const canon = resolveSafeCpPathForConfig(self.allocator, path_v.string, mgr.config.loaded_files.items) catch return error.AccessDenied;
+                    defer self.allocator.free(canon);
+                    if (std.fs.path.dirname(canon)) |parent| {
+                        try compat.mkdirpNoFollow(parent);
+                    }
+                    var pinned = compat.pinParentDirNoFollow(self.allocator, canon) catch return error.AccessDenied;
+                    errdefer pinned.deinit(self.allocator);
+                    const verified_dest = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, pinned.canon_dir, "/"), pinned.base });
+                    defer self.allocator.free(verified_dest);
+                    if (isForbiddenCpPathForConfig(self.allocator, verified_dest, mgr.config.loaded_files.items)) return error.AccessDenied;
+
+                    const safe_mode: u32 = @intCast((@as(u64, @intCast(mode_i)) & 0o777));
+                    const eff_mode: u32 = if (safe_mode == 0) 0o644 else safe_mode;
+                    const tmp_name = try std.fmt.allocPrint(self.allocator, ".knot-cp-part-{s}.tmp", .{tid_v.string});
+                    errdefer self.allocator.free(tmp_name);
+                    const fd = try compat.openAtNoFollow(
+                        pinned.dirfd,
+                        tmp_name,
+                        .{ .ACCMODE = .RDWR, .CREAT = true },
+                        eff_mode,
+                    );
+                    errdefer compat.closeFd(fd);
+                    const fst = compat.fstatFd(fd) orelse return error.OpenFailed;
+                    if (!fst.isReg() or fst.uid != compat.getUid()) return error.AccessDenied;
+
+                    self.cp_dirfd = pinned.dirfd;
+                    self.cp_base_name = pinned.base;
+                    self.allocator.free(pinned.canon_dir);
+                    self.cp_tmp_name = tmp_name;
+                    self.cp_fd = fd;
+                    self.cp_mode = eff_mode;
+                    self.cp_bytes = 0;
+                    self.cp_range_mode = true;
+                    self.cp_offset = req_off;
+                    self.cp_range_len = req_len;
+                    self.cp_commit = commit_b;
+                    self.cp_keep_tmp = !commit_b;
+                    self.auth_cap = "cp";
+                    self.mode = .cp_put;
+                },
+                .req_cp_get_range => {
+                    if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
+                    self.session.setStreamPriority(self.stream_id, 4, true);
+                    const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, frame.payload, .{}) catch return error.InvalidRequest;
+                    defer parsed.deinit();
+                    if (parsed.value != .object) return error.InvalidRequest;
+                    const o = parsed.value.object;
+                    const path_v = o.get("path") orelse return error.InvalidRequest;
+                    if (path_v != .string) return error.InvalidRequest;
+                    const off_i = if (o.get("offset")) |v| (if (v == .integer and v.integer >= 0) v.integer else return error.InvalidRequest) else 0;
+                    const len_i = if (o.get("length")) |v| (if (v == .integer and v.integer >= 0) v.integer else return error.InvalidRequest) else 0;
+
+                    const fsuid = try privilege.FsUidGuard.enter();
+                    defer fsuid.leave();
+                    const canon = resolveSafeCpPathForConfig(self.allocator, path_v.string, mgr.config.loaded_files.items) catch return error.AccessDenied;
+                    defer self.allocator.free(canon);
+                    var pinned = compat.pinParentDirNoFollow(self.allocator, canon) catch return error.AccessDenied;
+                    defer pinned.deinit(self.allocator);
+                    const verified_src = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, pinned.canon_dir, "/"), pinned.base });
+                    defer self.allocator.free(verified_src);
+                    if (isForbiddenCpPathForConfig(self.allocator, verified_src, mgr.config.loaded_files.items)) return error.AccessDenied;
+
+                    const fd = try compat.openAtNoFollow(
+                        pinned.dirfd,
+                        pinned.base,
+                        .{ .ACCMODE = .RDONLY, .NONBLOCK = true },
+                        0,
+                    );
+                    errdefer compat.closeFd(fd);
+                    const st = compat.fstatFd(fd) orelse return error.OpenFailed;
+                    if (!st.isReg()) return error.NotRegularFile;
+                    if (st.size > MAX_CP_BYTES) return error.FileTooLarge;
+                    const req_off: u64 = @intCast(off_i);
+                    const req_len: u64 = @intCast(len_i);
+                    const avail_from_off = if (st.size > req_off) st.size - req_off else 0;
+                    self.cp_fd = fd;
+                    self.cp_bytes = 0;
+                    self.cp_range_mode = true;
+                    self.cp_offset = req_off;
+                    self.cp_range_len = if (req_len == 0) avail_from_off else @min(req_len, avail_from_off);
+                    self.auth_cap = "cp";
+                    self.mode = .cp_get;
+                },
                 .cp_stat_req => {
                     if (!mgr.allowsInbound(peer_did, "cp")) return error.AccessDenied;
+                    self.session.setStreamPriority(self.stream_id, 2, true);
                     const fsuid = try privilege.FsUidGuard.enter();
                     defer fsuid.leave();
                     var buf: [192]u8 = undefined;
@@ -1872,9 +2082,18 @@ pub const ActiveShellStream = struct {
             .pty_running => switch (frame.msg_type) {
                 .data => {
                     if (self.pty_session) |ps| {
-                        if (frame.payload.len > 0) _ = ps.pty.write(frame.payload) catch {};
+                        if (frame.payload.len > 0) {
+                            _ = ps.pty.write(frame.payload) catch {};
+                            if (std.mem.indexOfScalar(u8, frame.payload, 0x03) != null) {
+                                self.shedPtyFloodIfNeeded();
+                            }
+                            self.maybeSendTtyState(ps.pty.master_fd, true);
+                        }
                     } else if (self.pty) |*p| {
-                        if (frame.payload.len > 0) _ = p.write(frame.payload) catch {};
+                        if (frame.payload.len > 0) {
+                            _ = p.write(frame.payload) catch {};
+                            self.maybeSendTtyState(p.master_fd, true);
+                        }
                     }
                 },
                 .winch => {
@@ -1898,6 +2117,7 @@ pub const ActiveShellStream = struct {
                         const master_fd: posix.fd_t = if (self.pty_session) |ps| ps.pty.master_fd else if (self.pty) |*p| p.master_fd else -1;
                         const target_pid = if (self.pty_session) |ps| ps.pid else self.child_pid;
                         sendAllowedPtySignal(master_fd, target_pid, frame.payload[0]);
+                        if (frame.payload[0] == 2) self.shedPtyFloodIfNeeded();
                     }
                 },
                 .keepalive => {
@@ -1915,9 +2135,23 @@ pub const ActiveShellStream = struct {
             .cp_put => switch (frame.msg_type) {
                 .data => {
                     if (self.cp_fd < 0) return error.WriteFailed;
-                    if (self.cp_bytes + frame.payload.len > MAX_CP_BYTES) return error.FileTooLarge;
-                    try compat.writeAllFd(self.cp_fd, frame.payload);
-                    self.cp_bytes += frame.payload.len;
+                    if (self.cp_range_mode) {
+                        if (self.cp_bytes + frame.payload.len > self.cp_range_len) return error.FileTooLarge;
+                        var off: usize = 0;
+                        while (off < frame.payload.len) {
+                            const wpos: i64 = @intCast(self.cp_offset + self.cp_bytes + off);
+                            const wrc = linux.pwrite(self.cp_fd, frame.payload[off..].ptr, frame.payload.len - off, wpos);
+                            const we = linux.errno(wrc);
+                            if (we == .INTR) continue;
+                            if (we != .SUCCESS or wrc == 0) return error.WriteFailed;
+                            off += wrc;
+                        }
+                        self.cp_bytes += frame.payload.len;
+                    } else {
+                        if (self.cp_bytes + frame.payload.len > MAX_CP_BYTES) return error.FileTooLarge;
+                        try compat.writeAllFd(self.cp_fd, frame.payload);
+                        self.cp_bytes += frame.payload.len;
+                    }
                 },
                 .eof => {
                     if (self.cp_dirfd < 0) return error.InvalidPath;
@@ -1925,6 +2159,19 @@ pub const ActiveShellStream = struct {
                     defer fsuid.leave();
                     const tmp_name = self.cp_tmp_name orelse return error.InvalidPath;
                     const base_name = self.cp_base_name orelse return error.InvalidPath;
+                    if (!self.cp_commit) {
+                        if (self.cp_fd >= 0) {
+                            compat.closeFd(self.cp_fd);
+                            self.cp_fd = -1;
+                        }
+                        self.cp_keep_tmp = true;
+                        const exit_b = [_]u8{0};
+                        sendStreamFrameNonblock(self.session, self.stream_id, .exit, &exit_b) catch {};
+                        self.session.transport.closeStream(self.stream_id) catch {};
+                        if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
+                        self.mode = .done;
+                        return;
+                    }
                     const live_dir = compat.fdPathAlloc(self.allocator, self.cp_dirfd) catch return error.AccessDenied;
                     defer self.allocator.free(live_dir);
                     const live_dest = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, live_dir, "/"), base_name });
@@ -2104,6 +2351,7 @@ pub const ActiveShellStream = struct {
         var buf: [16384]u8 = undefined;
         if (self.pty_session) |ps| {
             ps.pumpMaster();
+            self.maybeSendTtyState(ps.pty.master_fd, false);
             var rounds: usize = 0;
             while (rounds < 16 and self.sent_seq < ps.ring.head_seq) : (rounds += 1) {
                 const avail = self.session.streamWritableBytes(self.stream_id);
@@ -2141,6 +2389,7 @@ pub const ActiveShellStream = struct {
 
         var pty_eof = false;
         if (self.pty) |*p| {
+            self.maybeSendTtyState(p.master_fd, false);
             var rounds: usize = 0;
             while (rounds < 16) : (rounds += 1) {
                 const avail = self.session.streamWritableBytes(self.stream_id);
@@ -2214,8 +2463,33 @@ pub const ActiveShellStream = struct {
         while (rounds < 8) : (rounds += 1) {
             const avail = self.session.streamWritableBytes(self.stream_id);
             if (avail < 128) break;
-            const to_read = @min(buf.len, avail - 16);
-            const rc = linux.read(self.cp_fd, &buf, to_read);
+            var to_read = @min(buf.len, avail - 16);
+            if (self.cp_range_mode) {
+                if (self.cp_bytes >= self.cp_range_len) {
+                    compat.closeFd(self.cp_fd);
+                    self.cp_fd = -1;
+                    const sent_fin = blk: {
+                        self.session.writeStreamEofAndExitNonblock(
+                            self.stream_id,
+                            @backingInt(StreamMsgType.eof),
+                            @backingInt(StreamMsgType.exit),
+                            0,
+                        ) catch break :blk false;
+                        break :blk true;
+                    };
+                    if (sent_fin) {
+                        self.session.transport.closeStream(self.stream_id) catch {};
+                        if (self.session.on_cloak_flush) |cb| cb(self.session.cloak_ctx);
+                        self.mode = .done;
+                    }
+                    return;
+                }
+                to_read = @min(to_read, @as(usize, @intCast(self.cp_range_len - self.cp_bytes)));
+            }
+            const rc = if (self.cp_range_mode)
+                linux.pread(self.cp_fd, &buf, to_read, @intCast(self.cp_offset + self.cp_bytes))
+            else
+                linux.read(self.cp_fd, &buf, to_read);
             const e = linux.errno(rc);
             if (e == .INTR) continue;
             if (e != .SUCCESS) {
@@ -2999,6 +3273,8 @@ pub const PtyClientOptions = struct {
     grace_sec: u32 = 0,
     peer_label: []const u8 = "",
     peer_did: []const u8 = "",
+    predict_mode: predict.PredictMode = .adaptive,
+    raw_mode: bool = false,
     reconnect_ctx: ?*anyopaque = null,
     reconnect_fn: ?ReconnectStreamFn = null,
 };
@@ -3066,6 +3342,7 @@ pub fn clientPtyOverFdExt(
             .last_rx_seq = 0,
             .resumable = opts.resumable,
             .grace_sec = opts.grace_sec,
+            .raw_mode = opts.raw_mode,
         });
         defer allocator.free(req);
         try writeStreamFrameFd(cur_fd, .req_pty, req);
@@ -3078,7 +3355,19 @@ pub fn clientPtyOverFdExt(
     var emitted_knot_osc = false;
     var osc_filter = Osc44xxxFilter.forTrustedPeer();
     const stdout_tty = (posix.tcgetattr(posix.STDOUT_FILENO) catch null) != null;
-    const allow_knot_osc = stdout_tty and !noOsc44xxx() and termExtOscHas(compat.getenv("TERM_EXT_OSC") orelse "", "44401");
+    const ext_osc_env = compat.getenv("TERM_EXT_OSC") orelse "";
+    const allow_knot_osc = stdout_tty and !noOsc44xxx() and termExtOscHas(ext_osc_env, "44401");
+    const allow_hud_osc = stdout_tty and !noOsc44xxx() and termExtOscHas(ext_osc_env, "44503");
+    const allow_pred_overlay = stdout_tty and !noOsc44xxx() and termExtOscHas(ext_osc_env, "44200");
+    var pred_engine = predict.LocalEchoEngine.init(opts.predict_mode, allow_pred_overlay);
+    var pred_out: std.ArrayList(u8) = .empty;
+    defer pred_out.deinit(allocator);
+    defer {
+        pred_out.clearRetainingCapacity();
+        pred_engine.clearRendered(&pred_out, allocator);
+        if (pred_out.items.len > 0) compat.writeStdout(pred_out.items);
+        if (allow_hud_osc) compat.writeStdout("\x1b]44503;knot;clear\x1b\\");
+    }
     defer if (emitted_knot_osc) {
         if (formatKnotSessionOsc(allocator, false, "", "", "")) |seq| {
             defer allocator.free(seq);
@@ -3170,7 +3459,11 @@ pub fn clientPtyOverFdExt(
                                 writeStreamFrameFd(cur_fd, .data, unacked_in.items) catch {};
                                 unacked_in.clearRetainingCapacity();
                             }
-                            if (stderr_tty) compat.writeStderr("\r\x1b[2K");
+                            if (allow_hud_osc) {
+                                compat.writeStdout("\x1b]44503;knot;clear\x1b\\");
+                            } else if (stderr_tty) {
+                                compat.writeStderr("\r\x1b[2K");
+                            }
                             disconnected = false;
                             last_rx_ms = compat.monoMs();
                             last_ping_ms = last_rx_ms;
@@ -3239,6 +3532,11 @@ pub fn clientPtyOverFdExt(
                     writeStreamFrameFd(cur_fd, .eof, "") catch {};
                     break;
                 }
+                if (stdout_tty and pred_engine.isEnabled()) {
+                    pred_out.clearRetainingCapacity();
+                    pred_engine.onUserInput(in_tmp[0..rc], &pred_out, allocator);
+                    if (pred_out.items.len > 0) compat.writeStdout(pred_out.items);
+                }
                 writeStreamFrameFd(cur_fd, .data, in_tmp[0..rc]) catch {
                     if (has_session_id and opts.resumable and opts.reconnect_fn != null) {
                         const room = 16384 -| unacked_in.items.len;
@@ -3275,8 +3573,20 @@ pub fn clientPtyOverFdExt(
                     .data => {
                         reconnect_backoff_ms = 250;
                         disconnected_since_ms = 0;
+                        if (pred_engine.len > 0 or pred_engine.overlay_dirty) {
+                            pred_out.clearRetainingCapacity();
+                            pred_engine.onServerOutput(&pred_out, allocator);
+                            if (pred_out.items.len > 0) compat.writeStdout(pred_out.items);
+                        }
                         osc_filter.writeFiltered(allocator, frame.payload);
                         rx_seq += frame.payload.len;
+                    },
+                    .tty_state => {
+                        if (frame.payload.len >= 1) {
+                            pred_out.clearRetainingCapacity();
+                            pred_engine.updateTtyFlags(frame.payload[0], &pred_out, allocator);
+                            if (pred_out.items.len > 0) compat.writeStdout(pred_out.items);
+                        }
                     },
                     .session_info => {
                         reconnect_backoff_ms = 250;
@@ -3306,6 +3616,11 @@ pub fn clientPtyOverFdExt(
                         } else |_| {}
                     },
                     .keepalive => {
+                        if (frame.payload.len >= 9 and frame.payload[0] == 1) {
+                            const sent_ts = std.mem.readInt(i64, frame.payload[1..9], .big);
+                            const rtt = compat.monoMs() - sent_ts;
+                            if (rtt >= 0 and rtt < 60_000) pred_engine.rtt_ms = @intCast(rtt);
+                        }
                         awaiting_pong_since = 0;
                     },
                     .err => {
@@ -3348,7 +3663,14 @@ fn enterReconnectState(
         owns_cur_fd.* = false;
     }
     next_reconnect_ms.* = now + backoff_ms;
-    if (stderr_tty) {
+    const ext_osc = compat.getenv("TERM_EXT_OSC") orelse "";
+    const use_hud = !noOsc44xxx() and termExtOscHas(ext_osc, "44503");
+    if (use_hud) {
+        const raw_lbl = if (peer_label.len > 0) peer_label else "peer";
+        const safe_lbl = compat.sanitizeTerminalSlice(allocator, raw_lbl, 64) catch "peer";
+        defer if (safe_lbl.ptr != raw_lbl.ptr and !std.mem.eql(u8, safe_lbl, "peer")) allocator.free(safe_lbl);
+        compat.printStdout(allocator, "\x1b]44503;knot;reconnecting;{s}\x1b\\", .{safe_lbl});
+    } else if (stderr_tty) {
         const raw_lbl = if (peer_label.len > 0) peer_label else "peer";
         const safe_lbl = compat.sanitizeTerminalSlice(allocator, raw_lbl, 64) catch "peer";
         defer if (safe_lbl.ptr != raw_lbl.ptr and !std.mem.eql(u8, safe_lbl, "peer")) allocator.free(safe_lbl);
@@ -4335,6 +4657,134 @@ pub fn clientCpRelayOverFd(
     }
 }
 
+pub fn emitAggregateJsonProgress(
+    allocator: std.mem.Allocator,
+    done: u64,
+    total: u64,
+    files_done: usize,
+    files_total: usize,
+    file_label: []const u8,
+) void {
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(allocator);
+    var nbuf: [160]u8 = undefined;
+    const head = std.fmt.bufPrint(&nbuf, "{{\"done\":{d},\"total\":{d},\"files_done\":{d},\"files_total\":{d},\"file\":", .{
+        done, total, files_done, files_total,
+    }) catch return;
+    line.appendSlice(allocator, head) catch return;
+    wire.jsonEscapeAppend(allocator, &line, file_label) catch return;
+    line.appendSlice(allocator, "}\n") catch return;
+    compat.writeStderr(line.items);
+}
+
+pub fn clientCpPushRangeOverFd(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    local_fd: posix.fd_t,
+    remote_path: []const u8,
+    transfer_id: []const u8,
+    offset: u64,
+    length: u64,
+    mode: u32,
+    commit: bool,
+    timeout_ms: u32,
+    progress_counter: ?*std.atomic.Value(u64),
+) !u64 {
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    var nbuf: [128]u8 = undefined;
+    try req.appendSlice(allocator, "{\"path\":");
+    try wire.jsonEscapeAppend(allocator, &req, remote_path);
+    try req.appendSlice(allocator, ",\"transfer_id\":");
+    try wire.jsonEscapeAppend(allocator, &req, transfer_id);
+    const tail = try std.fmt.bufPrint(&nbuf, ",\"offset\":{d},\"length\":{d},\"mode\":{d},\"commit\":{s}}}", .{
+        offset, length, mode & 0o777, if (commit) "true" else "false",
+    });
+    try req.appendSlice(allocator, tail);
+    try writeStreamFrameFd(stream_fd, .req_cp_put_range, req.items);
+
+    var buf: [65536]u8 = undefined;
+    var sent: u64 = 0;
+    while (sent < length) {
+        const want: usize = @min(buf.len, @as(usize, @intCast(length - sent)));
+        const rc = linux.pread(local_fd, &buf, want, @intCast(offset + sent));
+        const e = linux.errno(rc);
+        if (e == .INTR) continue;
+        if (e != .SUCCESS or rc == 0) return error.ReadFailed;
+        try writeStreamFrameFd(stream_fd, .data, buf[0..rc]);
+        sent += rc;
+        if (progress_counter) |pc| _ = pc.fetchAdd(rc, .monotonic);
+    }
+    try writeStreamFrameFd(stream_fd, .eof, "");
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var tmp: [4096]u8 = undefined;
+    while (true) {
+        const rc = try readCpChunkWithTimeout(stream_fd, &tmp, timeout_ms);
+        if (rx_buf.items.len + rc > MAX_CLIENT_RX_BUF) return error.FrameTooLarge;
+        try rx_buf.appendSlice(allocator, tmp[0..rc]);
+        while (try tryPopStreamFrame(allocator, &rx_buf)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            if (frame.msg_type == .err) return error.RemoteCpFailed;
+            if (frame.msg_type == .exit) return sent;
+        }
+    }
+}
+
+pub fn clientCpPullRangeOverFd(
+    allocator: std.mem.Allocator,
+    stream_fd: posix.socket_t,
+    remote_path: []const u8,
+    dst_fd: posix.fd_t,
+    offset: u64,
+    length: u64,
+    timeout_ms: u32,
+    progress_counter: ?*std.atomic.Value(u64),
+) !u64 {
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(allocator);
+    var nbuf: [96]u8 = undefined;
+    try req.appendSlice(allocator, "{\"path\":");
+    try wire.jsonEscapeAppend(allocator, &req, remote_path);
+    const tail = try std.fmt.bufPrint(&nbuf, ",\"offset\":{d},\"length\":{d}}}", .{ offset, length });
+    try req.appendSlice(allocator, tail);
+    try writeStreamFrameFd(stream_fd, .req_cp_get_range, req.items);
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(allocator);
+    var tmp: [65536]u8 = undefined;
+    var received: u64 = 0;
+    while (true) {
+        const rc = try readCpChunkWithTimeout(stream_fd, &tmp, timeout_ms);
+        if (rx_buf.items.len + rc > MAX_CLIENT_RX_BUF) return error.FrameTooLarge;
+        try rx_buf.appendSlice(allocator, tmp[0..rc]);
+        while (try tryPopStreamFrame(allocator, &rx_buf)) |fv| {
+            var frame = fv;
+            defer frame.deinit(allocator);
+            switch (frame.msg_type) {
+                .data => {
+                    if (received + frame.payload.len > length) return error.FileTooLarge;
+                    var woff: usize = 0;
+                    while (woff < frame.payload.len) {
+                        const wrc = linux.pwrite(dst_fd, frame.payload[woff..].ptr, frame.payload.len - woff, @intCast(offset + received + woff));
+                        const we = linux.errno(wrc);
+                        if (we == .INTR) continue;
+                        if (we != .SUCCESS or wrc == 0) return error.WriteFailed;
+                        woff += wrc;
+                    }
+                    received += frame.payload.len;
+                    if (progress_counter) |pc| _ = pc.fetchAdd(frame.payload.len, .monotonic);
+                },
+                .err => return error.RemoteCpFailed,
+                .exit => return received,
+                else => {},
+            }
+        }
+    }
+}
+
 test "isForbiddenCpPath blocks knot state/config secrets, procfs, and symlinks" {
     const allocator = std.testing.allocator;
     try std.testing.expect(isForbiddenCpPath(allocator, "/var/lib/knot/node.key"));
@@ -4452,13 +4902,14 @@ test "PtyRingBuffer byte-exact replay across wraparound and truncation" {
     const r2 = ring.copyRange(6, &out);
     try std.testing.expectEqualStrings("world!", out[0..r2.copied]);
 
-    // Overflow past 256 KiB and verify exact tail preservation.
-    const big = try allocator.alloc(u8, 300 * 1024);
+    // Overflow past 1 MiB and verify exact tail preservation.
+    const big_len: usize = PtyRingBuffer.CAPACITY + 44 * 1024;
+    const big = try allocator.alloc(u8, big_len);
     defer allocator.free(big);
     for (big, 0..) |*b, idx| b.* = @intCast(idx & 0xff);
     ring.push(big);
-    try std.testing.expectEqual(@as(u64, 12 + 300 * 1024), ring.head_seq);
-    try std.testing.expectEqual(@as(u64, 12 + 300 * 1024 - PtyRingBuffer.CAPACITY), ring.baseSeq());
+    try std.testing.expectEqual(@as(u64, 12 + big_len), ring.head_seq);
+    try std.testing.expectEqual(@as(u64, 12 + big_len - PtyRingBuffer.CAPACITY), ring.baseSeq());
 
     var tail_check: [64]u8 = undefined;
     const r3 = ring.copyRange(ring.head_seq - 64, &tail_check);

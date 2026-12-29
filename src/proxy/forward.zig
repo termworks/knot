@@ -515,6 +515,8 @@ pub const ActiveProxyStream = struct {
     }
 
     fn failAndClose(self: *ActiveProxyStream) bool {
+        self.session.stopSending(self.stream_id, 0x01);
+        self.session.resetStream(self.stream_id, 0x01);
         self.session.transport.closeStream(self.stream_id) catch {};
         self.state = .done;
         return false;
@@ -2033,6 +2035,138 @@ test "Unix domain socket proxy stream forwards bytes and half-closes cleanly ove
     }
     try std.testing.expectEqualStrings("echo:hello-unix", out.items);
 }
+
+/// Per-flow L4 UDP proxy NAT table backed by RFC 9221 QUIC DATAGRAM 0x02.
+/// Wire payload: [2B flow_id BE][1B addr_type=4][4B ipv4][2B port BE][udp_payload...]
+pub const UdpProxyNat = struct {
+    pub const MAX_FLOWS: usize = 64;
+    pub const FLOW_IDLE_MS: i64 = 60_000;
+    pub const HDR_LEN: usize = 9;
+
+    pub const Flow = struct {
+        flow_id: u16,
+        session: *qs.PeerSession,
+        peer_did: []u8,
+        sock_fd: posix.socket_t,
+        target_ip: [4]u8,
+        target_port: u16,
+        last_active_ms: i64,
+    };
+
+    allocator: std.mem.Allocator,
+    flows: std.ArrayList(Flow) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) UdpProxyNat {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *UdpProxyNat) void {
+        for (self.flows.items) |f| {
+            compat.closeFd(f.sock_fd);
+            self.allocator.free(f.peer_did);
+        }
+        self.flows.deinit(self.allocator);
+    }
+
+    pub fn dropSession(self: *UdpProxyNat, dead: *qs.PeerSession) void {
+        var i: usize = 0;
+        while (i < self.flows.items.len) {
+            if (self.flows.items[i].session == dead) {
+                compat.closeFd(self.flows.items[i].sock_fd);
+                self.allocator.free(self.flows.items[i].peer_did);
+                _ = self.flows.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn handleInboundDatagram(self: *UdpProxyNat, mgr: *const peer_mgr.PeerManager, session: *qs.PeerSession, payload: []const u8) void {
+        if (payload.len <= HDR_LEN) return;
+        if (mgr.config.node_role == .relay) return;
+        if (!mgr.evaluateInboundWithContextForSession(session, "proxy").decision.allowed) return;
+        if (payload[2] != 4) return;
+        const flow_id = std.mem.readInt(u16, payload[0..2], .big);
+        const dst_ip: [4]u8 = payload[3..7].*;
+        const dst_port = std.mem.readInt(u16, payload[7..9], .big);
+        if (dst_port == 0) return;
+        const ip_be: u32 = @bitCast(dst_ip);
+        if (isBlockedProxyIpv4(ip_be)) return;
+
+        const now = compat.monoMs();
+        var flow_ptr: ?*Flow = null;
+        for (self.flows.items) |*f| {
+            if (f.session == session and f.flow_id == flow_id) {
+                flow_ptr = f;
+                break;
+            }
+        }
+        if (flow_ptr == null) {
+            if (self.flows.items.len >= MAX_FLOWS) return;
+            const fd = wire.createUdpSocket() catch return;
+            setNonBlock(fd);
+            const did_dup = self.allocator.dupe(u8, session.peer_did) catch {
+                compat.closeFd(fd);
+                return;
+            };
+            self.flows.append(self.allocator, .{
+                .flow_id = flow_id,
+                .session = session,
+                .peer_did = did_dup,
+                .sock_fd = fd,
+                .target_ip = dst_ip,
+                .target_port = dst_port,
+                .last_active_ms = now,
+            }) catch {
+                compat.closeFd(fd);
+                self.allocator.free(did_dup);
+                return;
+            };
+            flow_ptr = &self.flows.items[self.flows.items.len - 1];
+        }
+        const f = flow_ptr.?;
+        f.last_active_ms = now;
+        const dest_sin = posix.sockaddr.in{
+            .family = posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, dst_port),
+            .addr = ip_be,
+        };
+        _ = wire.sendtoStorage(f.sock_fd, payload[HDR_LEN..], wire.sockaddrToStorage(dest_sin)) catch {};
+    }
+
+    pub fn tick(self: *UdpProxyNat, mgr: *const peer_mgr.PeerManager) void {
+        const now = compat.monoMs();
+        var rx_buf: [1400]u8 = undefined;
+        var out_buf: [1 + HDR_LEN + 1400]u8 = undefined;
+        var i: usize = 0;
+        while (i < self.flows.items.len) {
+            var f = &self.flows.items[i];
+            if ((now - f.last_active_ms) > FLOW_IDLE_MS or !mgr.evaluateInboundWithContextForSession(f.session, "proxy").decision.allowed) {
+                compat.closeFd(f.sock_fd);
+                self.allocator.free(f.peer_did);
+                _ = self.flows.orderedRemove(i);
+                continue;
+            }
+            var rounds: usize = 0;
+            while (rounds < 16) : (rounds += 1) {
+                const pkt = wire.recvfromStorage(f.sock_fd, &rx_buf, true) catch break;
+                if (pkt.len == 0 or pkt.src.family != posix.AF.INET) continue;
+                const sin: *const posix.sockaddr.in = @ptrCast(@alignCast(&pkt.src));
+                const src_ip: [4]u8 = @bitCast(sin.addr);
+                const src_port = std.mem.bigToNative(u16, sin.port);
+                f.last_active_ms = now;
+                out_buf[0] = @backingInt(wire.DatagramKind.udp_proxy);
+                std.mem.writeInt(u16, out_buf[1..3], f.flow_id, .big);
+                out_buf[3] = 4;
+                @memcpy(out_buf[4..8], &src_ip);
+                std.mem.writeInt(u16, out_buf[8..10], src_port, .big);
+                @memcpy(out_buf[10 .. 10 + pkt.len], rx_buf[0..pkt.len]);
+                f.session.sendDatagram(out_buf[0 .. 10 + pkt.len]) catch {};
+            }
+            i += 1;
+        }
+    }
+};
 
 test "isForbiddenUnixTarget blocks symlinks, knot.sock, docker.sock, and dbus" {
     const allocator = std.testing.allocator;

@@ -830,7 +830,7 @@ const ShareShellStream = struct {
         const need = 5 + payload.len;
         if (self.session.transport.unacked_frames.items.len >= qs.PeerSession.MAX_UNACKED_FRAMES) return error.WouldBlock;
         const stream = self.session.transport.connection.getStream(self.stream_id) orelse return error.StreamNotFound;
-        const total_produced = stream.send_offset + stream.send_buffer.items.len;
+        const total_produced = stream.send_offset + stream.sendPendingLen();
         const available: usize = if (stream.send_max > total_produced)
             @intCast(stream.send_max - total_produced)
         else
@@ -839,7 +839,7 @@ const ShareShellStream = struct {
         var hdr: [5]u8 = undefined;
         hdr[0] = @backingInt(msg_type);
         std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .big);
-        try stream.send_buffer.ensureUnusedCapacity(stream.allocator, need);
+        try stream.ensureSendUnusedCapacity(need);
         try stream.write(&hdr);
         if (payload.len > 0) try stream.write(payload);
         try self.session.transport.flush();
