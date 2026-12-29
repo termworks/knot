@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.11] - 2026-12-29
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Update knot-dependencies hash
+
+## [0.7.10] - 2026-12-28
+
 ## [0.7.10] - 2026-12-28
 
 ### <!-- 1 -->🐛 Bug Fixes
