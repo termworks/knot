@@ -39,7 +39,7 @@
           nativeBuildInputs = [ zig pkgs.gitMinimal pkgs.cacert ];
           outputHashMode = "recursive";
           outputHashAlgo = "sha256";
-          outputHash = "sha256-LEJn359zrmrNNyrDc3C3isHQIpIxDhOxU3cJo0PubfA=";
+          outputHash = "sha256-FQKT7cq6haHXcJVwuY3FQ4yXcAHU/8jC5Tu+laBOqZM=";
         } ''
           export HOME="$TMPDIR/home"
           export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
