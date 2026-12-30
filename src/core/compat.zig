@@ -715,6 +715,13 @@ pub fn writeAllFd(fd: posix.fd_t, data: []const u8) !void {
         const rc = linux.write(fd, data[off..].ptr, data.len - off);
         const err = linux.errno(rc);
         if (err == .INTR) continue;
+        if (err == .AGAIN) {
+            var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+            const prc = linux.poll(&pfd, 1, 50);
+            if (linux.errno(prc) == .INTR) continue;
+            if ((pfd[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) return error.WriteFailed;
+            continue;
+        }
         if (err != .SUCCESS) return error.WriteFailed;
         if (rc == 0) return error.WriteFailed;
         off += rc;
