@@ -552,3 +552,76 @@ test "QUIC v2 gate: out-of-order range-striped cp_put_range / cp_get_range + ato
     try std.testing.expect(done);
     try std.testing.expectEqualSlices(u8, blob[half..], pulled.items);
 }
+
+test "QUIC v2 gate: alternate CID rotation routes packets and preserves session" {
+    const allocator = std.testing.allocator;
+    var id_srv: identity_mod.NodeIdentity = undefined;
+    var id_cli: identity_mod.NodeIdentity = undefined;
+    var roster_srv: roster_mod.Roster = undefined;
+    var roster_cli: roster_mod.Roster = undefined;
+    try setupTrustedPair(allocator, 0xE1, 0xE2, &id_srv, &id_cli, &roster_srv, &roster_cli);
+    defer id_srv.deinit();
+    defer id_cli.deinit();
+    defer roster_srv.deinit();
+    defer roster_cli.deinit();
+
+    var cfg_srv = try makeCfg(allocator, "srv");
+    defer cfg_srv.deinit();
+    var cfg_cli = try makeCfg(allocator, "cli");
+    defer cfg_cli.deinit();
+    var inv_srv = invite_mod.InviteStore.init(allocator);
+    defer inv_srv.deinit();
+    var inv_cli = invite_mod.InviteStore.init(allocator);
+    defer inv_cli.deinit();
+
+    var mgr_srv = try peer_mgr.PeerManager.init(allocator, &id_srv, &cfg_srv, &roster_srv, &inv_srv, "127.0.0.1:0");
+    defer mgr_srv.deinit();
+    var disp_srv = dispatcher.StreamDispatcher.init(allocator);
+    defer disp_srv.deinit();
+    disp_srv.attach(&mgr_srv);
+
+    var mgr_cli = try peer_mgr.PeerManager.init(allocator, &id_cli, &cfg_cli, &roster_cli, &inv_cli, "127.0.0.1:0");
+    defer mgr_cli.deinit();
+
+    var stop = std.atomic.Value(bool).init(false);
+    const Loop = struct {
+        mgr: *peer_mgr.PeerManager,
+        disp: *dispatcher.StreamDispatcher,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                ctx.mgr.tick(5) catch {};
+                ctx.disp.tick(ctx.mgr);
+            }
+        }
+    };
+    var loop = Loop{ .mgr = &mgr_srv, .disp = &disp_srv, .stop = &stop };
+    const th = try std.Thread.spawn(.{}, Loop.run, .{&loop});
+    defer {
+        stop.store(true, .release);
+        th.join();
+    }
+
+    const addr_srv = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{mgr_srv.bound_port});
+    defer allocator.free(addr_srv);
+    const sess = try mgr_cli.dialExpected(addr_srv, id_srv.did, null, 2000);
+
+    // Wait for v2 caps negotiation and NEW_CONNECTION_ID provisioning.
+    for (0..60) |_| {
+        try mgr_cli.tick(10);
+        if (sess.quic_v2_active and sess.extra_local_cids_len > 0) break;
+    }
+    try std.testing.expect(sess.quic_v2_active);
+    try std.testing.expect(sess.extra_local_cids_len > 0);
+    try std.testing.expect(mgr_cli.cid_to_session.count() >= sess.extra_local_cids_len);
+
+    // Rotate client remote CID and trigger active interface-change re-probe.
+    mgr_cli.onNetworkInterfaceChange();
+    for (0..30) |_| try mgr_cli.tick(10);
+
+    // Verify stream exec still works end-to-end after CID rotation.
+    var out = try link.clientExec(allocator, &mgr_cli, sess, "", "echo cid-rotated-ok", 3000);
+    defer out.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 0), out.exit_code);
+    try std.testing.expectEqualStrings("cid-rotated-ok\n", out.stdout);
+}

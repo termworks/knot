@@ -110,6 +110,7 @@ pub const PeerManager = struct {
     rendezvous_proxy_port: u16 = 0,
 
     sessions: std.AutoHashMap(u64, *qs.PeerSession),
+    cid_to_session: std.AutoHashMap(u64, u64),
     pending_dials: std.AutoHashMap(u64, *PendingDial),
     configured_relay_keys: std.ArrayList(wire.SrcKey) = .empty,
     reassembler: wire.HandshakeReassembler,
@@ -197,6 +198,7 @@ pub const PeerManager = struct {
             .cloak_tx_fd = cloak_tx_fd,
             .cloak_tx_port = cloak_tx_port,
             .sessions = std.AutoHashMap(u64, *qs.PeerSession).init(allocator),
+            .cid_to_session = std.AutoHashMap(u64, u64).init(allocator),
             .pending_dials = std.AutoHashMap(u64, *PendingDial).init(allocator),
             .configured_relay_keys = relay_keys,
             .reassembler = wire.HandshakeReassembler.init(allocator),
@@ -222,6 +224,7 @@ pub const PeerManager = struct {
         }
         for (cloaked_keys.items) |k| {
             if (self.sessions.fetchRemove(k)) |kv| {
+                self.unregisterSessionCids(kv.value);
                 if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
                 kv.value.deinit();
             }
@@ -275,6 +278,22 @@ pub const PeerManager = struct {
         sess.migrated_addr_dirty = true;
     }
 
+    fn issueSessionAlternateCids(self: *PeerManager, sess: *qs.PeerSession) void {
+        const primary_key = qs.cidToU64(sess.local_cid);
+        for (0..4) |_| {
+            const alt_cid = qs.randomCid();
+            sess.transport.issueNewConnectionId(alt_cid, 0) catch break;
+            sess.addExtraLocalCid(alt_cid);
+            self.cid_to_session.put(qs.cidToU64(alt_cid), primary_key) catch {};
+        }
+    }
+
+    fn unregisterSessionCids(self: *PeerManager, sess: *const qs.PeerSession) void {
+        for (sess.extra_local_cids[0..sess.extra_local_cids_len]) |c| {
+            _ = self.cid_to_session.remove(qs.cidToU64(c));
+        }
+    }
+
     pub fn nextTimeoutMs(self: *PeerManager) u32 {
         if (self.sessions.count() == 0 and self.pending_dials.count() == 0) return 200;
         var min_ms: u32 = if (self.pending_dials.count() > 0) 10 else 25;
@@ -283,7 +302,7 @@ pub const PeerManager = struct {
             const t = sp.*.transport.nextTimeoutMs();
             if (t < min_ms) min_ms = t;
         }
-        return @max(@as(u32, 1), min_ms);
+        return min_ms;
     }
 
     /// Trigger active CID rotation and path re-probing across live direct v2 sessions on interface/route change.
@@ -317,6 +336,7 @@ pub const PeerManager = struct {
             s.*.deinit();
         }
         self.sessions.deinit();
+        self.cid_to_session.deinit();
 
         var pit = self.pending_dials.valueIterator();
         while (pit.next()) |pd| {
@@ -668,6 +688,7 @@ pub const PeerManager = struct {
         self.pumpCloakTx();
         for (to_remove.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
+                self.unregisterSessionCids(kv.value);
                 if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
                 kv.value.deinit();
             }
@@ -702,6 +723,7 @@ pub const PeerManager = struct {
         var removed_any = false;
         for (to_remove.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
+                self.unregisterSessionCids(kv.value);
                 removed_any = true;
                 if (self.on_session_closed) |cb| cb(self.hook_ctx, kv.value);
                 kv.value.deinit();
@@ -1661,6 +1683,7 @@ pub const PeerManager = struct {
         var closed_any = false;
         for (closed_keys.items) |key| {
             if (self.sessions.fetchRemove(key)) |kv| {
+                self.unregisterSessionCids(kv.value);
                 const was_confirmed = kv.value.confirmed;
                 if (was_confirmed) {
                     const still_has_live = self.findSessionByDid(kv.value.peer_did) != null;
@@ -2019,7 +2042,8 @@ pub const PeerManager = struct {
         if ((b0 & 0xC0) == 0x40 and data.len >= 1 + wire.CONN_ID_LEN + 1 + 16) {
             const dcid: [wire.CONN_ID_LEN]u8 = data[1..][0..wire.CONN_ID_LEN].*;
             const key = qs.cidToU64(dcid);
-            if (self.sessions.get(key)) |sess| {
+            const maybe_sess = self.sessions.get(key) orelse if (self.cid_to_session.get(key)) |pk| self.sessions.get(pk) else null;
+            if (maybe_sess) |sess| {
                 sess.feedPacketSafe(data, src) catch return;
                 sess.last_rx_ms = compat.monoMs();
                 sess.clearCachedServerHello();
@@ -2595,6 +2619,21 @@ pub const PeerManager = struct {
         mac.final(&mac_exp);
         if (!std.crypto.timing_safe.eql([32]u8, mac_got, mac_exp)) return;
 
+        var req_hash: [32]u8 = undefined;
+        identity_mod.Sha3.hash(data, &req_hash, .{});
+        var sit_zr = self.sessions.valueIterator();
+        while (sit_zr.next()) |sp| {
+            const s = sp.*;
+            if (!s.rx_pn_init) {
+                if (s.cached_zero_rtt_req_hash) |ch| {
+                    if (std.crypto.timing_safe.eql([32]u8, ch, req_hash)) {
+                        _ = wire.sendtoStorageCloaked(self.udp_fd, &s.cached_zero_rtt_reply, src, self.cloakKeyForDest(src)) catch {};
+                        return;
+                    }
+                }
+            }
+        }
+
         // Enforce single-use replay protection BEFORE mutating any session state.
         if (!self.zero_rtt_mgr.consumeNonceOnce(opened.ticket_id, client_nonce)) return;
 
@@ -2642,12 +2681,15 @@ pub const PeerManager = struct {
         }
         sess.confirmed = true;
         sess.roster_synced = true;
+        sess.cached_zero_rtt_req_hash = req_hash;
+        sess.cached_zero_rtt_reply = reply_buf;
         if (is_relayed) sess.path = .relay;
         sess.enableV2WithConfig(self.config.quic, false);
         self.sessions.put(qs.cidToU64(srv_cid), sess) catch {
             sess.deinit();
             return;
         };
+        self.issueSessionAlternateCids(sess);
         if (self.on_session_opened) |cb| cb(self.hook_ctx, sess);
         self.issueZeroRttTicket(sess);
         self.sendRosterSync(sess) catch {};
@@ -2861,32 +2903,10 @@ pub const PeerManager = struct {
                         "{\"type\":\"caps_ok\",\"quic_v\":2}";
                     sess.sendCtrlJson(ack_msg) catch {};
                     sess.enableV2WithConfig(self.config.quic, use_hp);
-                    // Provision 4 alternate CIDs for unlinkable active migration & multipath.
-                    for (0..4) |_| {
-                        sess.transport.issueNewConnectionId(qs.randomCid(), 0) catch break;
-                    }
+                    self.issueSessionAlternateCids(sess);
                     self.issueZeroRttTicket(sess);
                 }
             }
-            return false;
-        }
-        if (std.mem.eql(u8, t_val.string, "ticket")) {
-            if (sess.isIntroSession()) return false;
-            const t_v = parsed.value.object.get("ticket") orelse return false;
-            const p_v = parsed.value.object.get("psk") orelse return false;
-            if (t_v != .string or p_v != .string) return false;
-            const ttl_sec: i64 = if (parsed.value.object.get("ttl")) |tv| (if (tv == .integer and tv.integer > 0) tv.integer else 86400) else 86400;
-            const t_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(t_v.string) catch return false;
-            if (t_len == 0 or t_len > 512) return false;
-            const p_len = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(p_v.string) catch return false;
-            if (p_len != 32) return false;
-            const t_bytes = self.allocator.alloc(u8, t_len) catch return false;
-            defer self.allocator.free(t_bytes);
-            std.base64.url_safe_no_pad.Decoder.decode(t_bytes, t_v.string) catch return false;
-            var psk: [32]u8 = undefined;
-            defer std.crypto.secureZero(u8, &psk);
-            std.base64.url_safe_no_pad.Decoder.decode(&psk, p_v.string) catch return false;
-            self.storeResumptionTicket(sess, t_bytes, psk, ttl_sec);
             return false;
         }
         if (std.mem.eql(u8, t_val.string, "caps_ok")) {
@@ -2895,9 +2915,7 @@ pub const PeerManager = struct {
                     const peer_hp = if (parsed.value.object.get("hp")) |hpv| (hpv == .bool and hpv.bool) else false;
                     const use_hp = peer_hp and self.config.quic.header_protection;
                     sess.enableV2WithConfig(self.config.quic, use_hp);
-                    for (0..4) |_| {
-                        sess.transport.issueNewConnectionId(qs.randomCid(), 0) catch break;
-                    }
+                    self.issueSessionAlternateCids(sess);
                     self.issueZeroRttTicket(sess);
                 }
             }

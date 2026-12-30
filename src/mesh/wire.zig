@@ -319,7 +319,7 @@ pub fn sendtoStorage(fd: posix.socket_t, data: []const u8, dest: posix.sockaddr.
         else => @sizeOf(posix.sockaddr.storage),
     };
     while (true) {
-        const rc = linux.sendto(fd, data.ptr, data.len, 0, @ptrCast(&dest), addr_len);
+        const rc = linux.sendto(fd, data.ptr, data.len, posix.MSG.DONTWAIT, @ptrCast(&dest), addr_len);
         switch (linux.errno(rc)) {
             .SUCCESS => return rc,
             .INTR => continue,
@@ -429,7 +429,7 @@ pub fn pollFdReadable(fd: posix.fd_t, timeout_ms: i32) bool {
         .revents = 0,
     }};
     const rc = linux.poll(&fds, 1, timeout_ms);
-    return linux.errno(rc) == .SUCCESS and rc > 0 and (fds[0].revents & posix.POLL.IN) != 0;
+    return linux.errno(rc) == .SUCCESS and rc > 0 and (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0;
 }
 
 pub fn pollTwoFdsReadable(fd_a: posix.fd_t, fd_b: posix.fd_t, timeout_ms: i32) struct { a: bool, b: bool } {
@@ -442,9 +442,10 @@ pub fn pollTwoFdsReadable(fd_a: posix.fd_t, fd_b: posix.fd_t, timeout_ms: i32) s
     };
     const rc = linux.poll(&fds, 2, timeout_ms);
     if (linux.errno(rc) != .SUCCESS or rc <= 0) return .{ .a = false, .b = false };
+    const ready_mask = posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL;
     return .{
-        .a = (fds[0].revents & posix.POLL.IN) != 0,
-        .b = (fds[1].revents & posix.POLL.IN) != 0,
+        .a = (fds[0].revents & ready_mask) != 0,
+        .b = (fds[1].revents & ready_mask) != 0,
     };
 }
 

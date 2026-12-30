@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.3] - 2026-12-30
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Harden pty, pipes, epoll, quic, and cp
+
+## [0.8.2] - 2026-12-30
+
 ## [0.8.2] - 2026-12-30
 
 ### <!-- 1 -->🐛 Bug Fixes

@@ -291,43 +291,98 @@ pub fn handleNc(allocator: std.mem.Allocator, args: []const []const u8) !void {
 }
 
 fn pumpStdioOverFd(stream_fd: posix.socket_t) !void {
+    const in_is_tty = (posix.tcgetattr(posix.STDIN_FILENO) catch null) != null;
     var local_eof = false;
+    var remote_eof = false;
+    var shutdown_sent = false;
     var tmp: [16384]u8 = undefined;
+    var pending_to_stream: [16384]u8 = undefined;
+    var pending_len: usize = 0;
 
     while (!g_share_stop.load(.acquire)) {
+        const stream_ev: i16 = (if (!remote_eof) @as(i16, posix.POLL.IN) else @as(i16, 0)) |
+            (if (pending_len > 0) @as(i16, posix.POLL.OUT) else @as(i16, 0));
+        const want_stdin = !local_eof and pending_len == 0;
         var fds: [2]posix.pollfd = undefined;
         var nfds: usize = 0;
-        fds[nfds] = .{ .fd = stream_fd, .events = posix.POLL.IN, .revents = 0 };
-        nfds += 1;
-        if (!local_eof) {
+        if (stream_ev != 0) {
+            fds[nfds] = .{ .fd = stream_fd, .events = stream_ev, .revents = 0 };
+            nfds += 1;
+        }
+        const stdin_idx = nfds;
+        if (want_stdin) {
             fds[nfds] = .{ .fd = posix.STDIN_FILENO, .events = posix.POLL.IN, .revents = 0 };
             nfds += 1;
         }
-        _ = linux.poll(&fds, nfds, 25);
+        if (nfds == 0) break;
+        const prc = linux.poll(&fds, nfds, 25);
+        if (linux.errno(prc) == .INTR) continue;
 
-        if (!local_eof) {
-            var rounds: usize = 0;
-            while (rounds < 16) : (rounds += 1) {
-                const rc = linux.read(posix.STDIN_FILENO, &tmp, tmp.len);
-                const e = linux.errno(rc);
-                if (e == .AGAIN or e == .INTR) break;
-                if (e != .SUCCESS or rc == 0) {
-                    local_eof = true;
-                    _ = linux.shutdown(stream_fd, posix.SHUT.WR);
-                    break;
+        if (pending_len > 0) {
+            const wrc = linux.write(stream_fd, &pending_to_stream, pending_len);
+            const we = linux.errno(wrc);
+            if (we == .SUCCESS and wrc > 0) {
+                const written: usize = @intCast(wrc);
+                if (written >= pending_len) {
+                    pending_len = 0;
+                } else {
+                    const rem = pending_len - written;
+                    std.mem.copyForwards(u8, pending_to_stream[0..rem], pending_to_stream[written..pending_len]);
+                    pending_len = rem;
                 }
-                forward.writeNonblockWithRetry(stream_fd, tmp[0..rc]) catch return;
+            } else if (we != .AGAIN and we != .INTR) {
+                pending_len = 0;
+                local_eof = true;
             }
         }
 
-        var rounds: usize = 0;
-        while (rounds < 16) : (rounds += 1) {
-            const rc = linux.read(stream_fd, &tmp, tmp.len);
-            const e = linux.errno(rc);
-            if (e == .AGAIN or e == .INTR) break;
-            if (e != .SUCCESS or rc == 0) return;
-            compat.writeAllFd(posix.STDOUT_FILENO, tmp[0..rc]) catch return;
+        if (stream_ev != 0 and !remote_eof and (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+            var rounds: usize = 0;
+            while (rounds < 16) : (rounds += 1) {
+                const rc = linux.read(stream_fd, &tmp, tmp.len);
+                const e = linux.errno(rc);
+                if (e == .AGAIN or e == .INTR) break;
+                if (e != .SUCCESS or rc == 0) {
+                    remote_eof = true;
+                    if (in_is_tty and !local_eof) local_eof = true;
+                    break;
+                }
+                compat.writeAllFd(posix.STDOUT_FILENO, tmp[0..rc]) catch return;
+            }
         }
+
+        if (want_stdin and (fds[stdin_idx].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+            const rc = linux.read(posix.STDIN_FILENO, &pending_to_stream, pending_to_stream.len);
+            const e = linux.errno(rc);
+            if (e != .AGAIN and e != .INTR) {
+                if (e != .SUCCESS or rc == 0) {
+                    local_eof = true;
+                } else {
+                    pending_len = rc;
+                    const wrc = linux.write(stream_fd, &pending_to_stream, pending_len);
+                    const we = linux.errno(wrc);
+                    if (we == .SUCCESS and wrc > 0) {
+                        const written: usize = @intCast(wrc);
+                        if (written >= pending_len) {
+                            pending_len = 0;
+                        } else {
+                            const rem = pending_len - written;
+                            std.mem.copyForwards(u8, pending_to_stream[0..rem], pending_to_stream[written..pending_len]);
+                            pending_len = rem;
+                        }
+                    } else if (we != .AGAIN and we != .INTR) {
+                        pending_len = 0;
+                        local_eof = true;
+                    }
+                }
+            }
+        }
+
+        if (local_eof and pending_len == 0 and !shutdown_sent) {
+            shutdown_sent = true;
+            _ = linux.shutdown(stream_fd, posix.SHUT.WR);
+        }
+        if (remote_eof and (local_eof or in_is_tty) and pending_len == 0) return;
     }
 }
 

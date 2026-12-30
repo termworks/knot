@@ -1423,6 +1423,25 @@ pub fn openProxyStream(
     return error.ProxyRejected;
 }
 
+fn flushInlineBuf(fd: posix.fd_t, buf: []u8, len: *usize) bool {
+    var rounds: usize = 0;
+    while (len.* > 0 and rounds < 8) : (rounds += 1) {
+        const rc = linux.write(fd, buf.ptr, len.*);
+        const e = linux.errno(rc);
+        if (e == .AGAIN or e == .INTR) return true;
+        if (e != .SUCCESS or rc == 0) return false;
+        const written: usize = @intCast(rc);
+        if (written >= len.*) {
+            len.* = 0;
+            break;
+        }
+        const rem = len.* - written;
+        std.mem.copyForwards(u8, buf[0..rem], buf[written..len.*]);
+        len.* = rem;
+    }
+    return true;
+}
+
 pub const QuicBridge = struct {
     const HALF_CLOSE_TIMEOUT_MS: i64 = 10_000;
     const IDLE_TIMEOUT_MS: i64 = 300_000;
@@ -1431,18 +1450,30 @@ pub const QuicBridge = struct {
     sid: u64,
     local_eof: bool = false,
     quic_eof: bool = false,
+    local_shutdown_sent: bool = false,
     half_closed_ms: i64 = 0,
     last_active_ms: i64 = 0,
+    pending_to_local: [16384]u8 = undefined,
+    pending_to_local_len: usize = 0,
 
     pub fn pumpOnce(self: *QuicBridge, sess: *qs.PeerSession) bool {
         const now = compat.monoMs();
         if (self.last_active_ms == 0) self.last_active_ms = now;
-        if ((self.half_closed_ms > 0 and (now - self.half_closed_ms) > HALF_CLOSE_TIMEOUT_MS) or
+        if ((self.half_closed_ms > 0 and (now - self.last_active_ms) > HALF_CLOSE_TIMEOUT_MS) or
             (now - self.last_active_ms) > IDLE_TIMEOUT_MS)
         {
             sess.transport.closeStream(self.sid) catch {};
             return false;
         }
+        if (self.pending_to_local_len > 0) {
+            const before = self.pending_to_local_len;
+            if (!flushInlineBuf(self.local_fd, &self.pending_to_local, &self.pending_to_local_len)) {
+                sess.transport.closeStream(self.sid) catch {};
+                return false;
+            }
+            if (self.pending_to_local_len < before) self.last_active_ms = now;
+        }
+
         var tmp: [16384]u8 = undefined;
         if (!self.local_eof) {
             var rounds: usize = 0;
@@ -1466,26 +1497,30 @@ pub const QuicBridge = struct {
                 };
             }
         }
-        if (!self.quic_eof) {
+        if (!self.quic_eof and self.pending_to_local_len == 0) {
             var rounds: usize = 0;
-            while (rounds < 16) : (rounds += 1) {
-                const n = sess.transport.receiveFromStream(self.sid, &tmp) catch |err| {
+            while (rounds < 16 and self.pending_to_local_len == 0) : (rounds += 1) {
+                const n = sess.transport.receiveFromStream(self.sid, &self.pending_to_local) catch |err| {
                     if (err == error.StreamClosed or err == error.StreamNotFound) {
                         self.quic_eof = true;
                         if (self.half_closed_ms == 0) self.half_closed_ms = now;
-                        _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
                     }
                     break;
                 };
                 if (n == 0) break;
                 self.last_active_ms = now;
-                writeNonblockWithRetry(self.local_fd, tmp[0..n]) catch {
+                self.pending_to_local_len = n;
+                if (!flushInlineBuf(self.local_fd, &self.pending_to_local, &self.pending_to_local_len)) {
                     sess.transport.closeStream(self.sid) catch {};
                     return false;
-                };
+                }
             }
         }
-        return !(self.local_eof and self.quic_eof);
+        if (self.quic_eof and self.pending_to_local_len == 0 and !self.local_shutdown_sent) {
+            _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
+            self.local_shutdown_sent = true;
+        }
+        return !(self.local_eof and self.quic_eof and self.pending_to_local_len == 0);
     }
 };
 
@@ -1494,38 +1529,57 @@ pub const FdBridge = struct {
     stream_fd: posix.socket_t,
     local_eof: bool = false,
     stream_eof: bool = false,
+    local_shutdown_sent: bool = false,
+    stream_shutdown_sent: bool = false,
+    pending_to_stream: [16384]u8 = undefined,
+    pending_to_stream_len: usize = 0,
+    pending_to_local: [16384]u8 = undefined,
+    pending_to_local_len: usize = 0,
 
     pub fn pumpOnce(self: *FdBridge) bool {
-        var tmp: [16384]u8 = undefined;
-        if (!self.local_eof) {
+        if (self.pending_to_stream_len > 0) {
+            if (!flushInlineBuf(self.stream_fd, &self.pending_to_stream, &self.pending_to_stream_len)) return false;
+        }
+        if (self.pending_to_local_len > 0) {
+            if (!flushInlineBuf(self.local_fd, &self.pending_to_local, &self.pending_to_local_len)) return false;
+        }
+        if (!self.local_eof and self.pending_to_stream_len == 0) {
             var rounds: usize = 0;
-            while (rounds < 16) : (rounds += 1) {
-                const rc = linux.read(self.local_fd, &tmp, tmp.len);
+            while (rounds < 16 and self.pending_to_stream_len == 0) : (rounds += 1) {
+                const rc = linux.read(self.local_fd, &self.pending_to_stream, self.pending_to_stream.len);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
                     self.local_eof = true;
-                    _ = linux.shutdown(self.stream_fd, posix.SHUT.WR);
                     break;
                 }
-                writeNonblockWithRetry(self.stream_fd, tmp[0..rc]) catch return false;
+                self.pending_to_stream_len = rc;
+                if (!flushInlineBuf(self.stream_fd, &self.pending_to_stream, &self.pending_to_stream_len)) return false;
             }
         }
-        if (!self.stream_eof) {
+        if (self.local_eof and self.pending_to_stream_len == 0 and !self.stream_shutdown_sent) {
+            _ = linux.shutdown(self.stream_fd, posix.SHUT.WR);
+            self.stream_shutdown_sent = true;
+        }
+        if (!self.stream_eof and self.pending_to_local_len == 0) {
             var rounds: usize = 0;
-            while (rounds < 16) : (rounds += 1) {
-                const rc = linux.read(self.stream_fd, &tmp, tmp.len);
+            while (rounds < 16 and self.pending_to_local_len == 0) : (rounds += 1) {
+                const rc = linux.read(self.stream_fd, &self.pending_to_local, self.pending_to_local.len);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
                     self.stream_eof = true;
-                    _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
                     break;
                 }
-                writeNonblockWithRetry(self.local_fd, tmp[0..rc]) catch return false;
+                self.pending_to_local_len = rc;
+                if (!flushInlineBuf(self.local_fd, &self.pending_to_local, &self.pending_to_local_len)) return false;
             }
         }
-        return !(self.local_eof and self.stream_eof);
+        if (self.stream_eof and self.pending_to_local_len == 0 and !self.local_shutdown_sent) {
+            _ = linux.shutdown(self.local_fd, posix.SHUT.WR);
+            self.local_shutdown_sent = true;
+        }
+        return !(self.local_eof and self.stream_eof and self.pending_to_stream_len == 0 and self.pending_to_local_len == 0);
     }
 };
 

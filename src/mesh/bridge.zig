@@ -560,7 +560,7 @@ pub const BridgeDispatcher = struct {
                 _ = self.streams.orderedRemove(i);
                 continue;
             }
-            if (s.half_closed_ms > 0 and (now - s.half_closed_ms) > HALF_CLOSE_TIMEOUT_MS) {
+            if (s.half_closed_ms > 0 and (now - s.last_active_ms) > HALF_CLOSE_TIMEOUT_MS) {
                 s.closeBoth();
                 s.deinit();
                 _ = self.streams.orderedRemove(i);
@@ -1062,35 +1062,44 @@ pub fn openBastionHopStream(
     defer allocator.free(body);
     try wire.writeFrameQuic(&hop_sess.transport, sid, body);
 
-    var rx: std.ArrayList(u8) = .empty;
-    defer rx.deinit(allocator);
-    var tmp: [4096]u8 = undefined;
     const deadline = compat.monoMs() + @as(i64, timeout_ms);
-    while (compat.monoMs() < deadline) {
+    var len_buf: [4]u8 = undefined;
+    var len_got: usize = 0;
+    while (len_got < 4) {
+        if (compat.monoMs() >= deadline) return error.HopTimeout;
         try mgr.tick(10);
         const live = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
-        const n = live.transport.receiveFromStream(sid, &tmp) catch |err| {
+        const n = live.transport.receiveFromStream(sid, len_buf[len_got..]) catch |err| {
             if (err == error.StreamClosed or err == error.StreamNotFound) return error.AccessDenied;
             return err;
         };
-        if (n > 0) {
-            try rx.appendSlice(allocator, tmp[0..n]);
-            if (try wire.tryPopFrameFromBuffer(allocator, &rx, MAX_CTRL_FRAME)) |ack| {
-                defer allocator.free(ack);
-                const parsed = try std.json.parseFromSlice(std.json.Value, allocator, ack, .{});
-                defer parsed.deinit();
-                if (parsed.value != .object) return error.InvalidHopAck;
-                const ok = if (parsed.value.object.get("ok")) |v| (v == .bool and v.bool) else false;
-                if (!ok) return error.AccessDenied;
-                const hops: u8 = blk: {
-                    if (parsed.value.object.get("hops")) |hv| if (hv == .integer and hv.integer >= 1 and hv.integer <= 16) break :blk @intCast(hv.integer);
-                    break :blk 1;
-                };
-                return .{ .sid = sid, .hops = hops };
-            }
-        }
+        len_got += n;
     }
-    return error.HopTimeout;
+    const plen: usize = std.mem.readInt(u32, &len_buf, .big);
+    if (plen == 0 or plen > MAX_CTRL_FRAME) return error.InvalidHopAck;
+    const ack = try allocator.alloc(u8, plen);
+    defer allocator.free(ack);
+    var body_got: usize = 0;
+    while (body_got < plen) {
+        if (compat.monoMs() >= deadline) return error.HopTimeout;
+        try mgr.tick(10);
+        const live = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
+        const n = live.transport.receiveFromStream(sid, ack[body_got..]) catch |err| {
+            if (err == error.StreamClosed or err == error.StreamNotFound) return error.AccessDenied;
+            return err;
+        };
+        body_got += n;
+    }
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, ack, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidHopAck;
+    const ok = if (parsed.value.object.get("ok")) |v| (v == .bool and v.bool) else false;
+    if (!ok) return error.AccessDenied;
+    const hops: u8 = blk: {
+        if (parsed.value.object.get("hops")) |hv| if (hv == .integer and hv.integer >= 1 and hv.integer <= 16) break :blk @intCast(hv.integer);
+        break :blk 1;
+    };
+    return .{ .sid = sid, .hops = hops };
 }
 
 pub const OpenedE2eIntro = struct {
@@ -1132,47 +1141,57 @@ pub fn openE2eIntroStream(
     defer allocator.free(body);
     try wire.writeFrameQuic(&hop_sess.transport, sid, body);
 
-    var rx: std.ArrayList(u8) = .empty;
-    defer rx.deinit(allocator);
-    var tmp: [8192]u8 = undefined;
     const deadline = compat.monoMs() + @as(i64, timeout_ms);
-    while (compat.monoMs() < deadline) {
+    var len_buf: [4]u8 = undefined;
+    var len_got: usize = 0;
+    while (len_got < 4) {
+        if (compat.monoMs() >= deadline) return error.HopTimeout;
         try mgr.tick(10);
         const live = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
-        const n = live.transport.receiveFromStream(sid, &tmp) catch |err| {
+        const n = live.transport.receiveFromStream(sid, len_buf[len_got..]) catch |err| {
             if (err == error.StreamClosed or err == error.StreamNotFound) return error.AccessDenied;
             return err;
         };
-        if (n > 0) {
-            try rx.appendSlice(allocator, tmp[0..n]);
-            if (try wire.tryPopFrameFromBuffer(allocator, &rx, MAX_CTRL_FRAME)) |ack| {
-                defer allocator.free(ack);
-                const parsed = try std.json.parseFromSlice(std.json.Value, allocator, ack, .{});
-                defer parsed.deinit();
-                if (parsed.value != .object) return error.InvalidHopAck;
-                const ok = if (parsed.value.object.get("ok")) |v| (v == .bool and v.bool) else false;
-                if (!ok) return error.AccessDenied;
-                const tdid = getStr(parsed.value.object, "target_did") orelse return error.InvalidHopAck;
-                const intro_v = parsed.value.object.get("intro") orelse return error.InvalidHopAck;
-                var intro = try IntroToken.fromJsonValue(allocator, intro_v);
-                errdefer intro.deinit(allocator);
-                if (!std.mem.eql(u8, intro.voucher_did, live.peer_did) or
-                    !std.mem.eql(u8, intro.src_did, mgr.identity.did) or
-                    !std.mem.eql(u8, intro.dst_did, tdid) or
-                    (live.has_peer_pq_pub and !std.mem.eql(u8, &intro.voucher_pq_pub, &live.peer_pq_pub)) or
-                    !intro.verify(allocator))
-                {
-                    return error.InvalidIntroToken;
-                }
-                return .{
-                    .sid = sid,
-                    .target_did = try allocator.dupe(u8, tdid),
-                    .intro = intro,
-                };
-            }
-        }
+        len_got += n;
     }
-    return error.HopTimeout;
+    const plen: usize = std.mem.readInt(u32, &len_buf, .big);
+    if (plen == 0 or plen > MAX_CTRL_FRAME) return error.InvalidHopAck;
+    const ack = try allocator.alloc(u8, plen);
+    defer allocator.free(ack);
+    var body_got: usize = 0;
+    while (body_got < plen) {
+        if (compat.monoMs() >= deadline) return error.HopTimeout;
+        try mgr.tick(10);
+        const live = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
+        const n = live.transport.receiveFromStream(sid, ack[body_got..]) catch |err| {
+            if (err == error.StreamClosed or err == error.StreamNotFound) return error.AccessDenied;
+            return err;
+        };
+        body_got += n;
+    }
+    const live = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, ack, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidHopAck;
+    const ok = if (parsed.value.object.get("ok")) |v| (v == .bool and v.bool) else false;
+    if (!ok) return error.AccessDenied;
+    const tdid = getStr(parsed.value.object, "target_did") orelse return error.InvalidHopAck;
+    const intro_v = parsed.value.object.get("intro") orelse return error.InvalidHopAck;
+    var intro = try IntroToken.fromJsonValue(allocator, intro_v);
+    errdefer intro.deinit(allocator);
+    if (!std.mem.eql(u8, intro.voucher_did, live.peer_did) or
+        !std.mem.eql(u8, intro.src_did, mgr.identity.did) or
+        !std.mem.eql(u8, intro.dst_did, tdid) or
+        (live.has_peer_pq_pub and !std.mem.eql(u8, &intro.voucher_pq_pub, &live.peer_pq_pub)) or
+        !intro.verify(allocator))
+    {
+        return error.InvalidIntroToken;
+    }
+    return .{
+        .sid = sid,
+        .target_did = try allocator.dupe(u8, tdid),
+        .intro = intro,
+    };
 }
 
 fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {

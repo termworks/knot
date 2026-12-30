@@ -36,19 +36,23 @@ pub const EpollReactor = struct {
         if (self.gen == 0) self.gen = 1;
     }
 
-    pub fn watch(self: *EpollReactor, fd: posix.fd_t, want_write: bool) void {
+    pub fn watch(self: *EpollReactor, fd: posix.fd_t, want_read: bool, want_write: bool) void {
         if (fd < 0 or self.epfd < 0) return;
-        const ev_mask: u32 = @as(u32, linux.EPOLL.IN) | (if (want_write) @as(u32, linux.EPOLL.OUT) else @as(u32, 0));
+        if (!want_read and !want_write) return;
+        const ev_mask: u32 = (if (want_read) @as(u32, linux.EPOLL.IN) else @as(u32, 0)) |
+            (if (want_write) @as(u32, linux.EPOLL.OUT) else @as(u32, 0));
         for (self.slots[0..self.count]) |*s| {
             if (s.fd == fd) {
+                const new_mask: u32 = if (s.gen == self.gen) (s.events | ev_mask) else ev_mask;
                 s.gen = self.gen;
-                if (s.events != ev_mask) {
-                    var ev: linux.epoll_event = .{ .events = ev_mask, .data = .{ .fd = fd } };
-                    if (linux.errno(linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_MOD, fd, &ev)) == .SUCCESS) {
-                        s.events = ev_mask;
-                    } else {
-                        _ = linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_ADD, fd, &ev);
-                        s.events = ev_mask;
+                var ev: linux.epoll_event = .{ .events = new_mask, .data = .{ .fd = fd } };
+                const mod_rc = linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_MOD, fd, &ev);
+                if (linux.errno(mod_rc) == .SUCCESS) {
+                    s.events = new_mask;
+                } else {
+                    const add_rc = linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_ADD, fd, &ev);
+                    if (linux.errno(add_rc) == .SUCCESS) {
+                        s.events = new_mask;
                     }
                 }
                 return;
@@ -155,7 +159,7 @@ test "EpollReactor wakes immediately on readable pipe and prunes removed fds" {
     }
 
     reactor.beginSync();
-    reactor.watch(fds[0], false);
+    reactor.watch(fds[0], true, false);
     reactor.endSync();
     try std.testing.expectEqual(@as(usize, 1), reactor.count);
     try std.testing.expectEqual(@as(usize, 0), reactor.wait(1));

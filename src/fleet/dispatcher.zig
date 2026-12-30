@@ -383,35 +383,58 @@ pub const StreamDispatcher = struct {
 
     pub fn registerWatchFds(self: *const StreamDispatcher, reactor: *epoll_mod.EpollReactor) void {
         for (self.shell_streams.items) |s| {
-            if (s.stdout_fd >= 0) reactor.watch(s.stdout_fd, false);
-            if (s.stderr_fd >= 0) reactor.watch(s.stderr_fd, false);
-            if (s.stdin_fd >= 0 and s.pending_in.items.len > 0) reactor.watch(s.stdin_fd, true);
+            const can_send = s.session.streamWritableBytes(s.stream_id) >= 32;
+            if (s.stdout_fd >= 0) reactor.watch(s.stdout_fd, can_send, false);
+            if (s.stderr_fd >= 0) reactor.watch(s.stderr_fd, can_send, false);
+            if (s.stdin_fd >= 0 and s.pending_in.items.len > 0) reactor.watch(s.stdin_fd, false, true);
             if (s.pty_session) |ps| {
-                if (ps.pty.master_fd >= 0) reactor.watch(ps.pty.master_fd, false);
+                const ring_has_room = (ps.ring.head_seq - s.sent_seq) < (link.PtyRingBuffer.CAPACITY - 65536);
+                if (ps.pty.master_fd >= 0) reactor.watch(ps.pty.master_fd, ring_has_room, s.pending_in.items.len > 0);
             } else if (s.pty) |p| {
-                if (p.master_fd >= 0) reactor.watch(p.master_fd, false);
+                if (p.master_fd >= 0) reactor.watch(p.master_fd, can_send, s.pending_in.items.len > 0);
+            }
+        }
+        for (self.pty_pool.sessions.items) |ps| {
+            if (ps.attached_stream == null and !ps.exited and ps.pty.master_fd >= 0) {
+                reactor.watch(ps.pty.master_fd, true, false);
             }
         }
         for (self.pipe_streams.items) |p| {
+            if (p.dgram_fd >= 0) reactor.watch(p.dgram_fd, true, false);
             if (p.child) |c| {
-                if (c.pipe_fd >= 0) reactor.watch(c.pipe_fd, p.pending_in.items.len > 0);
-                if (c.stdout_fd >= 0) reactor.watch(c.stdout_fd, false);
-                if (c.stderr_fd >= 0) reactor.watch(c.stderr_fd, false);
-                if (c.stdin_fd >= 0 and p.pending_in.items.len > 0) reactor.watch(c.stdin_fd, true);
+                const can_send = p.session.streamWritableBytes(p.stream_id) > 0;
+                if (c.pipe_fd >= 0) reactor.watch(c.pipe_fd, can_send, p.pending_in.items.len > 0);
+                if (c.stdout_fd >= 0) reactor.watch(c.stdout_fd, can_send, false);
+                if (c.stderr_fd >= 0) reactor.watch(c.stderr_fd, can_send, false);
+                if (c.stdin_fd >= 0 and p.pending_in.items.len > 0) reactor.watch(c.stdin_fd, false, true);
             }
         }
         for (self.proxy_streams.items) |px| {
-            if (px.local_fd >= 0) reactor.watch(px.local_fd, px.pending_out.items.len > 0 or px.state == .connecting);
+            if (px.local_fd >= 0) {
+                const want_read = px.state == .streaming and !px.local_eof and px.session.streamWritableBytes(px.stream_id) > 0;
+                const want_write = px.pending_out.items.len > 0 or px.state == .connecting;
+                reactor.watch(px.local_fd, want_read, want_write);
+            }
             if (px.reverse_listener) |rl| {
-                if (rl.listen_fd >= 0) reactor.watch(rl.listen_fd, false);
+                if (rl.listen_fd >= 0) reactor.watch(rl.listen_fd, true, false);
             }
         }
         for (self.udp_nat.flows.items) |uf| {
-            if (uf.sock_fd >= 0) reactor.watch(uf.sock_fd, false);
+            if (uf.sock_fd >= 0) reactor.watch(uf.sock_fd, true, false);
         }
         for (self.relay_client.tunnels.items) |t| {
-            if (t.local_fd >= 0) reactor.watch(t.local_fd, false);
+            if (t.local_fd >= 0) reactor.watch(t.local_fd, true, false);
         }
+    }
+
+    pub fn hasImmediateWork(self: *const StreamDispatcher) bool {
+        for (self.shell_streams.items) |s| {
+            if (s.mode == .cp_get and s.session.streamWritableBytes(s.stream_id) >= 32) return true;
+            if (s.pty_session) |ps| {
+                if (s.sent_seq < ps.ring.head_seq and s.session.streamWritableBytes(s.stream_id) >= 32) return true;
+            }
+        }
+        return false;
     }
 
     pub fn tick(self: *StreamDispatcher, mgr: *peer_mgr.PeerManager) void {

@@ -32,6 +32,7 @@ pub const ActivePipeStream = struct {
     child: ?sandbox_mod.ChildProcess = null,
     dgram_fd: posix.fd_t = -1,
     quic_eof: bool = false,
+    child_read_eof: bool = false,
     remote_eof_sent: bool = false,
     child_exited: bool = false,
     child_exited_ms: i64 = 0,
@@ -251,7 +252,7 @@ pub const ActivePipeStream = struct {
                     }
                 }
                 const rd_fd_ptr = if (self.transport == .fd) &c.pipe_fd else &c.stdout_fd;
-                if (rd_fd_ptr.* >= 0) {
+                if (!self.child_read_eof and rd_fd_ptr.* >= 0) {
                     var rd_r: usize = 0;
                     while (rd_r < 16) : (rd_r += 1) {
                         const avail = self.session.streamWritableBytes(self.stream_id);
@@ -261,8 +262,12 @@ pub const ActivePipeStream = struct {
                         const e = linux.errno(rc);
                         if (e == .AGAIN or e == .INTR) break;
                         if (e != .SUCCESS or rc == 0) {
-                            compat.closeFd(rd_fd_ptr.*);
-                            rd_fd_ptr.* = -1;
+                            self.child_read_eof = true;
+                            if (self.transport != .fd) {
+                                compat.closeFd(rd_fd_ptr.*);
+                                rd_fd_ptr.* = -1;
+                            }
+                            self.session.transport.closeStream(self.stream_id) catch {};
                             break;
                         }
                         self.last_active_ms = now;
@@ -275,7 +280,7 @@ pub const ActivePipeStream = struct {
                 }
                 if (self.child_exited) {
                     const drain_expired = (now - self.child_exited_ms) > 10_000;
-                    if (rd_fd_ptr.* < 0 or drain_expired) {
+                    if (self.child_read_eof or rd_fd_ptr.* < 0 or drain_expired) {
                         if (rd_fd_ptr.* >= 0) {
                             compat.closeFd(rd_fd_ptr.*);
                             rd_fd_ptr.* = -1;
@@ -458,15 +463,37 @@ pub fn clientPipeLocalCmd(
     defer child.closeAll();
 
     var tmp: [16384]u8 = undefined;
+    var pending_to_child: [16384]u8 = undefined;
+    var pending_to_child_len: usize = 0;
     var local_eof = false;
     var remote_eof = false;
+    var child_shutdown_sent = false;
+    var child_exit: ?u8 = null;
 
     while (true) {
         try mgr.tick(5);
         const cur = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
 
+        const wr_fd = if (transport == .fd) child.pipe_fd else child.stdin_fd;
+        if (pending_to_child_len > 0 and wr_fd >= 0) {
+            const rc = linux.write(wr_fd, &pending_to_child, pending_to_child_len);
+            const e = linux.errno(rc);
+            if (e == .SUCCESS and rc > 0) {
+                const written: usize = @intCast(rc);
+                if (written >= pending_to_child_len) {
+                    pending_to_child_len = 0;
+                } else {
+                    const rem = pending_to_child_len - written;
+                    std.mem.copyForwards(u8, pending_to_child[0..rem], pending_to_child[written..pending_to_child_len]);
+                    pending_to_child_len = rem;
+                }
+            } else if (e != .AGAIN and e != .INTR) {
+                pending_to_child_len = 0;
+            }
+        }
+
         const rd_fd_ptr = if (transport == .fd) &child.pipe_fd else &child.stdout_fd;
-        if (rd_fd_ptr.* >= 0) {
+        if (!local_eof and rd_fd_ptr.* >= 0) {
             while (true) {
                 const avail = cur.streamWritableBytes(sid);
                 if (avail == 0) break;
@@ -499,27 +526,51 @@ pub fn clientPipeLocalCmd(
                 compat.writeStderr(tmp[0..rc]);
             }
         }
-        if (!remote_eof) {
-            while (true) {
-                const n = cur.transport.receiveFromStream(sid, &tmp) catch |err| {
+        if (!remote_eof and pending_to_child_len == 0) {
+            while (pending_to_child_len == 0) {
+                const n = cur.transport.receiveFromStream(sid, &pending_to_child) catch |err| {
                     if (err == error.StreamClosed or err == error.StreamNotFound) {
                         remote_eof = true;
-                        if (transport == .fd) {
-                            if (child.pipe_fd >= 0) _ = linux.shutdown(child.pipe_fd, posix.SHUT.WR);
-                        } else if (child.stdin_fd >= 0) {
-                            compat.closeFd(child.stdin_fd);
-                            child.stdin_fd = -1;
-                        }
                     }
                     break;
                 };
                 if (n == 0) break;
-                const wr_fd = if (transport == .fd) child.pipe_fd else child.stdin_fd;
-                if (wr_fd >= 0) ActivePipeStream.writePipeWithRetry(wr_fd, tmp[0..n]) catch {};
+                if (wr_fd >= 0) {
+                    pending_to_child_len = n;
+                    const wrc = linux.write(wr_fd, &pending_to_child, pending_to_child_len);
+                    const we = linux.errno(wrc);
+                    if (we == .SUCCESS and wrc > 0) {
+                        const written: usize = @intCast(wrc);
+                        if (written >= pending_to_child_len) {
+                            pending_to_child_len = 0;
+                        } else {
+                            const rem = pending_to_child_len - written;
+                            std.mem.copyForwards(u8, pending_to_child[0..rem], pending_to_child[written..pending_to_child_len]);
+                            pending_to_child_len = rem;
+                        }
+                    } else if (we != .AGAIN and we != .INTR) {
+                        pending_to_child_len = 0;
+                    }
+                }
             }
         }
-        if (child.pollExit()) |code| return code;
-        if (local_eof and remote_eof) return child.waitExit();
+        if (remote_eof and pending_to_child_len == 0 and !child_shutdown_sent) {
+            child_shutdown_sent = true;
+            if (transport == .fd) {
+                if (child.pipe_fd >= 0) _ = linux.shutdown(child.pipe_fd, posix.SHUT.WR);
+            } else if (child.stdin_fd >= 0) {
+                compat.closeFd(child.stdin_fd);
+                child.stdin_fd = -1;
+            }
+        }
+        if (child_exit == null) child_exit = child.pollExit();
+        if (child_exit) |code| {
+            if (local_eof and child.stderr_fd < 0) {
+                cur.transport.flush() catch {};
+                return code;
+            }
+        }
+        if (local_eof and remote_eof and pending_to_child_len == 0) return child_exit orelse child.waitExit();
     }
 }
 
@@ -546,33 +597,42 @@ pub fn openPipeStream(
 
     try wire.writeFrameQuic(&sess.transport, sid, hdr.items);
 
-    var rx_buf: std.ArrayList(u8) = .empty;
-    defer rx_buf.deinit(allocator);
     const deadline = compat.monoMs() + @as(i64, opts.timeout_ms);
-    var tmp: [4096]u8 = undefined;
-
-    while (compat.monoMs() < deadline) {
+    var len_buf: [4]u8 = undefined;
+    var len_got: usize = 0;
+    while (len_got < 4) {
+        if (compat.monoMs() >= deadline) return error.PipeTimeout;
         try mgr.tick(10);
         const cur = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
-        while (true) {
-            const n = cur.transport.receiveFromStream(sid, &tmp) catch break;
-            if (n == 0) break;
-            if (rx_buf.items.len + n > 64 * 1024 + 4) return error.PipeRejected;
-            try rx_buf.appendSlice(allocator, tmp[0..n]);
-        }
-        if (try wire.tryPopFrameFromBuffer(allocator, &rx_buf, 64 * 1024)) |resp| {
-            defer allocator.free(resp);
-            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
-            defer parsed.deinit();
-            if (parsed.value == .object) {
-                if (parsed.value.object.get("ok")) |ok| {
-                    if (ok == .bool and ok.bool) return sid;
-                }
-            }
-            return error.PipeRejected;
+        const n = cur.transport.receiveFromStream(sid, len_buf[len_got..]) catch |err| {
+            if (err == error.StreamClosed or err == error.StreamNotFound) return error.PipeRejected;
+            return err;
+        };
+        len_got += n;
+    }
+    const plen: usize = std.mem.readInt(u32, &len_buf, .big);
+    if (plen == 0 or plen > 64 * 1024) return error.PipeRejected;
+    const resp = try allocator.alloc(u8, plen);
+    defer allocator.free(resp);
+    var body_got: usize = 0;
+    while (body_got < plen) {
+        if (compat.monoMs() >= deadline) return error.PipeTimeout;
+        try mgr.tick(10);
+        const cur = mgr.sessions.get(cid_key) orelse return error.SessionClosed;
+        const n = cur.transport.receiveFromStream(sid, resp[body_got..]) catch |err| {
+            if (err == error.StreamClosed or err == error.StreamNotFound) return error.PipeRejected;
+            return err;
+        };
+        body_got += n;
+    }
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+    defer parsed.deinit();
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("ok")) |ok| {
+            if (ok == .bool and ok.bool) return sid;
         }
     }
-    return error.PipeTimeout;
+    return error.PipeRejected;
 }
 
 fn getJsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -647,22 +707,67 @@ pub fn clientPipeLocalCmdOverFd(
     }
 
     var tmp: [16384]u8 = undefined;
+    var pending_to_stream: [16384]u8 = undefined;
+    var pending_to_stream_len: usize = 0;
+    var pending_to_child: [16384]u8 = undefined;
+    var pending_to_child_len: usize = 0;
     var local_eof = false;
     var remote_eof = false;
+    var stream_shutdown_sent = false;
+    var child_shutdown_sent = false;
+    var child_exit: ?u8 = null;
 
     while (true) {
         const rd_fd = if (transport == .fd) child.pipe_fd else child.stdout_fd;
+        const wr_fd = if (transport == .fd) child.pipe_fd else child.stdin_fd;
+        const stream_ev: i16 = (if (!remote_eof and pending_to_child_len == 0) @as(i16, posix.POLL.IN) else @as(i16, 0)) |
+            (if (pending_to_stream_len > 0) @as(i16, posix.POLL.OUT) else @as(i16, 0));
         var fds = [_]posix.pollfd{
-            .{ .fd = if (!local_eof and rd_fd >= 0) rd_fd else -1, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = if (!remote_eof) stream_fd else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (!local_eof and rd_fd >= 0 and pending_to_stream_len == 0) rd_fd else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (stream_ev != 0) stream_fd else -1, .events = stream_ev, .revents = 0 },
             .{ .fd = if (transport == .stdio and child.stderr_fd >= 0) child.stderr_fd else -1, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (pending_to_child_len > 0 and wr_fd >= 0) wr_fd else -1, .events = posix.POLL.OUT, .revents = 0 },
         };
         _ = linux.poll(&fds, fds.len, 15);
 
+        if (pending_to_stream_len > 0) {
+            const wrc = linux.write(stream_fd, &pending_to_stream, pending_to_stream_len);
+            const we = linux.errno(wrc);
+            if (we == .SUCCESS and wrc > 0) {
+                const written: usize = @intCast(wrc);
+                if (written >= pending_to_stream_len) {
+                    pending_to_stream_len = 0;
+                } else {
+                    const rem = pending_to_stream_len - written;
+                    std.mem.copyForwards(u8, pending_to_stream[0..rem], pending_to_stream[written..pending_to_stream_len]);
+                    pending_to_stream_len = rem;
+                }
+            } else if (we != .AGAIN and we != .INTR) {
+                pending_to_stream_len = 0;
+                local_eof = true;
+            }
+        }
+        if (pending_to_child_len > 0 and wr_fd >= 0) {
+            const wrc = linux.write(wr_fd, &pending_to_child, pending_to_child_len);
+            const we = linux.errno(wrc);
+            if (we == .SUCCESS and wrc > 0) {
+                const written: usize = @intCast(wrc);
+                if (written >= pending_to_child_len) {
+                    pending_to_child_len = 0;
+                } else {
+                    const rem = pending_to_child_len - written;
+                    std.mem.copyForwards(u8, pending_to_child[0..rem], pending_to_child[written..pending_to_child_len]);
+                    pending_to_child_len = rem;
+                }
+            } else if (we != .AGAIN and we != .INTR) {
+                pending_to_child_len = 0;
+            }
+        }
+
         const rd_fd_ptr = if (transport == .fd) &child.pipe_fd else &child.stdout_fd;
-        if (!local_eof and rd_fd_ptr.* >= 0 and (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP)) != 0) {
-            while (true) {
-                const rc = linux.read(rd_fd_ptr.*, &tmp, tmp.len);
+        if (!local_eof and rd_fd_ptr.* >= 0 and pending_to_stream_len == 0 and (fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+            while (pending_to_stream_len == 0) {
+                const rc = linux.read(rd_fd_ptr.*, &pending_to_stream, pending_to_stream.len);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
@@ -671,16 +776,32 @@ pub fn clientPipeLocalCmdOverFd(
                         rd_fd_ptr.* = -1;
                     }
                     local_eof = true;
-                    _ = linux.shutdown(stream_fd, posix.SHUT.WR);
                     break;
                 }
-                ActivePipeStream.writePipeWithRetry(stream_fd, tmp[0..rc]) catch {
+                pending_to_stream_len = rc;
+                const wrc = linux.write(stream_fd, &pending_to_stream, pending_to_stream_len);
+                const we = linux.errno(wrc);
+                if (we == .SUCCESS and wrc > 0) {
+                    const written: usize = @intCast(wrc);
+                    if (written >= pending_to_stream_len) {
+                        pending_to_stream_len = 0;
+                    } else {
+                        const rem = pending_to_stream_len - written;
+                        std.mem.copyForwards(u8, pending_to_stream[0..rem], pending_to_stream[written..pending_to_stream_len]);
+                        pending_to_stream_len = rem;
+                    }
+                } else if (we != .AGAIN and we != .INTR) {
+                    pending_to_stream_len = 0;
                     local_eof = true;
                     break;
-                };
+                }
             }
         }
-        if (transport == .stdio and child.stderr_fd >= 0 and (fds[2].revents & (posix.POLL.IN | posix.POLL.HUP)) != 0) {
+        if (local_eof and pending_to_stream_len == 0 and !stream_shutdown_sent) {
+            stream_shutdown_sent = true;
+            _ = linux.shutdown(stream_fd, posix.SHUT.WR);
+        }
+        if (transport == .stdio and child.stderr_fd >= 0 and (fds[2].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
             while (true) {
                 const rc = linux.read(child.stderr_fd, &tmp, tmp.len);
                 const e = linux.errno(rc);
@@ -693,26 +814,47 @@ pub fn clientPipeLocalCmdOverFd(
                 compat.writeStderr(tmp[0..rc]);
             }
         }
-        if (!remote_eof and (fds[1].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
-            while (true) {
-                const rc = linux.read(stream_fd, &tmp, tmp.len);
+        if (!remote_eof and pending_to_child_len == 0 and (fds[1].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+            while (pending_to_child_len == 0) {
+                const rc = linux.read(stream_fd, &pending_to_child, pending_to_child.len);
                 const e = linux.errno(rc);
                 if (e == .AGAIN or e == .INTR) break;
                 if (e != .SUCCESS or rc == 0) {
                     remote_eof = true;
-                    if (transport == .fd) {
-                        if (child.pipe_fd >= 0) _ = linux.shutdown(child.pipe_fd, posix.SHUT.WR);
-                    } else if (child.stdin_fd >= 0) {
-                        compat.closeFd(child.stdin_fd);
-                        child.stdin_fd = -1;
-                    }
                     break;
                 }
-                const wr_fd = if (transport == .fd) child.pipe_fd else child.stdin_fd;
-                if (wr_fd >= 0) ActivePipeStream.writePipeWithRetry(wr_fd, tmp[0..rc]) catch {};
+                if (wr_fd >= 0) {
+                    pending_to_child_len = rc;
+                    const wrc = linux.write(wr_fd, &pending_to_child, pending_to_child_len);
+                    const we = linux.errno(wrc);
+                    if (we == .SUCCESS and wrc > 0) {
+                        const written: usize = @intCast(wrc);
+                        if (written >= pending_to_child_len) {
+                            pending_to_child_len = 0;
+                        } else {
+                            const rem = pending_to_child_len - written;
+                            std.mem.copyForwards(u8, pending_to_child[0..rem], pending_to_child[written..pending_to_child_len]);
+                            pending_to_child_len = rem;
+                        }
+                    } else if (we != .AGAIN and we != .INTR) {
+                        pending_to_child_len = 0;
+                    }
+                }
             }
         }
-        if (child.pollExit()) |code| return code;
-        if (local_eof and remote_eof) return child.waitExit();
+        if (remote_eof and pending_to_child_len == 0 and !child_shutdown_sent) {
+            child_shutdown_sent = true;
+            if (transport == .fd) {
+                if (child.pipe_fd >= 0) _ = linux.shutdown(child.pipe_fd, posix.SHUT.WR);
+            } else if (child.stdin_fd >= 0) {
+                compat.closeFd(child.stdin_fd);
+                child.stdin_fd = -1;
+            }
+        }
+        if (child_exit == null) child_exit = child.pollExit();
+        if (child_exit) |code| {
+            if (local_eof and pending_to_stream_len == 0 and child.stderr_fd < 0) return code;
+        }
+        if (local_eof and remote_eof and pending_to_stream_len == 0 and pending_to_child_len == 0) return child_exit orelse child.waitExit();
     }
 }

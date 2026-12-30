@@ -558,7 +558,7 @@ pub fn killAndReap(pid: posix.pid_t) void {
     var status: i32 = 0;
     if (linux.errno(probe0) == .SUCCESS and @backingInt(si.signo) != 0) {
         _ = linux.kill(-pid, posix.SIG.KILL);
-        _ = linux.waitpid(pid, &status, linux.W.NOHANG);
+        while (linux.errno(linux.waitpid(pid, &status, linux.W.NOHANG)) == .INTR) {}
         return;
     }
     _ = linux.kill(-pid, posix.SIG.TERM);
@@ -734,6 +734,13 @@ pub fn readExactFd(fd: posix.fd_t, buf: []u8) !void {
         const rc = linux.read(fd, buf[off..].ptr, buf.len - off);
         const err = linux.errno(rc);
         if (err == .INTR) continue;
+        if (err == .AGAIN) {
+            var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+            const prc = linux.poll(&pfd, 1, 50);
+            if (linux.errno(prc) == .INTR) continue;
+            if ((pfd[0].revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) return error.ReadFailed;
+            continue;
+        }
         if (err != .SUCCESS) return error.ReadFailed;
         if (rc == 0) return error.UnexpectedEof;
         off += rc;
@@ -745,6 +752,13 @@ pub fn readSomeFd(fd: posix.fd_t, buf: []u8) !usize {
         const rc = linux.read(fd, buf.ptr, buf.len);
         const err = linux.errno(rc);
         if (err == .INTR) continue;
+        if (err == .AGAIN) {
+            var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+            const prc = linux.poll(&pfd, 1, 50);
+            if (linux.errno(prc) == .INTR) continue;
+            if ((pfd[0].revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) return error.ReadFailed;
+            continue;
+        }
         if (err != .SUCCESS) return error.ReadFailed;
         return rc;
     }
@@ -806,7 +820,7 @@ fn tryWriteCommandStdin(argv: []const [:0]const u8, data: []const u8) bool {
     };
     closeFd(fds[1]);
     var status: i32 = 0;
-    _ = linux.waitpid(pid, &status, 0);
+    while (linux.errno(linux.waitpid(pid, &status, 0)) == .INTR) {}
     return ok_w and ((status & 0x7f) == 0) and (((status >> 8) & 0xff) == 0);
 }
 
@@ -843,7 +857,7 @@ fn tryReadCommandStdout(allocator: std.mem.Allocator, argv: []const [:0]const u8
     const out = readAllFd(allocator, fds[0], 64 * 1024) catch null;
     closeFd(fds[0]);
     var status: i32 = 0;
-    _ = linux.waitpid(pid, &status, 0);
+    while (linux.errno(linux.waitpid(pid, &status, 0)) == .INTR) {}
     if (((status & 0x7f) == 0) and (((status >> 8) & 0xff) == 0)) {
         return out;
     }
