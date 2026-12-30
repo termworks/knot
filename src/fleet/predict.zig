@@ -44,6 +44,7 @@ pub const LocalEchoEngine = struct {
     buf: [MAX_PENDING]u8 = undefined,
     len: usize = 0,
     overlay_dirty: bool = false,
+    in_escape: bool = false,
 
     pub fn init(mode: PredictMode, use_osc44200: bool) LocalEchoEngine {
         return .{
@@ -71,6 +72,17 @@ pub const LocalEchoEngine = struct {
     pub fn onUserInput(self: *LocalEchoEngine, input: []const u8, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
         if (!self.isEnabled()) return;
         for (input) |ch| {
+            if (self.in_escape) {
+                if (ch == 0x07 or ch == '\\' or (ch >= 0x40 and ch <= 0x7e and ch != '[' and ch != ']' and ch != 'O' and ch != 'P' and ch != '_')) {
+                    self.in_escape = false;
+                }
+                continue;
+            }
+            if (ch == 0x1b) {
+                self.in_escape = true;
+                if (self.len > 0 or self.overlay_dirty) self.clearRendered(out, allocator);
+                continue;
+            }
             if (ch >= 0x20 and ch <= 0x7e) {
                 if (self.len < MAX_PENDING) {
                     self.buf[self.len] = ch;
@@ -98,6 +110,7 @@ pub const LocalEchoEngine = struct {
 
     /// Reconcile local prediction cleanly when authoritative PTY output arrives from the remote host.
     pub fn onServerOutput(self: *LocalEchoEngine, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
+        self.in_escape = false;
         if (self.len > 0 or self.overlay_dirty) {
             self.clearRendered(out, allocator);
         }

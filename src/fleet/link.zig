@@ -1556,13 +1556,20 @@ pub const ActiveShellStream = struct {
         self.allocator.destroy(self);
     }
 
+    fn ptyMasterFd(self: *const ActiveShellStream) posix.fd_t {
+        if (self.pty_session) |ps| return ps.pty.master_fd;
+        if (self.pty) |p| return p.master_fd;
+        return -1;
+    }
+
     fn flushPendingIn(self: *ActiveShellStream) void {
-        if (self.stdin_fd < 0) {
+        const fd: posix.fd_t = if (self.mode == .pty_running) self.ptyMasterFd() else self.stdin_fd;
+        if (fd < 0) {
             self.pending_in.clearRetainingCapacity();
             return;
         }
         if (self.pending_in.items.len > 0) {
-            const rc = linux.write(self.stdin_fd, self.pending_in.items.ptr, self.pending_in.items.len);
+            const rc = linux.write(fd, self.pending_in.items.ptr, self.pending_in.items.len);
             const e = linux.errno(rc);
             if (e == .SUCCESS and rc > 0) {
                 const written: usize = @intCast(rc);
@@ -1575,15 +1582,39 @@ pub const ActiveShellStream = struct {
                 }
             } else if (e != .AGAIN and e != .INTR) {
                 self.pending_in.clearRetainingCapacity();
-                compat.closeFd(self.stdin_fd);
-                self.stdin_fd = -1;
+                if (self.mode == .exec_running and self.stdin_fd >= 0) {
+                    compat.closeFd(self.stdin_fd);
+                    self.stdin_fd = -1;
+                }
                 return;
             }
         }
-        if (self.stdin_eof_pending and self.pending_in.items.len == 0 and self.stdin_fd >= 0) {
+        if (self.mode == .exec_running and self.stdin_eof_pending and self.pending_in.items.len == 0 and self.stdin_fd >= 0) {
             compat.closeFd(self.stdin_fd);
             self.stdin_fd = -1;
             self.stdin_eof_pending = false;
+        }
+    }
+
+    fn writePtyInputNonblock(self: *ActiveShellStream, fd: posix.fd_t, data: []const u8) void {
+        if (fd < 0 or data.len == 0) return;
+        if (self.pending_in.items.len > 0) {
+            if (self.pending_in.items.len + data.len <= MAX_SHELL_RX_BUF) {
+                self.pending_in.appendSlice(self.allocator, data) catch {};
+            }
+            return;
+        }
+        const wrc = linux.write(fd, data.ptr, data.len);
+        const we = linux.errno(wrc);
+        if (we == .AGAIN or we == .INTR) {
+            if (data.len <= MAX_SHELL_RX_BUF) {
+                self.pending_in.appendSlice(self.allocator, data) catch {};
+            }
+        } else if (we == .SUCCESS and wrc > 0) {
+            const written: usize = @intCast(wrc);
+            if (written < data.len and (data.len - written) <= MAX_SHELL_RX_BUF) {
+                self.pending_in.appendSlice(self.allocator, data[written..]) catch {};
+            }
         }
     }
 
@@ -1613,7 +1644,7 @@ pub const ActiveShellStream = struct {
             }
         }
 
-        if (self.mode == .exec_running) self.flushPendingIn();
+        if (self.mode == .exec_running or self.mode == .pty_running) self.flushPendingIn();
 
         var tmp: [16384]u8 = undefined;
         var stream_eof = false;
@@ -1716,6 +1747,7 @@ pub const ActiveShellStream = struct {
     }
 
     fn shedPtyFloodIfNeeded(self: *ActiveShellStream) void {
+        if ((self.last_tty_flags & predict.FLAG_ISIG) == 0) return;
         const ps = self.pty_session orelse return;
         if (ps.ring.head_seq > self.sent_seq and (ps.ring.head_seq - self.sent_seq) > 64 * 1024) {
             self.sent_seq = ps.ring.head_seq;
@@ -2083,7 +2115,7 @@ pub const ActiveShellStream = struct {
                 .data => {
                     if (self.pty_session) |ps| {
                         if (frame.payload.len > 0) {
-                            _ = ps.pty.write(frame.payload) catch {};
+                            self.writePtyInputNonblock(ps.pty.master_fd, frame.payload);
                             if (std.mem.indexOfScalar(u8, frame.payload, 0x03) != null) {
                                 self.shedPtyFloodIfNeeded();
                             }
@@ -2091,7 +2123,7 @@ pub const ActiveShellStream = struct {
                         }
                     } else if (self.pty) |*p| {
                         if (frame.payload.len > 0) {
-                            _ = p.write(frame.payload) catch {};
+                            self.writePtyInputNonblock(p.master_fd, frame.payload);
                             self.maybeSendTtyState(p.master_fd, true);
                         }
                     }
@@ -3757,7 +3789,7 @@ pub fn isForbiddenLocalCpPath(allocator: std.mem.Allocator, raw_path: []const u8
 // Streaming filter stripping untrusted OSC 44xxx (or only spoofed remote.session/knot.session events on trusted peers).
 pub const Osc44xxxFilter = struct {
     pub const Mode = enum { strip_all_44xxx, protect_session_only };
-    const State = enum { normal, saw_esc, saw_c2, in_osc_prefix, in_44401_topic, drop_osc, drop_osc_esc };
+    const State = enum { normal, saw_esc, saw_c2, in_osc_prefix, in_osc_prefix_esc, in_44401_topic, drop_osc, drop_osc_esc };
 
     mode: Mode = .strip_all_44xxx,
     state: State = .normal,
@@ -3902,9 +3934,7 @@ pub const Osc44xxxFilter = struct {
                 },
                 .in_osc_prefix => {
                     if (b == 0x1b) {
-                        self.zero_count = 0;
-                        self.sig_len = 0;
-                        self.state = .saw_esc;
+                        self.state = .in_osc_prefix_esc;
                         continue;
                     }
                     if (b == 0x9d) {
@@ -3975,6 +4005,47 @@ pub const Osc44xxxFilter = struct {
                     self.sig_len = 0;
                     self.state = .drop_osc;
                     self.dropped_len = 0;
+                },
+                .in_osc_prefix_esc => {
+                    if (b == '\\') {
+                        const is_44 = self.sig_len >= 2 and self.sig_digits[0] == '4' and self.sig_digits[1] == '4';
+                        if (self.sig_len > 0 and !(self.mode == .strip_all_44xxx and is_44)) {
+                            try self.flushPrefix(allocator, &out);
+                            try out.appendSlice(allocator, "\x1b\\");
+                        } else {
+                            self.zero_count = 0;
+                            self.sig_len = 0;
+                        }
+                        self.state = .normal;
+                    } else if (b == ']') {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.started_with = .esc;
+                        self.state = .in_osc_prefix;
+                    } else if (b == 0x1b) {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.state = .saw_esc;
+                    } else if (b == 0x9d) {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.started_with = .c1;
+                        self.state = .in_osc_prefix;
+                    } else if (b == 0xC2) {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.state = .saw_c2;
+                    } else if ((b < 0x20 and b != 0x18 and b != 0x1a) or b == 0x7f) {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        self.state = .saw_esc;
+                    } else {
+                        self.zero_count = 0;
+                        self.sig_len = 0;
+                        try out.append(allocator, 0x1b);
+                        try out.append(allocator, b);
+                        self.state = .normal;
+                    }
                 },
                 .in_44401_topic => {
                     if ((b < 0x20 and b != 0x07 and b != 0x18 and b != 0x1a and b != 0x1b) or b == 0x7f) {
