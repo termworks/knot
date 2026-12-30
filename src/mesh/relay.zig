@@ -810,6 +810,7 @@ pub const RelayService = struct {
             try target_sess.writeFrameNonblock(b_sid, hdr.items);
 
             const b_stream = try ActiveRelayStream.init(self.allocator, target_sess, b_sid);
+            errdefer b_stream.deinit();
             b_stream.partner_sess = s.session;
             b_stream.partner_sid = s.stream_id;
             b_stream.bridging = true;
@@ -890,11 +891,17 @@ pub const RelayClient = struct {
         last_ms: i64 = 0,
     };
 
+    const OrphanedRelayDid = struct {
+        did: []u8,
+        port: u16,
+    };
+
     allocator: std.mem.Allocator,
     relay_did: ?[]u8 = null,
     stream_id: ?u64 = null,
     rx_buf: std.ArrayList(u8) = .empty,
     tunnels: std.ArrayList(*RelayTunnel) = .empty,
+    orphaned_relay_dids: std.ArrayList(OrphanedRelayDid) = .empty,
     offer_rl: [32]OfferCooldown = @splat(.{}),
     offer_rl_next: usize = 0,
     pending_offers: [32]OfferCooldown = @splat(.{}),
@@ -920,6 +927,8 @@ pub const RelayClient = struct {
         self.rx_buf.deinit(self.allocator);
         for (self.tunnels.items) |t| t.deinit();
         self.tunnels.deinit(self.allocator);
+        for (self.orphaned_relay_dids.items) |o| self.allocator.free(o.did);
+        self.orphaned_relay_dids.deinit(self.allocator);
     }
 
     pub fn forceRefresh(self: *RelayClient) void {
@@ -952,6 +961,11 @@ pub const RelayClient = struct {
             const t = self.tunnels.items[i];
             const matches_dead_port = if (dead_loopback_port) |p| p == t.local_port else false;
             if (t.relay_sess == dead or matches_dead_port) {
+                if (t.relay_sess == dead and t.peer_did.len > 0) {
+                    if (self.allocator.dupe(u8, t.peer_did)) |did_dup| {
+                        self.orphaned_relay_dids.append(self.allocator, .{ .did = did_dup, .port = t.local_port }) catch self.allocator.free(did_dup);
+                    } else |_| {}
+                }
                 if (t.relay_sess != dead) t.relay_sess.transport.closeStream(t.stream_id) catch {};
                 t.deinit();
                 _ = self.tunnels.orderedRemove(i);
@@ -1137,7 +1151,7 @@ pub const RelayClient = struct {
         var tmp: [16384]u8 = undefined;
         var udp_buf: [2048]u8 = undefined;
         var frame_buf: [2050]u8 = undefined;
-        var to_disconnect: std.ArrayList(struct { did: []u8, port: u16 }) = .empty;
+        var to_disconnect: std.ArrayList(OrphanedRelayDid) = .empty;
         defer {
             for (to_disconnect.items) |td| self.allocator.free(td.did);
             to_disconnect.deinit(self.allocator);
@@ -1440,6 +1454,7 @@ pub const RelayClient = struct {
 
             if (stream_eof) t.state = .done;
             if (t.state == .done) {
+                if (!stream_eof) t.relay_sess.transport.closeStream(t.stream_id) catch {};
                 if (t.peer_did.len > 0) {
                     if (self.allocator.dupe(u8, t.peer_did)) |did_dup| {
                         to_disconnect.append(self.allocator, .{ .did = did_dup, .port = t.local_port }) catch self.allocator.free(did_dup);
@@ -1450,6 +1465,11 @@ pub const RelayClient = struct {
             } else {
                 i += 1;
             }
+        }
+
+        while (self.orphaned_relay_dids.items.len > 0) {
+            const ord = self.orphaned_relay_dids.orderedRemove(0);
+            to_disconnect.append(self.allocator, ord) catch self.allocator.free(ord.did);
         }
 
         // Disconnect any relay session bound to a closed tunnel AFTER mutating self.tunnels to prevent re-entrant UAF/OOB.

@@ -482,6 +482,8 @@ pub const PendingAcceptStream = struct {
 pub const PeerSession = struct {
     allocator: std.mem.Allocator,
     local_cid: [wire.CONN_ID_LEN]u8,
+    extra_local_cids: [4][wire.CONN_ID_LEN]u8 = @splat(@splat(0)),
+    extra_local_cids_len: u8 = 0,
     remote_cid: [wire.CONN_ID_LEN]u8,
     peer_did: []u8,
     peer_name: []u8,
@@ -532,6 +534,8 @@ pub const PeerSession = struct {
     cached_client_hello_hash: ?[32]u8 = null,
     cached_server_hello: ?[]u8 = null,
     cached_server_hello_msg_id: u32 = 0,
+    cached_zero_rtt_req_hash: ?[32]u8 = null,
+    cached_zero_rtt_reply: [68]u8 = @splat(0),
     pending_join_mesh_id: ?[]u8 = null,
     join_redeemed: bool = false,
     quic_v2_active: bool = false,
@@ -547,6 +551,26 @@ pub const PeerSession = struct {
             self.cached_server_hello = null;
         }
         self.cached_client_hello_hash = null;
+        self.cached_zero_rtt_req_hash = null;
+        std.crypto.secureZero(u8, &self.cached_zero_rtt_reply);
+    }
+
+    pub fn addExtraLocalCid(self: *PeerSession, cid: [wire.CONN_ID_LEN]u8) void {
+        if (self.extra_local_cids_len >= self.extra_local_cids.len) return;
+        self.extra_local_cids[self.extra_local_cids_len] = cid;
+        self.extra_local_cids_len += 1;
+    }
+
+    pub fn matchLocalCidSlice(self: *const PeerSession, cid: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, cid, &self.local_cid)) return &self.local_cid;
+        for (self.extra_local_cids[0..self.extra_local_cids_len]) |*c| {
+            if (std.mem.eql(u8, cid, c)) return c;
+        }
+        return null;
+    }
+
+    pub fn matchesLocalCid(self: *const PeerSession, cid: []const u8) bool {
+        return self.matchLocalCidSlice(cid) != null;
     }
 
     pub fn effectivePeerAddress(self: *const PeerSession) ?posix.sockaddr.storage {
@@ -701,7 +725,7 @@ pub const PeerSession = struct {
         try stream.ensureSendUnusedCapacity(need);
         try stream.write(&len_buf);
         if (payload.len > 0) try stream.write(payload);
-        try self.transport.flush();
+        self.transport.flush() catch {};
         if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
     }
 
@@ -722,7 +746,7 @@ pub const PeerSession = struct {
         try stream.ensureSendUnusedCapacity(need);
         try stream.write(&hdr);
         if (payload.len > 0) try stream.write(payload);
-        try self.transport.flush();
+        self.transport.flush() catch {};
         if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
     }
 
@@ -739,7 +763,7 @@ pub const PeerSession = struct {
         var buf: [11]u8 = .{ eof_type, 0, 0, 0, 0, exit_type, 0, 0, 0, 1, exit_code };
         try stream.ensureSendUnusedCapacity(need);
         try stream.write(&buf);
-        try self.transport.flush();
+        self.transport.flush() catch {};
         if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
     }
 
@@ -786,7 +810,7 @@ pub const PeerSession = struct {
         const stream = self.transport.connection.getStream(stream_id) orelse return error.StreamNotFound;
         const chunk = @min(data.len, available);
         try stream.write(data[0..chunk]);
-        try self.transport.flush();
+        self.transport.flush() catch {};
         if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
         return chunk;
     }
@@ -816,13 +840,12 @@ pub const PeerSession = struct {
         const min_size = 1 + wire.CONN_ID_LEN + 1 + 16;
         if (data.len < min_size or data.len > libfast.quic_transport.QuicTransport.MAX_PACKET_BUF) return error.PacketTooSmall;
 
+        const matched_local_cid = self.matchLocalCidSlice(data[1 .. 1 + wire.CONN_ID_LEN]) orelse return error.ConnectionIdMismatch;
+
         var pn: u32 = 0;
         var is_v2_pkt = false;
         if (!self.transport.crypto.hp_enabled) {
             const hdr = try libfast.quic_packet.ShortHeader.decode(data, wire.CONN_ID_LEN);
-            if (!std.mem.eql(u8, hdr.header.destination_conn_id, &self.local_cid)) {
-                return error.ConnectionIdMismatch;
-            }
             if (data.len < hdr.consumed + 16) return error.PacketTooSmall;
             pn = hdr.header.packet_number;
             is_v2_pkt = hdr.header.spin_bit;
@@ -839,9 +862,13 @@ pub const PeerSession = struct {
         const prev_addr = self.effectivePeerAddress();
         var vctx: ValidateCtx = .{ .sess = self, .use_v2 = is_v2_pkt };
         var pt_buf: [libfast.quic_transport.QuicTransport.MAX_PACKET_BUF]u8 = undefined;
+        const feed_src = if (is_v2_pkt) src else (prev_transport_addr orelse src);
+        const saved_local_cid = self.transport.connection.local_conn_id;
+        self.transport.connection.local_conn_id = matched_local_cid;
+        defer self.transport.connection.local_conn_id = saved_local_cid;
         const payload = try self.transport.feedPacketValidated(
             data,
-            prev_transport_addr orelse src,
+            feed_src,
             &vctx,
             validateCallback,
             &pt_buf,
@@ -866,7 +893,7 @@ pub const PeerSession = struct {
 
         if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
         if (prev_transport_addr) |pta| {
-            self.transport.peer_address = pta;
+            if (!self.migrated_addr_dirty) self.transport.peer_address = pta;
         }
         if (!is_v2_pkt) {
             if (prev_addr) |pa| {
@@ -884,9 +911,11 @@ pub const PeerSession = struct {
                             if (self.wire_peer_addr != null) {
                                 if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
                                 self.wire_peer_addr = src;
+                                self.transport.peer_address = src;
                                 self.transport.sendDatagram(&ch_dgram) catch {};
                                 if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
                                 self.wire_peer_addr = pa;
+                                self.transport.peer_address = pa;
                             } else {
                                 self.transport.peer_address = src;
                                 self.transport.sendDatagram(&ch_dgram) catch {};
@@ -967,9 +996,12 @@ pub const PeerSession = struct {
                                     if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
                                     const saved_wire = self.wire_peer_addr;
                                     self.wire_peer_addr = src;
+                                    self.transport.peer_address = src;
                                     self.transport.sendDatagram(&resp) catch {};
                                     if (self.on_cloak_flush) |cb| cb(self.cloak_ctx);
-                                    self.wire_peer_addr = if (migrated) saved_wire else prev_addr;
+                                    const restore = if (migrated) saved_wire else prev_addr;
+                                    self.wire_peer_addr = restore;
+                                    self.transport.peer_address = restore;
                                 } else {
                                     const saved_addr = self.transport.peer_address;
                                     self.transport.peer_address = src;
@@ -985,9 +1017,8 @@ pub const PeerSession = struct {
                                 {
                                     if (self.wire_peer_addr != null) {
                                         self.wire_peer_addr = cand;
-                                    } else {
-                                        self.transport.peer_address = cand;
                                     }
+                                    self.transport.peer_address = cand;
                                     self.pending_mig_addr = null;
                                     self.migrated_addr_dirty = true;
                                     migrated = true;

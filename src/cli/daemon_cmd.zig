@@ -99,15 +99,18 @@ pub const EventLog = struct {
 const BridgedUnixStream = struct {
     const HALF_CLOSE_TIMEOUT_MS: i64 = 10_000;
     const IDLE_TIMEOUT_MS: i64 = 600_000;
+    const BRIDGE_HIGH_WATER: usize = 256 * 1024;
 
     cfd: posix.socket_t,
     uid: u32 = 0,
     sess_key: u64,
     sid: u64,
+    is_shell: bool = false,
     pending_to_cfd: std.ArrayList(u8) = .empty,
     pending_to_quic: std.ArrayList(u8) = .empty,
     cfd_eof: bool = false,
     quic_eof: bool = false,
+    cfd_shutdown_sent: bool = false,
     half_closed_ms: i64 = 0,
     last_active_ms: i64 = 0,
 
@@ -209,6 +212,26 @@ fn findSessionKey(mgr: *peer_mgr.PeerManager, target: *qs.PeerSession) ?u64 {
     return null;
 }
 
+fn flushPendingToCfd(b: *BridgedUnixStream, now: i64) bool {
+    var rounds: usize = 0;
+    while (b.pending_to_cfd.items.len > 0 and rounds < 8) : (rounds += 1) {
+        const rc = linux.write(b.cfd, b.pending_to_cfd.items.ptr, b.pending_to_cfd.items.len);
+        const e = linux.errno(rc);
+        if (e == .AGAIN or e == .INTR) return true;
+        if (e != .SUCCESS or rc == 0) return false;
+        b.last_active_ms = now;
+        const written: usize = @intCast(rc);
+        if (written >= b.pending_to_cfd.items.len) {
+            b.pending_to_cfd.clearRetainingCapacity();
+            break;
+        }
+        const rem = b.pending_to_cfd.items.len - written;
+        std.mem.copyForwards(u8, b.pending_to_cfd.items[0..rem], b.pending_to_cfd.items[written..]);
+        b.pending_to_cfd.items.len = rem;
+    }
+    return true;
+}
+
 fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, list: *std.ArrayList(BridgedUnixStream)) void {
     const now = compat.monoMs();
     var buf: [16384]u8 = undefined;
@@ -216,12 +239,26 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
     while (i < list.items.len) {
         var b = &list.items[i];
         const sess = mgr.sessions.get(b.sess_key) orelse {
+            b.quic_eof = true;
+            b.cfd_eof = true;
+            b.pending_to_quic.clearRetainingCapacity();
+            if (b.pending_to_cfd.items.len > 0) {
+                if (!flushPendingToCfd(b, now) or b.pending_to_cfd.items.len == 0 or
+                    (b.last_active_ms > 0 and (now - b.last_active_ms) > BridgedUnixStream.HALF_CLOSE_TIMEOUT_MS))
+                {
+                    b.deinit(allocator);
+                    _ = list.orderedRemove(i);
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
             b.deinit(allocator);
             _ = list.orderedRemove(i);
             continue;
         };
-        if ((b.half_closed_ms > 0 and (now - b.half_closed_ms) > BridgedUnixStream.HALF_CLOSE_TIMEOUT_MS) or
-            (b.last_active_ms > 0 and (now - b.last_active_ms) > BridgedUnixStream.IDLE_TIMEOUT_MS))
+        if ((b.half_closed_ms > 0 and (now - b.last_active_ms) > BridgedUnixStream.HALF_CLOSE_TIMEOUT_MS) or
+            (!b.is_shell and b.last_active_ms > 0 and (now - b.last_active_ms) > BridgedUnixStream.IDLE_TIMEOUT_MS))
         {
             sess.transport.closeStream(b.sid) catch {};
             b.deinit(allocator);
@@ -229,7 +266,17 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
             continue;
         }
 
-        // 1. Local CLI Unix fd -> remote QUIC stream (flush any pipelined bytes first).
+        // 1. Flush queued QUIC -> Unix bytes first so backpressure drains promptly.
+        if (!flushPendingToCfd(b, now)) {
+            sess.stopSending(b.sid, 0x01);
+            sess.resetStream(b.sid, 0x01);
+            sess.transport.closeStream(b.sid) catch {};
+            b.deinit(allocator);
+            _ = list.orderedRemove(i);
+            continue;
+        }
+
+        // 2. Local CLI Unix fd -> remote QUIC stream.
         if (b.pending_to_quic.items.len > 0) {
             const avail = sess.streamWritableBytes(b.sid);
             if (avail > 0) {
@@ -238,6 +285,7 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
                     b.cfd_eof = true;
                     b.pending_to_quic.clearRetainingCapacity();
                     if (b.half_closed_ms == 0) b.half_closed_ms = now;
+                    sess.transport.closeStream(b.sid) catch {};
                 };
                 if (!b.cfd_eof) {
                     b.last_active_ms = now;
@@ -266,17 +314,16 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
                 sess.sendOnStreamNonblock(b.sid, buf[0..rc]) catch {
                     b.cfd_eof = true;
                     if (b.half_closed_ms == 0) b.half_closed_ms = now;
+                    sess.transport.closeStream(b.sid) catch {};
                     break;
                 };
             }
         }
 
-        // 2. Remote QUIC stream -> pending_to_cfd -> local CLI Unix fd.
-        const MAX_BRIDGE_PENDING: usize = 2 * 1024 * 1024;
-        var overflow = false;
+        // 3. Remote QUIC stream -> pending_to_cfd (bounded by QUIC flow-control backpressure).
         if (!b.quic_eof) {
             var rounds: usize = 0;
-            while (rounds < 8) : (rounds += 1) {
+            while (rounds < 8 and b.pending_to_cfd.items.len < BridgedUnixStream.BRIDGE_HIGH_WATER) : (rounds += 1) {
                 const n = sess.transport.receiveFromStream(b.sid, &buf) catch |err| {
                     if (err == error.StreamClosed or err == error.StreamNotFound) {
                         b.quic_eof = true;
@@ -286,50 +333,25 @@ fn pumpBridgedStreams(allocator: std.mem.Allocator, mgr: *peer_mgr.PeerManager, 
                 };
                 if (n == 0) break;
                 b.last_active_ms = now;
-                if (b.pending_to_cfd.items.len + n > MAX_BRIDGE_PENDING) {
-                    overflow = true;
-                    break;
-                }
-                b.pending_to_cfd.appendSlice(allocator, buf[0..n]) catch {
-                    overflow = true;
-                    break;
-                };
+                b.pending_to_cfd.appendSlice(allocator, buf[0..n]) catch break;
             }
         }
-        if (overflow) {
-            sess.stopSending(b.sid, 0x02);
-            sess.resetStream(b.sid, 0x02);
+
+        if (!flushPendingToCfd(b, now)) {
+            sess.stopSending(b.sid, 0x01);
+            sess.resetStream(b.sid, 0x01);
             sess.transport.closeStream(b.sid) catch {};
             b.deinit(allocator);
             _ = list.orderedRemove(i);
             continue;
         }
 
-        if (b.pending_to_cfd.items.len > 0) {
-            const rc = linux.write(b.cfd, b.pending_to_cfd.items.ptr, b.pending_to_cfd.items.len);
-            const e = linux.errno(rc);
-            if (e == .SUCCESS and rc > 0) {
-                b.last_active_ms = now;
-                const written: usize = @intCast(rc);
-                if (written >= b.pending_to_cfd.items.len) {
-                    b.pending_to_cfd.clearRetainingCapacity();
-                } else {
-                    const rem = b.pending_to_cfd.items.len - written;
-                    std.mem.copyForwards(u8, b.pending_to_cfd.items[0..rem], b.pending_to_cfd.items[written..]);
-                    b.pending_to_cfd.items.len = rem;
-                }
-            } else if (e != .AGAIN and e != .INTR) {
-                sess.stopSending(b.sid, 0x01);
-                sess.resetStream(b.sid, 0x01);
-                sess.transport.closeStream(b.sid) catch {};
-                b.deinit(allocator);
-                _ = list.orderedRemove(i);
-                continue;
-            }
+        if (b.quic_eof and b.pending_to_cfd.items.len == 0 and !b.cfd_shutdown_sent) {
+            _ = linux.shutdown(b.cfd, posix.SHUT.WR);
+            b.cfd_shutdown_sent = true;
         }
 
-        if ((b.quic_eof and b.pending_to_cfd.items.len == 0) or (b.cfd_eof and b.pending_to_quic.items.len == 0 and b.pending_to_cfd.items.len == 0)) {
-            if (!b.cfd_eof) sess.transport.closeStream(b.sid) catch {};
+        if (b.quic_eof and b.cfd_eof and b.pending_to_quic.items.len == 0 and b.pending_to_cfd.items.len == 0) {
             b.deinit(allocator);
             _ = list.orderedRemove(i);
             continue;
@@ -688,6 +710,7 @@ fn tryHandleStreamOpenInner(
         .uid = caller_uid,
         .sess_key = opened.sess_key,
         .sid = opened.sid,
+        .is_shell = (kind == .shell),
         .last_active_ms = compat.monoMs(),
     });
 }
@@ -714,12 +737,24 @@ fn installSignalHandlers() void {
     posix.sigaction(posix.SIG.PIPE, &ign, null);
 }
 
+fn dialRelayNonblock(mgr: *peer_mgr.PeerManager, ep: []const u8, expected_did: ?[]const u8) void {
+    mgr.startDialExpectedAsync(ep, expected_did, 2500, null, 0) catch |err| {
+        if (err == error.NonLiteralAsyncDial) {
+            if (expected_did) |did| {
+                _ = mgr.dialExpected(ep, did, null, 600) catch {};
+            } else {
+                _ = mgr.dial(ep, null, 500) catch {};
+            }
+        }
+    };
+}
+
 fn dialConfiguredRelays(mgr: *peer_mgr.PeerManager, rt: *const lua_runtime.LuaRuntime) void {
     if (rt.config.node_role == .relay) return;
     var dialed: usize = 0;
     for (rt.config.relays.items) |rel| {
         if (dialed >= 2) return;
-        _ = mgr.dial(rel, null, 500) catch {};
+        dialRelayNonblock(mgr, rel, null);
         dialed += 1;
     }
     const now_sec = compat.nowSec();
@@ -732,7 +767,7 @@ fn dialConfiguredRelays(mgr: *peer_mgr.PeerManager, rt: *const lua_runtime.LuaRu
                 if (!peer.isActive(now_sec) or peer.role != .relay) continue;
                 if (std.mem.eql(u8, peer.did, mgr.identity.did)) continue;
                 if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
-                    _ = mgr.dialExpected(peer.endpoints.items[0], peer.did, null, 600) catch {};
+                    dialRelayNonblock(mgr, peer.endpoints.items[0], peer.did);
                     dialed += 1;
                 }
             }
@@ -744,7 +779,7 @@ fn dialConfiguredRelays(mgr: *peer_mgr.PeerManager, rt: *const lua_runtime.LuaRu
         if (!peer.isActive(now_sec) or peer.role != .relay) continue;
         if (std.mem.eql(u8, peer.did, mgr.identity.did)) continue;
         if (peer.endpoints.items.len > 0 and mgr.findSessionByDid(peer.did) == null) {
-            _ = mgr.dialExpected(peer.endpoints.items[0], peer.did, null, 600) catch {};
+            dialRelayNonblock(mgr, peer.endpoints.items[0], peer.did);
             dialed += 1;
         }
     }
@@ -1179,19 +1214,35 @@ pub fn handleDaemon(allocator: std.mem.Allocator, args: []const []const u8) !voi
 
         // Unified epoll wait across UDP, IPC, TUN, DNS, netlink, bridged CLI streams, and active PTY/pipe/proxy fds.
         reactor.beginSync();
-        reactor.watch(mgr.udp_fd, false);
-        reactor.watch(ipc_fd, false);
-        if (nl_watcher.fd >= 0) reactor.watch(nl_watcher.fd, false);
+        reactor.watch(mgr.udp_fd, true, false);
+        reactor.watch(ipc_fd, true, false);
+        if (nl_watcher.fd >= 0) reactor.watch(nl_watcher.fd, true, false);
         if (vpn_engine) |*ve| {
-            if (ve.active and ve.tun.live and ve.tun.fd >= 0) reactor.watch(ve.tun.fd, false);
+            if (ve.active and ve.tun.live and ve.tun.fd >= 0) reactor.watch(ve.tun.fd, true, false);
         }
-        if (magic_dns) |*md| reactor.watch(md.udp_fd, false);
-        for (ipc_clients.items) |ic| reactor.watch(ic.fd, ic.tx_buf.items.len > 0);
-        for (bridged_streams.items) |b| reactor.watch(b.cfd, b.pending_to_cfd.items.len > 0);
+        if (magic_dns) |*md| reactor.watch(md.udp_fd, true, false);
+        for (ipc_clients.items) |ic| {
+            reactor.watch(ic.fd, !ic.rx_eof and ic.tx_buf.items.len == 0, ic.tx_buf.items.len > 0);
+        }
+        var has_immediate_work = disp.hasImmediateWork();
+        for (bridged_streams.items) |b| {
+            const writable = if (mgr.sessions.get(b.sess_key)) |s| s.streamWritableBytes(b.sid) else 0;
+            const want_read = !b.cfd_eof and b.pending_to_quic.items.len == 0 and writable > 0;
+            const want_write = b.pending_to_cfd.items.len > 0;
+            reactor.watch(b.cfd, want_read, want_write);
+            if (b.pending_to_quic.items.len > 0 and writable > 0) has_immediate_work = true;
+            if (!b.quic_eof and b.pending_to_cfd.items.len < BridgedUnixStream.BRIDGE_HIGH_WATER) {
+                if (mgr.sessions.get(b.sess_key)) |s| {
+                    if (s.transport.connection.getStream(b.sid)) |st| {
+                        if (st.recvPendingLen() > 0) has_immediate_work = true;
+                    }
+                }
+            }
+        }
         disp.registerWatchFds(&reactor);
         reactor.endSync();
 
-        const wait_ms: i32 = @intCast(mgr.nextTimeoutMs());
+        const wait_ms: i32 = if (has_immediate_work) 0 else @intCast(mgr.nextTimeoutMs());
         _ = reactor.wait(wait_ms);
 
         try mgr.tick(0);

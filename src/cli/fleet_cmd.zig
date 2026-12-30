@@ -554,13 +554,14 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
         endpoint: []u8 = &.{},
         err_msg: []u8 = &.{},
         owned: bool = false,
+        worker_owned: bool = false,
 
         fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-            if (!self.owned) return;
-            if (self.stdout.len > 0) alloc.free(self.stdout);
-            if (self.stderr.len > 0) alloc.free(self.stderr);
-            if (self.endpoint.len > 0) alloc.free(self.endpoint);
-            if (self.err_msg.len > 0) alloc.free(self.err_msg);
+            const a = if (self.worker_owned) std.heap.c_allocator else if (self.owned) alloc else return;
+            if (self.stdout.len > 0) a.free(self.stdout);
+            if (self.stderr.len > 0) a.free(self.stderr);
+            if (self.endpoint.len > 0) a.free(self.endpoint);
+            if (self.err_msg.len > 0) a.free(self.err_msg);
         }
     };
 
@@ -580,7 +581,7 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
         out: *RunOutcome,
 
         fn run(ctx: *@This()) void {
-            const alloc = std.heap.page_allocator;
+            const alloc = std.heap.c_allocator;
             if (tryDaemonExec(alloc, ctx.sock_path, ctx.target.name, ctx.cd, ctx.cmd, ctx.timeout_ms)) |dres| {
                 ctx.out.* = .{
                     .ok = true,
@@ -588,7 +589,7 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
                     .stdout = dres.stdout,
                     .stderr = dres.stderr,
                     .endpoint = dres.endpoint,
-                    .owned = false,
+                    .worker_owned = true,
                 };
                 alloc.free(dres.path);
                 return;
@@ -596,7 +597,7 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
             ctx.out.* = .{
                 .ok = false,
                 .err_msg = alloc.dupe(u8, if (ctx.target.endpoint.len == 0) "offline" else "daemon_miss") catch "",
-                .owned = false,
+                .worker_owned = true,
             };
         }
     };
@@ -606,7 +607,11 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const ctxs = try allocator.alloc(WorkerCtx, targets.items.len);
         defer allocator.free(ctxs);
         var threads: std.ArrayList(std.Thread) = .empty;
-        defer threads.deinit(allocator);
+        try threads.ensureTotalCapacity(allocator, targets.items.len);
+        defer {
+            for (threads.items) |th| th.join();
+            threads.deinit(allocator);
+        }
         for (targets.items, 0..) |t, i| {
             ctxs[i] = .{
                 .target = t,
@@ -617,12 +622,11 @@ pub fn handleRun(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 .out = &outcomes[i],
             };
             if (std.Thread.spawn(.{}, WorkerCtx.run, .{&ctxs[i]})) |th| {
-                try threads.append(allocator, th);
+                threads.appendAssumeCapacity(th);
             } else |_| {
                 WorkerCtx.run(&ctxs[i]);
             }
         }
-        for (threads.items) |th| th.join();
     } else {
         for (targets.items, 0..) |t, i| {
             if (tryDaemonExec(allocator, sock, t.name, cd, cmd, timeout_ms)) |dres| {
@@ -862,6 +866,7 @@ fn stripedPushFile(
     var next_chunk = std.atomic.Value(usize).init(0);
     var done_bytes = std.atomic.Value(u64).init(0);
     var failed = std.atomic.Value(bool).init(false);
+    var daemon_missing = std.atomic.Value(bool).init(false);
 
     const WorkerCtx = struct {
         sock: []const u8,
@@ -876,15 +881,17 @@ fn stripedPushFile(
         next_chunk: *std.atomic.Value(usize),
         done_bytes: *std.atomic.Value(u64),
         failed: *std.atomic.Value(bool),
+        daemon_missing: *std.atomic.Value(bool),
 
         fn run(self: *@This()) void {
-            const alloc = std.heap.page_allocator;
+            const alloc = std.heap.c_allocator;
             while (!self.failed.load(.acquire)) {
                 const idx = self.next_chunk.fetchAdd(1, .acq_rel);
                 if (idx >= self.n_chunks) break;
                 const off: u64 = @as(u64, idx) * STRIPE_CHUNK_BYTES;
                 const len: u64 = @min(STRIPE_CHUNK_BYTES, self.total_size - off);
-                var ds = client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp") catch {
+                var ds = client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp") catch |err| {
+                    if (err == error.DaemonNotRunning) self.daemon_missing.store(true, .release);
                     self.failed.store(true, .release);
                     return;
                 };
@@ -922,21 +929,28 @@ fn stripedPushFile(
         .next_chunk = &next_chunk,
         .done_bytes = &done_bytes,
         .failed = &failed,
+        .daemon_missing = &daemon_missing,
     };
 
-    var threads: std.ArrayList(std.Thread) = .empty;
-    defer threads.deinit(allocator);
-    for (0..workers_n) |_| {
-        const th = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
-        try threads.append(allocator, th);
-    }
-    while (next_chunk.load(.acquire) < n_chunks and !failed.load(.acquire)) {
-        if (json_out) {
-            link.emitAggregateJsonProgress(allocator, done_bytes.load(.monotonic), total_size, 0, 1, local_path);
+    {
+        var threads: std.ArrayList(std.Thread) = .empty;
+        try threads.ensureTotalCapacity(allocator, workers_n);
+        defer {
+            for (threads.items) |th| th.join();
+            threads.deinit(allocator);
         }
-        compat.sleepMs(100);
+        for (0..workers_n) |_| {
+            const th = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
+            threads.appendAssumeCapacity(th);
+        }
+        while (next_chunk.load(.acquire) < n_chunks and !failed.load(.acquire)) {
+            if (json_out) {
+                link.emitAggregateJsonProgress(allocator, done_bytes.load(.monotonic), total_size, 0, 1, local_path);
+            }
+            compat.sleepMs(100);
+        }
     }
-    for (threads.items) |th| th.join();
+    if (daemon_missing.load(.acquire)) return error.DaemonNotRunning;
     if (failed.load(.acquire)) return error.RemoteCpFailed;
 
     var commit_ds = try client.openDaemonStreamWithCap(allocator, sock, peer, .shell, "cp");
@@ -966,42 +980,98 @@ fn stripedPullFile(
     const tid = computeTransferIdHex(remote_path, total_size);
     const part_name = try std.fmt.allocPrint(allocator, ".knot-cp-part-{s}.tmp", .{tid});
     defer allocator.free(part_name);
+    const bmp_name = try std.fmt.allocPrint(allocator, ".knot-cp-part-{s}.bitmap", .{tid});
+    defer allocator.free(bmp_name);
 
     const fd = try compat.openAtNoFollow(pinned.dirfd, part_name, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
-    errdefer compat.closeFd(fd);
+    var fd_open = true;
+    defer if (fd_open) compat.closeFd(fd);
 
-    const existing_len: u64 = if (resume_transfer) (if (compat.fstatFd(fd)) |fst| fst.size else 0) else 0;
-    const start_chunk: usize = if (resume_transfer and existing_len < total_size)
-        @intCast(existing_len / STRIPE_CHUNK_BYTES)
-    else
-        0;
     const n_chunks: usize = @intCast((total_size + STRIPE_CHUNK_BYTES - 1) / STRIPE_CHUNK_BYTES);
-    const workers_n: usize = @min(concurrency, @max(@as(usize, 1), n_chunks -| start_chunk));
+    const bmp_bytes_len: usize = (n_chunks + 7) / 8;
+    const bmp_atomic = try allocator.alloc(std.atomic.Value(u8), bmp_bytes_len);
+    defer allocator.free(bmp_atomic);
+    for (bmp_atomic) |*b| b.* = std.atomic.Value(u8).init(0);
 
-    var next_chunk = std.atomic.Value(usize).init(start_chunk);
-    var done_bytes = std.atomic.Value(u64).init(@as(u64, start_chunk) * STRIPE_CHUNK_BYTES);
+    var initial_done_bytes: u64 = 0;
+    var remaining_chunks: usize = n_chunks;
+    if (!resume_transfer) {
+        _ = linux.ftruncate(fd, 0);
+        compat.unlinkAt(pinned.dirfd, bmp_name);
+    } else {
+        var loaded_bmp = false;
+        if (compat.openAtNoFollow(pinned.dirfd, bmp_name, .{ .ACCMODE = .RDONLY }, 0)) |bfd| {
+            defer compat.closeFd(bfd);
+            if (compat.fstatFd(bfd)) |bst| {
+                if (bst.isReg() and bst.size == bmp_bytes_len) {
+                    const raw_bmp = try allocator.alloc(u8, bmp_bytes_len);
+                    defer allocator.free(raw_bmp);
+                    if (compat.readExactFd(bfd, raw_bmp)) |_| {
+                        for (raw_bmp, 0..) |v, bi| bmp_atomic[bi].store(v, .monotonic);
+                        loaded_bmp = true;
+                    } else |_| {}
+                }
+            }
+        } else |_| {}
+        if (!loaded_bmp) {
+            const existing_len: u64 = if (compat.fstatFd(fd)) |fst| fst.size else 0;
+            const prefix_chunks: usize = if (existing_len < total_size) @intCast(existing_len / STRIPE_CHUNK_BYTES) else 0;
+            for (0..prefix_chunks) |ci| {
+                _ = bmp_atomic[ci >> 3].fetchOr(@as(u8, 1) << @intCast(ci & 7), .monotonic);
+            }
+        }
+        remaining_chunks = 0;
+        for (0..n_chunks) |ci| {
+            if ((bmp_atomic[ci >> 3].load(.monotonic) & (@as(u8, 1) << @intCast(ci & 7))) != 0) {
+                const off: u64 = @as(u64, ci) * STRIPE_CHUNK_BYTES;
+                initial_done_bytes += @min(STRIPE_CHUNK_BYTES, total_size - off);
+            } else {
+                remaining_chunks += 1;
+            }
+        }
+    }
+
+    const bmp_fd = try compat.openAtNoFollow(pinned.dirfd, bmp_name, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o600);
+    defer compat.closeFd(bmp_fd);
+    if (bmp_bytes_len > 0) {
+        const init_bmp = try allocator.alloc(u8, bmp_bytes_len);
+        defer allocator.free(init_bmp);
+        for (bmp_atomic, 0..) |*b, bi| init_bmp[bi] = b.load(.monotonic);
+        _ = linux.pwrite(bmp_fd, init_bmp.ptr, init_bmp.len, 0);
+    }
+
+    const workers_n: usize = @min(concurrency, @max(@as(usize, 1), remaining_chunks));
+    var next_chunk = std.atomic.Value(usize).init(0);
+    var done_bytes = std.atomic.Value(u64).init(initial_done_bytes);
     var failed = std.atomic.Value(bool).init(false);
+    var daemon_missing = std.atomic.Value(bool).init(false);
 
     const WorkerCtx = struct {
         sock: []const u8,
         peer: []const u8,
         remote_path: []const u8,
         dst_fd: posix.fd_t,
+        bmp_fd: posix.fd_t,
+        bmp_atomic: []std.atomic.Value(u8),
         total_size: u64,
         n_chunks: usize,
         timeout_ms: u32,
         next_chunk: *std.atomic.Value(usize),
         done_bytes: *std.atomic.Value(u64),
         failed: *std.atomic.Value(bool),
+        daemon_missing: *std.atomic.Value(bool),
 
         fn run(self: *@This()) void {
-            const alloc = std.heap.page_allocator;
+            const alloc = std.heap.c_allocator;
             while (!self.failed.load(.acquire)) {
                 const idx = self.next_chunk.fetchAdd(1, .acq_rel);
                 if (idx >= self.n_chunks) break;
+                const mask: u8 = @as(u8, 1) << @intCast(idx & 7);
+                if ((self.bmp_atomic[idx >> 3].load(.acquire) & mask) != 0) continue;
                 const off: u64 = @as(u64, idx) * STRIPE_CHUNK_BYTES;
                 const len: u64 = @min(STRIPE_CHUNK_BYTES, self.total_size - off);
-                var ds = client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp") catch {
+                var ds = client.openDaemonStreamWithCap(alloc, self.sock, self.peer, .shell, "cp") catch |err| {
+                    if (err == error.DaemonNotRunning) self.daemon_missing.store(true, .release);
                     self.failed.store(true, .release);
                     return;
                 };
@@ -1019,6 +1089,9 @@ fn stripedPullFile(
                     self.failed.store(true, .release);
                     return;
                 };
+                const prev = self.bmp_atomic[idx >> 3].fetchOr(mask, .acq_rel);
+                const updated = [_]u8{prev | mask};
+                _ = linux.pwrite(self.bmp_fd, &updated, 1, @intCast(idx >> 3));
             }
         }
     };
@@ -1028,36 +1101,60 @@ fn stripedPullFile(
         .peer = peer,
         .remote_path = remote_path,
         .dst_fd = fd,
+        .bmp_fd = bmp_fd,
+        .bmp_atomic = bmp_atomic,
         .total_size = total_size,
         .n_chunks = n_chunks,
         .timeout_ms = timeout_ms,
         .next_chunk = &next_chunk,
         .done_bytes = &done_bytes,
         .failed = &failed,
+        .daemon_missing = &daemon_missing,
     };
 
-    var threads: std.ArrayList(std.Thread) = .empty;
-    defer threads.deinit(allocator);
-    for (0..workers_n) |_| {
-        const th = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
-        try threads.append(allocator, th);
-    }
-    while (next_chunk.load(.acquire) < n_chunks and !failed.load(.acquire)) {
-        if (json_out) {
-            link.emitAggregateJsonProgress(allocator, done_bytes.load(.monotonic), total_size, 0, 1, remote_path);
+    if (remaining_chunks > 0) {
+        var threads: std.ArrayList(std.Thread) = .empty;
+        try threads.ensureTotalCapacity(allocator, workers_n);
+        defer {
+            for (threads.items) |th| th.join();
+            threads.deinit(allocator);
         }
-        compat.sleepMs(100);
+        for (0..workers_n) |_| {
+            const th = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
+            threads.appendAssumeCapacity(th);
+        }
+        while (next_chunk.load(.acquire) < n_chunks and !failed.load(.acquire)) {
+            if (json_out) {
+                link.emitAggregateJsonProgress(allocator, done_bytes.load(.monotonic), total_size, 0, 1, remote_path);
+            }
+            compat.sleepMs(100);
+        }
     }
-    for (threads.items) |th| th.join();
+    if (daemon_missing.load(.acquire)) {
+        compat.closeFd(fd);
+        fd_open = false;
+        if (!resume_transfer) {
+            compat.unlinkAt(pinned.dirfd, part_name);
+            compat.unlinkAt(pinned.dirfd, bmp_name);
+        }
+        return error.DaemonNotRunning;
+    }
     if (failed.load(.acquire)) {
         compat.closeFd(fd);
-        if (!resume_transfer) compat.unlinkAt(pinned.dirfd, part_name);
+        fd_open = false;
+        if (!resume_transfer) {
+            compat.unlinkAt(pinned.dirfd, part_name);
+            compat.unlinkAt(pinned.dirfd, bmp_name);
+        }
         return error.RemoteCpFailed;
     }
 
+    _ = linux.ftruncate(fd, @intCast(total_size));
     _ = linux.fsync(fd);
     compat.closeFd(fd);
+    fd_open = false;
     try compat.renameAt(pinned.dirfd, part_name, pinned.dirfd, pinned.base);
+    compat.unlinkAt(pinned.dirfd, bmp_name);
     if (json_out) link.emitAggregateJsonProgress(allocator, total_size, total_size, 1, 1, remote_path);
     return total_size;
 }
@@ -1318,7 +1415,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 failed: *std.atomic.Value(bool),
 
                 fn run(self: *@This()) void {
-                    const alloc = std.heap.page_allocator;
+                    const alloc = std.heap.c_allocator;
                     while (!self.failed.load(.acquire)) {
                         const fi = self.next_idx.fetchAdd(1, .acq_rel);
                         if (fi >= self.rels.len) break;
@@ -1387,12 +1484,17 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 .failed = &failed_a,
             };
             const workers_n = @min(concurrency, @max(@as(usize, 1), rels.items.len));
-            var threads: std.ArrayList(std.Thread) = .empty;
-            defer threads.deinit(allocator);
-            for (0..workers_n) |_| {
-                try threads.append(allocator, try std.Thread.spawn(.{}, PushWorker.run, .{&pw}));
+            {
+                var threads: std.ArrayList(std.Thread) = .empty;
+                try threads.ensureTotalCapacity(allocator, workers_n);
+                defer {
+                    for (threads.items) |th| th.join();
+                    threads.deinit(allocator);
+                }
+                for (0..workers_n) |_| {
+                    threads.appendAssumeCapacity(try std.Thread.spawn(.{}, PushWorker.run, .{&pw}));
+                }
             }
-            for (threads.items) |th| th.join();
             if (failed_a.load(.acquire)) return error.RemoteCpFailed;
             const total_bytes = total_bytes_a.load(.acquire);
             const pushed_count = pushed_count_a.load(.acquire);
@@ -1515,7 +1617,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         const peer_q = sr.peer;
         const remote_path = sr.path;
         const start = compat.nowMs();
-        const src_stat: ?link.CpStatResult = if (recursive or json_out or resume_transfer or concurrency > 1 or (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null)
+        const src_stat: ?link.CpStatResult = if (recursive or update_only or json_out or resume_transfer or concurrency > 1 or (posix.tcgetattr(posix.STDERR_FILENO) catch null) != null)
             remoteStat(allocator, sock, peer_q, remote_path)
         else
             null;
@@ -1570,7 +1672,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 failed: *std.atomic.Value(bool),
 
                 fn run(self: *@This()) void {
-                    const alloc = std.heap.page_allocator;
+                    const alloc = std.heap.c_allocator;
                     while (!self.failed.load(.acquire)) {
                         const fi = self.next_idx.fetchAdd(1, .acq_rel);
                         if (fi >= self.rels.len) break;
@@ -1645,12 +1747,17 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 .failed = &failed_a,
             };
             const workers_n = @min(concurrency, @max(@as(usize, 1), rels.items.len));
-            var threads: std.ArrayList(std.Thread) = .empty;
-            defer threads.deinit(allocator);
-            for (0..workers_n) |_| {
-                try threads.append(allocator, try std.Thread.spawn(.{}, PullWorker.run, .{&plw}));
+            {
+                var threads: std.ArrayList(std.Thread) = .empty;
+                try threads.ensureTotalCapacity(allocator, workers_n);
+                defer {
+                    for (threads.items) |th| th.join();
+                    threads.deinit(allocator);
+                }
+                for (0..workers_n) |_| {
+                    threads.appendAssumeCapacity(try std.Thread.spawn(.{}, PullWorker.run, .{&plw}));
+                }
             }
-            for (threads.items) |th| th.join();
             if (failed_a.load(.acquire)) return error.RemoteCpFailed;
             const total_bytes = total_bytes_a.load(.acquire);
             const file_count = file_count_a.load(.acquire);
@@ -1680,6 +1787,22 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 if (dst_st.isLink()) return error.AccessDenied;
             }
             if (link.isForbiddenLocalCpPath(allocator, clean_dst)) return error.AccessDenied;
+            if (update_only) {
+                if (src_stat) |ss| {
+                    if (ss.exists and ss.kind == .file) {
+                        if (compat.lstatPath(clean_dst)) |dst_st| {
+                            if (dst_st.isReg() and dst_st.size == ss.size and dst_st.mtime_sec >= ss.mtime) {
+                                if (json_out) {
+                                    emitCpJsonSummary(allocator, 0, 0, 0);
+                                } else {
+                                    ui.printOk(allocator, "unchanged (skipped) {s}", .{dst});
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (!std.mem.eql(u8, dst, "-") and (concurrency > 1 or resume_transfer)) {
             const size_hint_s: u64 = if (src_stat) |ss| (if (ss.exists and ss.kind == .file) ss.size else 0) else 0;
@@ -1820,8 +1943,8 @@ pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void
     const results = try allocator.alloc(FactResult, targets.items.len);
     defer {
         for (results) |r| {
-            if (r.raw_out.len > 0) std.heap.page_allocator.free(r.raw_out);
-            if (r.raw_path.len > 0) std.heap.page_allocator.free(r.raw_path);
+            if (r.raw_out.len > 0) std.heap.c_allocator.free(r.raw_out);
+            if (r.raw_path.len > 0) std.heap.c_allocator.free(r.raw_path);
         }
         allocator.free(results);
     }
@@ -1835,7 +1958,7 @@ pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void
         out: *FactResult,
 
         fn run(ctx: *@This()) void {
-            const alloc = std.heap.page_allocator;
+            const alloc = std.heap.c_allocator;
             if (tryDaemonExec(alloc, ctx.sock_path, ctx.name, "", ctx.cmd, ctx.timeout_ms)) |dres| {
                 alloc.free(dres.stderr);
                 alloc.free(dres.endpoint);
@@ -1858,23 +1981,28 @@ pub fn handleFacts(allocator: std.mem.Allocator, args: []const []const u8) !void
 
     const workers = try allocator.alloc(FactWorker, targets.items.len);
     defer allocator.free(workers);
-    var threads: std.ArrayList(std.Thread) = .empty;
-    defer threads.deinit(allocator);
-    for (targets.items, 0..) |name, i| {
-        workers[i] = .{
-            .name = name,
-            .sock_path = sock,
-            .cmd = facts_cmd,
-            .timeout_ms = timeout_ms,
-            .out = &results[i],
-        };
-        if (std.Thread.spawn(.{}, FactWorker.run, .{&workers[i]})) |th| {
-            try threads.append(allocator, th);
-        } else |_| {
-            FactWorker.run(&workers[i]);
+    {
+        var threads: std.ArrayList(std.Thread) = .empty;
+        try threads.ensureTotalCapacity(allocator, targets.items.len);
+        defer {
+            for (threads.items) |th| th.join();
+            threads.deinit(allocator);
+        }
+        for (targets.items, 0..) |name, i| {
+            workers[i] = .{
+                .name = name,
+                .sock_path = sock,
+                .cmd = facts_cmd,
+                .timeout_ms = timeout_ms,
+                .out = &results[i],
+            };
+            if (std.Thread.spawn(.{}, FactWorker.run, .{&workers[i]})) |th| {
+                threads.appendAssumeCapacity(th);
+            } else |_| {
+                FactWorker.run(&workers[i]);
+            }
         }
     }
-    for (threads.items) |th| th.join();
 
     const st = ui.Style.init();
     var cbuf: [24]u8 = undefined;

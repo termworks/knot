@@ -137,25 +137,26 @@ pub const VpnEngine = struct {
         var it = mgr.sessions.valueIterator();
         while (it.next()) |sp| {
             const s = sp.*;
-            if (!s.quic_v2_active or s.path == .relay) continue;
-            const m = s.transport.currentMtu();
+            const m: usize = if (!s.quic_v2_active or s.path == .relay) 1280 else s.transport.currentMtu();
             if (min_pmtu == 0 or m < min_pmtu) min_pmtu = m;
         }
-        if (min_pmtu <= 1400) return;
-        const target: u16 = @intCast(@min(@as(usize, 8800), @max(@as(usize, 1280), min_pmtu - 120)));
+        if (min_pmtu == 0) return;
+        const target: u16 = if (min_pmtu <= 1400)
+            1280
+        else
+            @intCast(@min(@as(usize, 8800), @max(@as(usize, 1280), min_pmtu - 120)));
         if (target == self.current_mtu) return;
-        self.current_mtu = target;
         if (self.tun.live) {
             const sock_rc = linux.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
-            if (linux.errno(sock_rc) == .SUCCESS) {
-                const sfd: posix.fd_t = @intCast(sock_rc);
-                defer compat.closeFd(sfd);
-                var ifr: TunIfreq = std.mem.zeroes(TunIfreq);
-                ifr.name = self.tun.ifname;
-                ifr.data = .{ .mtu = @intCast(target) };
-                _ = linux.ioctl(sfd, SIOCSIFMTU, @intFromPtr(&ifr));
-            }
+            if (linux.errno(sock_rc) != .SUCCESS) return;
+            const sfd: posix.fd_t = @intCast(sock_rc);
+            defer compat.closeFd(sfd);
+            var ifr: TunIfreq = std.mem.zeroes(TunIfreq);
+            ifr.name = self.tun.ifname;
+            ifr.data = .{ .mtu = @intCast(target) };
+            if (linux.errno(linux.ioctl(sfd, SIOCSIFMTU, @intFromPtr(&ifr))) != .SUCCESS) return;
         }
+        self.current_mtu = target;
     }
 
     /// Encapsulate an IPv4 packet into QUIC DATAGRAM 0x01 and send to the matching peer.
