@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.2] - 2026-12-30
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Retry EAGAIN on stdout and preserve osc
+
+### <!-- 3 -->📚 Documentation
+
+- Add knot vs ssh comparison table
+
+## [0.8.1] - 2026-12-29
+
 ## [0.8.1] - 2026-12-29
 
 ### <!-- 1 -->🐛 Bug Fixes
