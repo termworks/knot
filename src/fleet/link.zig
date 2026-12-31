@@ -3530,6 +3530,7 @@ pub fn clientPtyOverFdExt(
     const allow_knot_osc = stdout_tty and !noOsc44xxx() and termExtOscHas(ext_osc_env, "44401");
     const allow_hud_osc = stdout_tty and !noOsc44xxx() and termExtOscHas(ext_osc_env, "44503");
     const allow_pred_overlay = stdout_tty and !noOsc44xxx() and termExtOscHas(ext_osc_env, "44200");
+    var hud_reconnect_shown = false;
     var pred_engine = predict.LocalEchoEngine.init(opts.predict_mode, allow_pred_overlay);
     var pred_out: std.ArrayList(u8) = .empty;
     defer pred_out.deinit(allocator);
@@ -3537,7 +3538,10 @@ pub fn clientPtyOverFdExt(
         pred_out.clearRetainingCapacity();
         pred_engine.clearRendered(&pred_out, allocator);
         if (pred_out.items.len > 0) compat.writeStdout(pred_out.items);
-        if (allow_hud_osc) compat.writeStdout("\x1b]44503;knot;clear\x1b\\");
+        if (allow_hud_osc and hud_reconnect_shown) {
+            compat.writeStdout("\x1b]44503;remove;id=knot.reconnect\x1b\\");
+            hud_reconnect_shown = false;
+        }
     }
     defer if (emitted_knot_osc) {
         if (formatKnotSessionOsc(allocator, false, "", "", "")) |seq| {
@@ -3635,8 +3639,9 @@ pub fn clientPtyOverFdExt(
                                 unacked_in.clearRetainingCapacity();
                                 _ = flushStreamTx(cur_fd, &tx_buf);
                             }
-                            if (allow_hud_osc) {
-                                compat.writeStdout("\x1b]44503;knot;clear\x1b\\");
+                            if (allow_hud_osc and hud_reconnect_shown) {
+                                compat.writeStdout("\x1b]44503;remove;id=knot.reconnect\x1b\\");
+                                hud_reconnect_shown = false;
                             } else if (stderr_tty) {
                                 compat.writeStderr("\r\x1b[2K");
                             }
@@ -3679,13 +3684,13 @@ pub fn clientPtyOverFdExt(
                     if (awaiting_pong_since == 0) awaiting_pong_since = now;
                 } else {
                     tx_buf.clearRetainingCapacity();
-                    enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
+                    enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, &hud_reconnect_shown, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
                     continue;
                 }
             }
             if (awaiting_pong_since > 0 and (now - awaiting_pong_since) >= 4500 and (now - last_rx_ms) >= 4500) {
                 tx_buf.clearRetainingCapacity();
-                enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
+                enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, &hud_reconnect_shown, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
                 continue;
             }
         }
@@ -3707,7 +3712,7 @@ pub fn clientPtyOverFdExt(
             if (!flushStreamTx(cur_fd, &tx_buf)) {
                 tx_buf.clearRetainingCapacity();
                 if (has_session_id and opts.resumable and opts.reconnect_fn != null) {
-                    enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
+                    enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, &hud_reconnect_shown, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
                     continue;
                 }
                 return error.ConnectionClosed;
@@ -3806,7 +3811,7 @@ pub fn clientPtyOverFdExt(
             if (stream_dead) {
                 tx_buf.clearRetainingCapacity();
                 if (has_session_id and opts.resumable and opts.reconnect_fn != null) {
-                    enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
+                    enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, &hud_reconnect_shown, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
                     continue;
                 }
                 return error.ConnectionClosed;
@@ -3833,7 +3838,7 @@ pub fn clientPtyOverFdExt(
                         if (has_session_id and opts.resumable and opts.reconnect_fn != null) {
                             const room = 16384 -| unacked_in.items.len;
                             if (room > 0) unacked_in.appendSlice(allocator, in_tmp[0..@min(room, rc)]) catch {};
-                            enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
+                            enterReconnectState(allocator, &disconnected, &disconnected_since_ms, &owns_cur_fd, &cur_fd, &next_reconnect_ms, &hud_reconnect_shown, reconnect_backoff_ms, opts.peer_label, stdout_tty, stderr_tty);
                             continue;
                         }
                         return error.ConnectionClosed;
@@ -3844,6 +3849,24 @@ pub fn clientPtyOverFdExt(
     }
 }
 
+pub fn formatReconnectHudOsc(allocator: std.mem.Allocator, active: bool, peer_label: []const u8) ![]u8 {
+    if (!active) return allocator.dupe(u8, "\x1b]44503;remove;id=knot.reconnect\x1b\\");
+    const raw_lbl = if (peer_label.len > 0) peer_label else "peer";
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(allocator);
+    for (raw_lbl) |c| {
+        if (clean.items.len >= 64) break;
+        if (c < 0x20 or c == 0x7f or c == ';' or c == '=' or c == '\\') continue;
+        try clean.append(allocator, c);
+    }
+    const safe = if (clean.items.len > 0) clean.items else "peer";
+    return std.fmt.allocPrint(
+        allocator,
+        "\x1b]44503;set;id=knot.reconnect;icon=⟳;label=reconnecting;value={s};anchor=top-right;accent=#f9e2af;clickable=0\x1b\\",
+        .{safe},
+    );
+}
+
 fn enterReconnectState(
     allocator: std.mem.Allocator,
     disconnected: *bool,
@@ -3851,6 +3874,7 @@ fn enterReconnectState(
     owns_cur_fd: *bool,
     cur_fd: *posix.socket_t,
     next_reconnect_ms: *i64,
+    hud_reconnect_shown: *bool,
     backoff_ms: i64,
     peer_label: []const u8,
     stdout_tty: bool,
@@ -3868,10 +3892,11 @@ fn enterReconnectState(
     const ext_osc = compat.getenv("TERM_EXT_OSC") orelse "";
     const use_hud = stdout_tty and !noOsc44xxx() and termExtOscHas(ext_osc, "44503");
     if (use_hud) {
-        const raw_lbl = if (peer_label.len > 0) peer_label else "peer";
-        const safe_lbl = compat.sanitizeTerminalSlice(allocator, raw_lbl, 64) catch "peer";
-        defer if (safe_lbl.ptr != raw_lbl.ptr and !std.mem.eql(u8, safe_lbl, "peer")) allocator.free(safe_lbl);
-        compat.printStdout(allocator, "\x1b]44503;knot;reconnecting;{s}\x1b\\", .{safe_lbl});
+        if (formatReconnectHudOsc(allocator, true, peer_label)) |seq| {
+            defer allocator.free(seq);
+            compat.writeStdout(seq);
+            hud_reconnect_shown.* = true;
+        } else |_| {}
     } else if (stderr_tty) {
         const raw_lbl = if (peer_label.len > 0) peer_label else "peer";
         const safe_lbl = compat.sanitizeTerminalSlice(allocator, raw_lbl, 64) catch "peer";
@@ -5592,4 +5617,17 @@ test "Osc44xxxFilter preserves DCS/APC, OSC P/R, OSC 0 ST, and UTF-8 0x9c inside
         "\x1b]0\x1b\\" ++
         "tail";
     try std.testing.expectEqualStrings(expected, out);
+}
+
+test "formatReconnectHudOsc emits valid OSC 44503 set and remove with fixed id" {
+    const allocator = std.testing.allocator;
+    const set_seq = try formatReconnectHudOsc(allocator, true, "tron;bad=1\x1b\\");
+    defer allocator.free(set_seq);
+    try std.testing.expectEqualStrings(
+        "\x1b]44503;set;id=knot.reconnect;icon=⟳;label=reconnecting;value=tronbad1;anchor=top-right;accent=#f9e2af;clickable=0\x1b\\",
+        set_seq,
+    );
+    const rm_seq = try formatReconnectHudOsc(allocator, false, "tron");
+    defer allocator.free(rm_seq);
+    try std.testing.expectEqualStrings("\x1b]44503;remove;id=knot.reconnect\x1b\\", rm_seq);
 }
