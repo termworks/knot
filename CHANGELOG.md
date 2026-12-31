@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.4] - 2026-12-31
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Emit valid OSC 44503 reconnect pill
+
+## [0.8.3] - 2026-12-30
+
 ## [0.8.3] - 2026-12-30
 
 ### <!-- 1 -->🐛 Bug Fixes
