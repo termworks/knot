@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.5] - 2027-01-01
+
+### <!-- 1 -->🐛 Bug Fixes
+
+- Harden pty, predict, and cp handling
+
+## [0.8.4] - 2026-12-31
+
 ## [0.8.4] - 2026-12-31
 
 ### <!-- 1 -->🐛 Bug Fixes
