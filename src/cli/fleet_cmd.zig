@@ -864,6 +864,7 @@ fn stripedPushFile(
     const workers_n: usize = @min(concurrency, @max(@as(usize, 1), n_chunks));
 
     var next_chunk = std.atomic.Value(usize).init(0);
+    var completed_chunks = std.atomic.Value(usize).init(0);
     var done_bytes = std.atomic.Value(u64).init(0);
     var failed = std.atomic.Value(bool).init(false);
     var daemon_missing = std.atomic.Value(bool).init(false);
@@ -879,6 +880,7 @@ fn stripedPushFile(
         n_chunks: usize,
         timeout_ms: u32,
         next_chunk: *std.atomic.Value(usize),
+        completed_chunks: *std.atomic.Value(usize),
         done_bytes: *std.atomic.Value(u64),
         failed: *std.atomic.Value(bool),
         daemon_missing: *std.atomic.Value(bool),
@@ -912,6 +914,7 @@ fn stripedPushFile(
                     self.failed.store(true, .release);
                     return;
                 };
+                _ = self.completed_chunks.fetchAdd(1, .acq_rel);
             }
         }
     };
@@ -927,6 +930,7 @@ fn stripedPushFile(
         .n_chunks = n_chunks,
         .timeout_ms = timeout_ms,
         .next_chunk = &next_chunk,
+        .completed_chunks = &completed_chunks,
         .done_bytes = &done_bytes,
         .failed = &failed,
         .daemon_missing = &daemon_missing,
@@ -943,7 +947,7 @@ fn stripedPushFile(
             const th = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
             threads.appendAssumeCapacity(th);
         }
-        while (next_chunk.load(.acquire) < n_chunks and !failed.load(.acquire)) {
+        while (completed_chunks.load(.acquire) < n_chunks and !failed.load(.acquire)) {
             if (json_out) {
                 link.emitAggregateJsonProgress(allocator, done_bytes.load(.monotonic), total_size, 0, 1, local_path);
             }
@@ -1042,9 +1046,20 @@ fn stripedPullFile(
 
     const workers_n: usize = @min(concurrency, @max(@as(usize, 1), remaining_chunks));
     var next_chunk = std.atomic.Value(usize).init(0);
+    var completed_chunks = std.atomic.Value(usize).init(n_chunks - remaining_chunks);
     var done_bytes = std.atomic.Value(u64).init(initial_done_bytes);
     var failed = std.atomic.Value(bool).init(false);
     var daemon_missing = std.atomic.Value(bool).init(false);
+    const BmpLock = struct {
+        locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn lock(self: *@This()) void {
+            while (self.locked.swap(true, .acquire)) std.atomic.spinLoopHint();
+        }
+        fn unlock(self: *@This()) void {
+            self.locked.store(false, .release);
+        }
+    };
+    var bmp_mu: BmpLock = .{};
 
     const WorkerCtx = struct {
         sock: []const u8,
@@ -1052,11 +1067,13 @@ fn stripedPullFile(
         remote_path: []const u8,
         dst_fd: posix.fd_t,
         bmp_fd: posix.fd_t,
+        bmp_mu: *BmpLock,
         bmp_atomic: []std.atomic.Value(u8),
         total_size: u64,
         n_chunks: usize,
         timeout_ms: u32,
         next_chunk: *std.atomic.Value(usize),
+        completed_chunks: *std.atomic.Value(usize),
         done_bytes: *std.atomic.Value(u64),
         failed: *std.atomic.Value(bool),
         daemon_missing: *std.atomic.Value(bool),
@@ -1089,9 +1106,12 @@ fn stripedPullFile(
                     self.failed.store(true, .release);
                     return;
                 };
+                self.bmp_mu.lock();
                 const prev = self.bmp_atomic[idx >> 3].fetchOr(mask, .acq_rel);
                 const updated = [_]u8{prev | mask};
                 _ = linux.pwrite(self.bmp_fd, &updated, 1, @intCast(idx >> 3));
+                self.bmp_mu.unlock();
+                _ = self.completed_chunks.fetchAdd(1, .acq_rel);
             }
         }
     };
@@ -1102,11 +1122,13 @@ fn stripedPullFile(
         .remote_path = remote_path,
         .dst_fd = fd,
         .bmp_fd = bmp_fd,
+        .bmp_mu = &bmp_mu,
         .bmp_atomic = bmp_atomic,
         .total_size = total_size,
         .n_chunks = n_chunks,
         .timeout_ms = timeout_ms,
         .next_chunk = &next_chunk,
+        .completed_chunks = &completed_chunks,
         .done_bytes = &done_bytes,
         .failed = &failed,
         .daemon_missing = &daemon_missing,
@@ -1123,7 +1145,7 @@ fn stripedPullFile(
             const th = try std.Thread.spawn(.{}, WorkerCtx.run, .{&wctx});
             threads.appendAssumeCapacity(th);
         }
-        while (next_chunk.load(.acquire) < n_chunks and !failed.load(.acquire)) {
+        while (completed_chunks.load(.acquire) < n_chunks and !failed.load(.acquire)) {
             if (json_out) {
                 link.emitAggregateJsonProgress(allocator, done_bytes.load(.monotonic), total_size, 0, 1, remote_path);
             }
@@ -1173,7 +1195,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const concurrency: usize = blk: {
         if (conc_raw) |cs| {
             const v = std.fmt.parseInt(usize, cs, 10) catch 4;
-            break :blk @max(@as(usize, 1), @min(v, 16));
+            break :blk @max(@as(usize, 1), @min(v, 6));
         }
         break :blk 4;
     };
@@ -1327,6 +1349,12 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             }
             return;
         }
+        const eff_dr_path_owned: ?[]u8 = if (remoteIsDir(allocator, sock, dr.peer, dr.path))
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, dr.path, "/"), std.fs.path.basename(sr.path) })
+        else
+            null;
+        defer if (eff_dr_path_owned) |p_o| allocator.free(p_o);
+        const eff_dr_path = eff_dr_path_owned orelse dr.path;
         var size_hint: u64 = 0;
         if (client.openDaemonStreamWithCap(allocator, sock, sr.peer, .shell, "cp")) |sds_val| {
             var sds = sds_val;
@@ -1337,12 +1365,12 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                     if (client.openDaemonStreamWithCap(allocator, sock, dr.peer, .shell, "cp")) |dds_val| {
                         var dds = dds_val;
                         defer dds.deinit(allocator);
-                        if (link.clientCpStatOverFd(allocator, dds.fd, dr.path)) |ds_st| {
+                        if (link.clientCpStatOverFd(allocator, dds.fd, eff_dr_path)) |ds_st| {
                             if (ds_st.exists and ds_st.size == ss.size and ds_st.mtime >= ss.mtime) {
                                 if (json_out) {
                                     emitCpJsonSummary(allocator, 0, 0, 0);
                                 } else {
-                                    ui.printOk(allocator, "unchanged (skipped) {s}:{s}", .{ dr.peer, dr.path });
+                                    ui.printOk(allocator, "unchanged (skipped) {s}:{s}", .{ dr.peer, eff_dr_path });
                                 }
                                 return;
                             }
@@ -1355,11 +1383,12 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         defer s_stream.deinit(allocator);
         var d_stream = try client.openDaemonStreamWithCap(allocator, sock, dr.peer, .shell, "cp");
         defer d_stream.deinit(allocator);
-        const bytes = try link.clientCpRelayOverFd(allocator, s_stream.fd, sr.path, d_stream.fd, dr.path, 0o644, .{
+        const bytes = try link.clientCpRelayOverFd(allocator, s_stream.fd, sr.path, d_stream.fd, eff_dr_path, 0o644, .{
             .label = "relay",
             .json_progress = json_out,
             .file_label = sr.path,
             .total_hint = size_hint,
+            .timeout_ms = timeout_ms,
         });
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
         if (json_out) {
@@ -1368,7 +1397,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             ui.printOk(allocator, "relayed {s}{s}{s} {s}:{s} {s}→{s} {s}:{s}  {s}({d}ms){s}", .{
                 st.ok(),    ui.formatBytes(&sz_buf, bytes), st.reset(),
                 sr.peer,    sr.path,                        st.info(),
-                st.reset(), dr.peer,                        dr.path,
+                st.reset(), dr.peer,                        eff_dr_path,
                 st.mute(),  elapsed,                        st.reset(),
             });
         }
@@ -1518,17 +1547,23 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             }
             return;
         }
+        const eff_remote_owned: ?[]u8 = if (!std.mem.eql(u8, src, "-") and remoteIsDir(allocator, sock, peer_q, remote_path))
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ std.mem.trimEnd(u8, remote_path, "/"), std.fs.path.basename(src) })
+        else
+            null;
+        defer if (eff_remote_owned) |ro| allocator.free(ro);
+        const eff_remote_path = eff_remote_owned orelse remote_path;
         if (update_only and !std.mem.eql(u8, src, "-")) {
             if (compat.lstatPath(src)) |lst| {
                 if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |sds_val| {
                     var sds = sds_val;
                     defer sds.deinit(allocator);
-                    if (link.clientCpStatOverFd(allocator, sds.fd, remote_path)) |rst| {
+                    if (link.clientCpStatOverFd(allocator, sds.fd, eff_remote_path)) |rst| {
                         if (rst.exists and rst.size == lst.size and rst.mtime >= lst.mtime_sec) {
                             if (json_out) {
                                 emitCpJsonSummary(allocator, 0, 0, 0);
                             } else {
-                                ui.printOk(allocator, "unchanged (skipped) {s}:{s}", .{ peer_q, remote_path });
+                                ui.printOk(allocator, "unchanged (skipped) {s}:{s}", .{ peer_q, eff_remote_path });
                             }
                             return;
                         }
@@ -1540,16 +1575,16 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             if (compat.lstatPath(src)) |lst| {
                 if (lst.isReg() and lst.size >= STRIPE_THRESHOLD_BYTES) {
                     const mode: u32 = if ((lst.perm() & 0o777) != 0) lst.perm() & 0o777 else 0o644;
-                    if (stripedPushFile(allocator, sock, peer_q, src, remote_path, lst.size, mode, concurrency, json_out, timeout_ms)) |bytes| {
+                    if (stripedPushFile(allocator, sock, peer_q, src, eff_remote_path, lst.size, mode, concurrency, json_out, timeout_ms)) |bytes| {
                         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
                         if (json_out) {
                             emitCpJsonSummary(allocator, bytes, 1, elapsed);
                         } else {
                             ui.printOk(allocator, "pushed {s}{s}{s} ({d}x striped) {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-                                st.ok(),     ui.formatBytes(&sz_buf, bytes), st.reset(),
-                                concurrency, st.info(),                      st.reset(),
-                                st.bold(),   peer_q,                         st.reset(),
-                                remote_path, st.mute(),                      elapsed,
+                                st.ok(),         ui.formatBytes(&sz_buf, bytes), st.reset(),
+                                concurrency,     st.info(),                      st.reset(),
+                                st.bold(),       peer_q,                         st.reset(),
+                                eff_remote_path, st.mute(),                      elapsed,
                                 st.reset(),
                             });
                         }
@@ -1563,7 +1598,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         if (client.openDaemonStreamWithCap(allocator, sock, peer_q, .shell, "cp")) |ds_val| {
             var ds = ds_val;
             defer ds.deinit(allocator);
-            const bytes = try link.clientCpPushOverFdExt(allocator, ds.fd, src, remote_path, .{
+            const bytes = try link.clientCpPushOverFdExt(allocator, ds.fd, src, eff_remote_path, .{
                 .label = "push",
                 .json_progress = json_out,
                 .file_label = src,
@@ -1574,10 +1609,10 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 emitCpJsonSummary(allocator, bytes, 1, elapsed);
             } else {
                 ui.printOk(allocator, "pushed {s}{s}{s} {s}→{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
-                    st.ok(),   ui.formatBytes(&sz_buf, bytes), st.reset(),
-                    st.info(), st.reset(),                     st.bold(),
-                    peer_q,    st.reset(),                     remote_path,
-                    st.mute(), elapsed,                        st.reset(),
+                    st.ok(),         ui.formatBytes(&sz_buf, bytes), st.reset(),
+                    st.info(),       st.reset(),                     st.bold(),
+                    peer_q,          st.reset(),                     eff_remote_path,
+                    st.mute(),       elapsed,                        st.reset(),
                 });
             }
             return;
@@ -1627,6 +1662,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             if (compat.lstatPath(clean_dst)) |dst_st| {
                 if (dst_st.isLink()) return error.AccessDenied;
             }
+            try compat.mkdirpNoFollow(clean_dst);
             var list_res = tryDaemonExec(allocator, sock, peer_q, remote_path, "find . -type f -print0", timeout_ms) orelse return error.RemoteCpFailed;
             defer list_res.deinit(allocator);
             if (list_res.exit_code != 0) return error.RemoteCpFailed;
@@ -1781,8 +1817,19 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             }
             return;
         }
-        if (!std.mem.eql(u8, dst, "-")) {
-            const clean_dst = std.mem.trimEnd(u8, dst, "/");
+        const eff_local_owned: ?[]u8 = if (!std.mem.eql(u8, dst, "-")) blk_ld: {
+            const exp_d = try compat.expandTilde(allocator, dst);
+            defer allocator.free(exp_d);
+            const clean_d = std.mem.trimEnd(u8, exp_d, "/");
+            if (clean_d.len > 0 and compat.dirExists(clean_d)) {
+                break :blk_ld try std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_d, std.fs.path.basename(remote_path) });
+            }
+            break :blk_ld null;
+        } else null;
+        defer if (eff_local_owned) |lo| allocator.free(lo);
+        const eff_dst = eff_local_owned orelse dst;
+        if (!std.mem.eql(u8, eff_dst, "-")) {
+            const clean_dst = std.mem.trimEnd(u8, eff_dst, "/");
             if (compat.lstatPath(clean_dst)) |dst_st| {
                 if (dst_st.isLink()) return error.AccessDenied;
             }
@@ -1795,7 +1842,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                                 if (json_out) {
                                     emitCpJsonSummary(allocator, 0, 0, 0);
                                 } else {
-                                    ui.printOk(allocator, "unchanged (skipped) {s}", .{dst});
+                                    ui.printOk(allocator, "unchanged (skipped) {s}", .{eff_dst});
                                 }
                                 return;
                             }
@@ -1804,10 +1851,10 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 }
             }
         }
-        if (!std.mem.eql(u8, dst, "-") and (concurrency > 1 or resume_transfer)) {
+        if (!std.mem.eql(u8, eff_dst, "-") and (concurrency > 1 or resume_transfer)) {
             const size_hint_s: u64 = if (src_stat) |ss| (if (ss.exists and ss.kind == .file) ss.size else 0) else 0;
             if (size_hint_s >= STRIPE_THRESHOLD_BYTES) {
-                if (stripedPullFile(allocator, sock, peer_q, remote_path, dst, size_hint_s, concurrency, resume_transfer, json_out, timeout_ms)) |bytes| {
+                if (stripedPullFile(allocator, sock, peer_q, remote_path, eff_dst, size_hint_s, concurrency, resume_transfer, json_out, timeout_ms)) |bytes| {
                     const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
                     if (json_out) {
                         emitCpJsonSummary(allocator, bytes, 1, elapsed);
@@ -1830,7 +1877,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
             var ds = ds_val;
             defer ds.deinit(allocator);
             const size_hint: u64 = if (src_stat) |ss| (if (ss.exists and ss.kind == .file) ss.size else 0) else 0;
-            const bytes = try link.clientCpPullOverFdExt(allocator, ds.fd, remote_path, dst, .{
+            const bytes = try link.clientCpPullOverFdExt(allocator, ds.fd, remote_path, eff_dst, .{
                 .label = "pull",
                 .json_progress = json_out,
                 .file_label = remote_path,
@@ -1838,9 +1885,9 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
                 .timeout_ms = timeout_ms,
             });
             const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
-            if (json_out and !std.mem.eql(u8, dst, "-")) {
+            if (json_out and !std.mem.eql(u8, eff_dst, "-")) {
                 emitCpJsonSummary(allocator, bytes, 1, elapsed);
-            } else if (!std.mem.eql(u8, dst, "-")) {
+            } else if (!std.mem.eql(u8, eff_dst, "-")) {
                 ui.printOk(allocator, "pulled {s}{s}{s} {s}←{s} {s}{s}{s}:{s}  {s}({d}ms){s}", .{
                     st.ok(),   ui.formatBytes(&sz_buf, bytes), st.reset(),
                     st.ok(),   st.reset(),                     st.bold(),
@@ -1869,7 +1916,7 @@ pub fn handleCp(allocator: std.mem.Allocator, args: []const []const u8) !void {
         var target = try resolvePeerEndpoint(allocator, &roster, peer_q);
         defer target.deinit(allocator);
         const sess = try mgr.dialExpected(target.endpoint, target.did, null, 5000);
-        const bytes = try link.clientCpPull(allocator, &mgr, sess, remote_path, dst, timeout_ms);
+        const bytes = try link.clientCpPull(allocator, &mgr, sess, remote_path, eff_dst, timeout_ms);
         const elapsed: u64 = @intCast(@max(0, compat.nowMs() - start));
         if (json_out) {
             emitCpJsonSummary(allocator, bytes, 1, elapsed);

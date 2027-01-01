@@ -46,6 +46,10 @@ pub const LocalEchoEngine = struct {
     buf: [MAX_PENDING]u8 = undefined,
     len: usize = 0,
     overlay_dirty: bool = false,
+    layer_allocated: bool = false,
+    in_bracketed_paste: bool = false,
+    csi_buf: [16]u8 = undefined,
+    csi_len: usize = 0,
     esc_state: EscState = .normal,
 
     pub fn init(mode: PredictMode, use_osc44200: bool) LocalEchoEngine {
@@ -57,17 +61,26 @@ pub const LocalEchoEngine = struct {
 
     pub fn isEnabled(self: *const LocalEchoEngine) bool {
         if (self.mode == .never) return false;
-        // Hard safety invariant: passwords / sudo (!ECHO) always disable local echo immediately.
         if ((self.tty_flags & FLAG_ECHO) == 0) return false;
         if ((self.tty_flags & FLAG_ICANON) == 0) return false;
         if (self.mode == .always) return true;
+        if (!self.use_osc44200) return false;
         return self.rtt_ms >= ADAPTIVE_RTT_MS;
+    }
+
+    pub fn resetInputState(self: *LocalEchoEngine) void {
+        self.in_bracketed_paste = false;
+        self.esc_state = .normal;
+        self.csi_len = 0;
     }
 
     pub fn updateTtyFlags(self: *LocalEchoEngine, flags: u8, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
         self.tty_flags = flags;
-        if (!self.isEnabled() and (self.len > 0 or self.overlay_dirty)) {
-            self.clearRendered(out, allocator);
+        if (!self.isEnabled()) {
+            self.resetInputState();
+            if (self.len > 0 or self.overlay_dirty) {
+                self.clearRendered(out, allocator);
+            }
         }
     }
 
@@ -78,6 +91,7 @@ pub const LocalEchoEngine = struct {
                 .normal => {},
                 .esc => {
                     if (ch == '[') {
+                        self.csi_len = 0;
                         self.esc_state = .csi;
                     } else if (ch == 'O') {
                         self.esc_state = .ss3;
@@ -94,9 +108,26 @@ pub const LocalEchoEngine = struct {
                 },
                 .csi => {
                     if (ch == 0x1b) {
+                        self.csi_len = 0;
                         self.esc_state = .esc;
-                    } else if (ch == 0x18 or ch == 0x1a or (ch >= 0x40 and ch <= 0x7e)) {
+                    } else if (ch == 0x18 or ch == 0x1a) {
+                        self.csi_len = 0;
                         self.esc_state = .normal;
+                    } else if (ch >= 0x40 and ch <= 0x7e) {
+                        if (ch == '~') {
+                            const params = self.csi_buf[0..self.csi_len];
+                            if (std.mem.eql(u8, params, "200")) {
+                                self.in_bracketed_paste = true;
+                                if (self.len > 0 or self.overlay_dirty) self.clearRendered(out, allocator);
+                            } else if (std.mem.eql(u8, params, "201")) {
+                                self.in_bracketed_paste = false;
+                            }
+                        }
+                        self.csi_len = 0;
+                        self.esc_state = .normal;
+                    } else if (self.csi_len < self.csi_buf.len) {
+                        self.csi_buf[self.csi_len] = ch;
+                        self.csi_len += 1;
                     }
                     continue;
                 },
@@ -134,6 +165,7 @@ pub const LocalEchoEngine = struct {
                 if (self.len > 0 or self.overlay_dirty) self.clearRendered(out, allocator);
                 continue;
             }
+            if (self.in_bracketed_paste) continue;
             if (ch >= 0x20 and ch <= 0x7e) {
                 if (self.len < MAX_PENDING) {
                     self.buf[self.len] = ch;
@@ -159,9 +191,7 @@ pub const LocalEchoEngine = struct {
         }
     }
 
-    /// Reconcile local prediction cleanly when authoritative PTY output arrives from the remote host.
     pub fn onServerOutput(self: *LocalEchoEngine, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
-        self.esc_state = .normal;
         if (self.len > 0 or self.overlay_dirty) {
             self.clearRendered(out, allocator);
         }
@@ -179,11 +209,17 @@ pub const LocalEchoEngine = struct {
 
     fn emitOverlay(self: *LocalEchoEngine, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
         if (self.len == 0) {
-            out.appendSlice(allocator, "\x1b]44200;clear;layer=knot.pred\x1b\\") catch {};
+            if (self.layer_allocated) {
+                out.appendSlice(allocator, "\x1b]44200;clear;layer=knot.pred\x1b\\") catch {};
+            }
             self.overlay_dirty = false;
             return;
         }
-        out.appendSlice(allocator, "\x1b]44200;set;layer=knot.pred;z=15;text=") catch {};
+        if (!self.layer_allocated) {
+            out.appendSlice(allocator, "\x1b]44200;alloc;name=knot.pred;z=15;pin=1;quiet=1\x1b\\") catch {};
+            self.layer_allocated = true;
+        }
+        out.appendSlice(allocator, "\x1b]44200;cfg;layer=knot.pred;rx=cur;ry=cur;local=1;vis=1\x1b\\\x1b]44200;clear;layer=knot.pred\x1b\\\x1b]44201;put;layer=knot.pred;x=0;y=0;fa=65;text=") catch {};
         for (self.buf[0..self.len]) |c| {
             if (c == ';' or c == '\\' or c == 0x1b or c == 0x07) continue;
             out.append(allocator, c) catch {};
@@ -194,7 +230,7 @@ pub const LocalEchoEngine = struct {
 
     pub fn clearRendered(self: *LocalEchoEngine, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
         if (self.use_osc44200) {
-            if (self.overlay_dirty or self.len > 0) {
+            if (self.layer_allocated and (self.overlay_dirty or self.len > 0)) {
                 out.appendSlice(allocator, "\x1b]44200;clear;layer=knot.pred\x1b\\") catch {};
             }
         } else {
@@ -205,9 +241,17 @@ pub const LocalEchoEngine = struct {
         self.len = 0;
         self.overlay_dirty = false;
     }
+
+    pub fn freeRendered(self: *LocalEchoEngine, out: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
+        self.clearRendered(out, allocator);
+        if (self.use_osc44200 and self.layer_allocated) {
+            out.appendSlice(allocator, "\x1b]44200;free;layer=knot.pred\x1b\\") catch {};
+            self.layer_allocated = false;
+        }
+    }
 };
 
-test "LocalEchoEngine hard-disables on password (!ECHO) and uses OSC 44200 overlay" {
+test "LocalEchoEngine hard-disables on password (!ECHO) and uses OSC 44200/44201 overlay" {
     const allocator = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
@@ -218,9 +262,9 @@ test "LocalEchoEngine hard-disables on password (!ECHO) and uses OSC 44200 overl
     eng.rtt_ms = 120;
     eng.onUserInput("ls", &out, allocator);
     try std.testing.expectEqual(@as(usize, 2), eng.len);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "44200;set;layer=knot.pred;z=15;text=ls") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "44200;alloc;name=knot.pred;z=15;pin=1;quiet=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "44201;put;layer=knot.pred;x=0;y=0;fa=65;text=ls") != null);
 
-    // Password prompt clears ECHO -> prediction immediately cleared and suppressed.
     out.clearRetainingCapacity();
     eng.updateTtyFlags(FLAG_ICANON, &out, allocator);
     try std.testing.expectEqual(@as(usize, 0), eng.len);
@@ -230,6 +274,32 @@ test "LocalEchoEngine hard-disables on password (!ECHO) and uses OSC 44200 overl
     eng.onUserInput("s3cr3t", &out, allocator);
     try std.testing.expectEqual(@as(usize, 0), eng.len);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
+
+    out.clearRetainingCapacity();
+    eng.freeRendered(&out, allocator);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "44200;free;layer=knot.pred") != null);
+}
+
+test "LocalEchoEngine suppresses bracketed paste and preserves split escape replies across server output" {
+    const allocator = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+
+    var eng = LocalEchoEngine.init(.always, false);
+    eng.tty_flags = FLAG_ICANON | FLAG_ECHO | FLAG_ISIG;
+    eng.onUserInput("\x1b[200~pasted text\x1b[201~", &out, allocator);
+    try std.testing.expectEqual(@as(usize, 0), eng.len);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+
+    eng.onUserInput("\x1b]11;rgb:1e", &out, allocator);
+    eng.onServerOutput(&out, allocator);
+    eng.onUserInput("1e/1e1e\x1b\\", &out, allocator);
+    try std.testing.expectEqual(@as(usize, 0), eng.len);
+
+    var adapt_no_44200 = LocalEchoEngine.init(.adaptive, false);
+    adapt_no_44200.tty_flags = FLAG_ICANON | FLAG_ECHO | FLAG_ISIG;
+    adapt_no_44200.rtt_ms = 200;
+    try std.testing.expect(!adapt_no_44200.isEnabled());
 }
 
 test "LocalEchoEngine inline fallback reconciles on server output and backspace" {
